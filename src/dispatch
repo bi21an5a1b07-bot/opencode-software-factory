@@ -1,0 +1,127 @@
+#!/bin/bash
+# ~/factory-kit/hooks/dispatch HOOK [ARGS]: the factory part of a git hook, then the
+# hook that ran before the factory (husky, lefthook, pre-commit or a plain hook).
+# The per-repo wrappers in <git-common-dir>/factory-hooks/ call this file.
+set -u
+KIT="${FACTORY_KIT:-$HOME/factory-kit}"
+name=$1; shift
+top=$(git rev-parse --show-toplevel)
+cd "$top" || exit 1
+
+# The hook that ran before the factory, if any.
+prev=$(git config --local --get factory.prevHooksPath 2>/dev/null || true)
+case "$prev" in ''|/*) ;; *) prev="$top/$prev" ;; esac
+prev_hook=''
+if [ -n "$prev" ] && [ -x "$prev/$name" ] && [ "$prev" != "$(git config --get core.hooksPath)" ]; then
+  prev_hook="$prev/$name"
+fi
+
+case "$name" in
+  pre-commit)
+    # Factory files are ignored, but "git add -f" can still stage them.
+    staged=$(git diff --cached --name-only -- .factory .opencode/opencode.jsonc)
+    if [ -n "$staged" ]; then
+      echo "factory: factory files are staged. They must never go into git:" >&2
+      printf '%s\n' "$staged" >&2
+      echo "Run: git restore --staged .factory .opencode/opencode.jsonc" >&2
+      exit 1
+    fi
+    # GitLab CI is company infrastructure. The factory never commits a change to it.
+    ci=$(git diff --cached --name-only --no-renames | "$KIT/bin/factory-protected" --match --rev HEAD)
+    # A merge commit (factory-sync): a protected file is OK when it is exactly the
+    # version of the merged branch (the default branch), because that is not our change.
+    mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)
+    if [ -n "$ci" ] && [ -n "$mh" ]; then
+      keep=''
+      for f in $ci; do
+        a=$(git rev-parse -q --verify ":$f" 2>/dev/null || true)
+        b=$(git rev-parse -q --verify "$mh:$f" 2>/dev/null || true)
+        [ "$a" = "$b" ] || keep="$keep$f
+"
+      done
+      ci=$(printf '%s' "$keep")
+    fi
+    if [ -n "$ci" ]; then
+      echo "factory: protected GitLab CI files are staged. The factory never changes them:" >&2
+      printf '%s\n' "$ci" >&2
+      echo "Run: git restore --staged <file>, then git restore <file>" >&2
+      exit 1
+    fi
+    "$KIT/bin/factory-init" --check "$top" >/dev/null || { "$KIT/bin/factory-init" --check "$top"; exit 1; }
+    "$KIT/bin/factory-gate" fast || exit 1
+    ;;
+  pre-push)
+    input=$(cat)
+    # A request worktree (factory-run) has .factory/REQUEST: it may push only its own
+    # branch factory/<REQ>, to the same name, as a fast-forward.
+    req=''
+    [ -f "$top/.factory/REQUEST" ] && req=$(sed -n 's/^request=//p' "$top/.factory/REQUEST" | head -n 1)
+    # The base for the protected file check: .factory/BASE (a request worktree holds the
+    # upstream of its base branch), else the default branch.
+    fbase=$(cat "$top/.factory/BASE" 2>/dev/null || true)
+    [ -n "$fbase" ] || fbase=$(git config --get factory.defaultBranch 2>/dev/null || true)
+    [ -n "$fbase" ] || { echo "factory: no .factory/BASE and no factory.defaultBranch. Run factory-init." >&2; exit 1; }
+    # $1 is the remote name. Each stdin line: local_ref local_sha remote_ref remote_sha
+    while read -r local_ref local_sha remote_ref remote_sha; do
+      [ -n "${local_ref:-}" ] || continue
+      case "$remote_ref" in
+        refs/notes/*)
+          echo "factory: do not push $remote_ref. The factory verdict notes stay on this Mac." >&2
+          exit 1 ;;
+      esac
+      if [ -n "$req" ] && [ "$remote_ref" != "refs/heads/factory/$req" ]; then
+        echo "factory: this request worktree pushes only refs/heads/factory/$req, not $remote_ref." >&2
+        exit 1
+      fi
+      case "$local_sha" in *[!0]*) ;; *)
+        [ -z "$req" ] || { echo "factory: the factory never deletes a remote branch ($remote_ref)." >&2; exit 1; }
+        continue ;;
+      esac
+      # GitLab CI files: no push may change them, on any branch.
+      # Compare with the merge base of the base, as factory-integrity does.
+      base=$(git merge-base "$fbase" "$local_sha" 2>/dev/null || true)
+      if [ -n "$base" ]; then
+        ci=$(git diff --name-only --no-renames "$base" "$local_sha" | "$KIT/bin/factory-protected" --match --rev "$base")
+        if [ -n "$ci" ]; then
+          echo "factory: $local_ref changes protected GitLab CI files. The factory never pushes them:" >&2
+          printf '%s\n' "$ci" >&2
+          exit 1
+        fi
+      fi
+      # Factory checks: in a request worktree for every push (also HEAD:<ref>), and for
+      # any push from or to a factory/* branch.
+      fcheck=''
+      [ -n "$req" ] && fcheck=yes
+      case "$local_ref" in refs/heads/factory/*)
+        fcheck=yes
+        [ "$remote_ref" = "$local_ref" ] || { echo "factory: $local_ref goes only to the same branch name, not $remote_ref." >&2; exit 1; } ;;
+      esac
+      case "$remote_ref" in refs/heads/factory/*) fcheck=yes ;; esac
+      [ -n "$fcheck" ] || continue
+      # No force-push of a factory branch: the remote SHA must be in the new SHA.
+      case "${remote_sha:-0}" in *[!0]*)
+        if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+          echo "factory: $remote_ref on the remote is not an ancestor of $local_sha. The factory never force-pushes." >&2
+          exit 1
+        fi ;;
+      esac
+      note=$(git notes --ref=factory show "$local_sha" 2>/dev/null || true)
+      if ! printf '%s\n' "$note" | grep -q '^Verdict: APPROVE'; then
+        echo "factory: no APPROVE verdict for $local_sha ($local_ref). Run the verifier first." >&2
+        exit 1
+      fi
+    done <<EOT
+$input
+EOT
+    if [ -n "$prev_hook" ]; then
+      if [ -n "$input" ]; then printf '%s\n' "$input" | "$prev_hook" "$@"; else "$prev_hook" "$@" </dev/null; fi
+      exit $?
+    fi
+    exit 0
+    ;;
+esac
+
+if [ -n "$prev_hook" ]; then
+  exec "$prev_hook" "$@"
+fi
+exit 0

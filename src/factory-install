@@ -1,0 +1,110 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-install: install the factory into the GLOBAL
+# OpenCode config, one time. It adds symbolic links only; it never edits or replaces a
+# file of yours (opencode.json(c), your agents, commands or skills).
+#
+# Usage:
+#   factory-install            Check for name clashes, then link:
+#                              ~/.config/opencode/agents/factory-*.md   -> kit opencode/agents/
+#                              ~/.config/opencode/commands/factory*.md  -> kit opencode/commands/
+#                              ~/.config/opencode/skills/<id>           -> kit skills/<id>
+#   factory-install --check    Report the links and any clash. Exit 1 on a FAIL line.
+#   factory-install --remove   Remove only the links that point into the kit.
+# A clash stops the install before any change: a file or folder with the same name that
+# is not a link into the kit. Exception: a skill folder with the same text as the kit
+# copy is used as it is (no link). Idempotent: run it again after a kit update.
+# Then restart OpenCode and run: opencode service restart
+# Works with macOS bash 3.2 and BSD tools.
+set -u
+KIT="${FACTORY_KIT:-$HOME/factory-kit}"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mode=install
+case "${1:-}" in
+  '') ;; --check) mode=check ;; --remove) mode=remove ;;
+  -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+  *) echo "factory-install: unknown option $1" >&2; exit 2 ;;
+esac
+[ -d "$KIT/opencode/agents" ] || { echo "factory-install: no kit at $KIT (opencode/agents missing)." >&2; exit 1; }
+if git -C "$PWD" rev-parse --show-toplevel >/dev/null 2>&1 && [ -n "$(git -C "$PWD" config --get factory.main 2>/dev/null)" ]; then
+  echo "factory-install: run this from a neutral folder (for example $KIT), not from a work repo." >&2; exit 1
+fi
+fails=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+ours() { # path -> true if it is a link into the kit
+  local t
+  [ -L "$1" ] || return 1
+  t=$(readlink "$1")
+  case "$t" in "$KIT"/*) return 0 ;; *) return 1 ;; esac
+}
+plan=''   # lines: target<TAB>link
+add() { plan="$plan$1	$2
+"; }
+
+# Agents and commands: also look in the OpenCode 1 folder names and in the JSON keys.
+json_names() { # key
+  local f
+  for f in "$CFG/opencode.jsonc" "$CFG/opencode.json"; do
+    [ -f "$f" ] || continue
+    grep -oE '"factory[A-Za-z0-9_-]*"[[:space:]]*:[[:space:]]*\{' "$f" | sed -E 's/^"([^"]+)".*/\1/'
+  done
+}
+jn=$(json_names)
+for kind in agents commands; do
+  for src in "$KIT/opencode/$kind"/*.md; do
+    [ -f "$src" ] || continue
+    b=$(basename "$src"); n=${b%.md}
+    link="$CFG/$kind/$b"
+    alt="$CFG/${kind%s}/$b"
+    [ -e "$alt" ] && fail "name clash: $alt exists (OpenCode 1 folder). Rename yours or remove it."
+    if printf '%s\n' "$jn" | grep -qxF "$n"; then
+      fail "name clash: \"$n\" is defined in your global opencode.json(c). Rename yours."
+    fi
+    if [ -e "$link" ] || [ -L "$link" ]; then
+      ours "$link" || fail "name clash: $link exists and is not a link into the kit."
+    fi
+    add "$src" "$link"
+  done
+done
+# Skills: same ID in any global skill folder.
+for src in "$KIT/skills"/*/; do
+  src=${src%/}; id=$(basename "$src")
+  [ -f "$src/SKILL.md" ] || continue
+  link="$CFG/skills/$id"
+  same=0
+  for d in "$CFG/skills/$id" "$HOME/.claude/skills/$id" "$HOME/.agents/skills/$id"; do
+    { [ -e "$d" ] || [ -L "$d" ]; } || continue
+    ours "$d" && continue
+    if diff -rq "$src" "$d" >/dev/null 2>&1 || diff -q "$src/SKILL.md" "$d/SKILL.md" >/dev/null 2>&1; then
+      echo "skill $id: $d has the same text as the kit. Using yours."; same=1
+    else
+      fail "name clash: skill $id exists at $d with other text. Rename or remove yours, or keep it and delete $src."
+    fi
+  done
+  [ "$same" = 1 ] || add "$src" "$link"
+done
+
+case "$mode" in
+  check)
+    while IFS='	' read -r src link; do
+      [ -n "$src" ] || continue
+      if ours "$link" && [ "$(readlink "$link")" = "$src" ]; then echo "ok   $link"; else fail "not linked: $link -> $src"; fi
+    done <<EOT
+$plan
+EOT
+    [ "$fails" -eq 0 ] || exit 1; echo "factory-install: OK"; exit 0 ;;
+  remove)
+    for d in "$CFG/agents" "$CFG/commands" "$CFG/skills"; do
+      for l in "$d"/*; do ours "$l" && rm -f "$l" && echo "removed $l"; done
+    done
+    echo "Restart OpenCode and run: opencode service restart"; exit 0 ;;
+esac
+if [ "$fails" -gt 0 ]; then echo "factory-install: stopped. Nothing was changed." >&2; exit 1; fi
+mkdir -p "$CFG/agents" "$CFG/commands" "$CFG/skills"
+n=0
+while IFS='	' read -r src link; do
+  [ -n "$src" ] || continue
+  if [ "$(readlink "$link" 2>/dev/null)" != "$src" ]; then ln -sfn "$src" "$link"; n=$((n + 1)); fi
+done <<EOT
+$plan
+EOT
+echo "factory-install: $n new links. Restart OpenCode and run: opencode service restart"

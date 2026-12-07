@@ -1,0 +1,100 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-protected: the GitLab CI paths that the
+# factory must never change (the user's rule: CI is company infrastructure).
+#
+# Usage (in a repo or worktree):
+#   factory-protected [--rev REV]...   Print the protected paths, one per line.
+#   factory-protected --match [--rev REV]...
+#                                      Read file paths on stdin. Print each one that
+#                                      is protected. Exit 1 if one or more match.
+# Protected paths:
+#   .gitlab-ci.yml, everything under .gitlab/, each local file that .gitlab-ci.yml
+#   includes (include: local:, and include lists of plain paths, to depth 3), and
+#   each line of <main checkout>/.factory/protected-paths.txt.
+# A line that ends with / protects a folder. A line with * is a pattern.
+# The include parser is simple. It does not read YAML anchors, variables ($VAR) or
+# includes from other projects. Add such paths to protected-paths.txt.
+# --rev REV also reads .gitlab-ci.yml at REV (for example the merge base), so a
+# branch that removes an include line does not unprotect the file.
+# Works with macOS bash 3.2 and BSD awk.
+set -u
+set -f   # No file name globbing: the patterns contain *.
+match=0
+revs=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --match) match=1 ;;
+    --rev) shift; revs="$revs ${1:-}" ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    *) echo "factory-protected: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "factory-protected: not in a git work tree" >&2; exit 2; }
+main=$(git -C "$top" config --local --get factory.main 2>/dev/null || true)
+
+# Print the local include paths in YAML text on stdin.
+includes() {
+  awk -v sq="'" '
+    function clean(v) {
+      sub(/[[:space:]]+#.*$/, "", v)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      gsub("^[\"" sq "]|[\"" sq "]$", "", v)
+      sub(/^\//, "", v)
+      return v
+    }
+    function emit(v,   n, i, parts) {
+      v = clean(v)
+      if (v ~ /^\[/) {
+        gsub(/[][]/, "", v); n = split(v, parts, ",")
+        for (i = 1; i <= n; i++) emit(parts[i])
+        return
+      }
+      if (v == "" || v ~ /:\/\// || v ~ /\$/ || v ~ /^[A-Za-z_]+:/) return
+      if (v ~ /\.ya?ml$/ || v ~ /\*/) print v
+    }
+    /^[^[:space:]#-]/ { inc = ($0 ~ /^include:/) }
+    /^include:[[:space:]]*[^[:space:]]/ { v = $0; sub(/^include:/, "", v); emit(v); next }
+    /(^|[[:space:]-])local:[[:space:]]*[^[:space:]]/ { v = $0; sub(/^.*local:/, "", v); emit(v); next }
+    inc && /^[[:space:]]*-[[:space:]]*[^[:space:]]/ { v = $0; sub(/^[[:space:]]*-/, "", v); emit(v) }
+  '
+}
+
+list() {
+  local seen="" todo=".gitlab-ci.yml" next f r depth=0 p
+  printf '%s\n' ".gitlab-ci.yml" ".gitlab/"
+  while [ -n "$todo" ] && [ "$depth" -lt 4 ]; do
+    next=""
+    for f in $todo; do
+      case " $seen " in *" $f "*) continue ;; esac
+      seen="$seen $f"
+      for p in $( { [ -f "$top/$f" ] && cat "$top/$f"; for r in $revs; do git -C "$top" show "$r:$f" 2>/dev/null; done; } | includes | sort -u); do
+        printf '%s\n' "$p"
+        case "$p" in *'*'*) ;; *) next="$next $p" ;; esac
+      done
+    done
+    todo=$next; depth=$((depth + 1))
+  done
+  if [ -n "$main" ] && [ -f "$main/.factory/protected-paths.txt" ]; then
+    grep -vE '^[[:space:]]*(#|$)' "$main/.factory/protected-paths.txt" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^/##'
+  fi
+}
+
+pats=$(list | sort -u)
+if [ "$match" -eq 0 ]; then printf '%s\n' "$pats"; exit 0; fi
+hit=0
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  while IFS= read -r pat; do
+    [ -n "$pat" ] || continue
+    case "$pat" in
+      */) case "$path" in "$pat"*) echo "$path"; hit=1; break ;; esac ;;
+      *'*'*) # shellcheck disable=SC2254
+             case "$path" in $pat) echo "$path"; hit=1; break ;; esac ;;
+      *) if [ "$path" = "$pat" ]; then echo "$path"; hit=1; break; fi ;;
+    esac
+  done <<EOT
+$pats
+EOT
+done
+exit "$hit"

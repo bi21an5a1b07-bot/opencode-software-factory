@@ -1,0 +1,302 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-gate fast|full
+# The factory floor. It runs on the Mac, in the pre-commit hook and in the agents.
+# There is no CI copy: the work repo gets no factory files.
+# It finds each stack by its files and runs the checks for it.
+# It never contacts a cluster or a registry, and it never deploys or pushes.
+# A missing tool is a WARN, unless .factory/required-tools.txt lists it.
+# Optional slow checks: FACTORY_MUTATION=1 (PIT, mutmut, Stryker),
+# FACTORY_SCAN=1 (trivy, grype; these download vulnerability data).
+# Works with macOS bash 3.2 and BSD tools.
+set -uo pipefail
+MODE="${1:-full}"
+case "$MODE" in fast|full) ;; *) echo "usage: $0 fast|full"; exit 2 ;; esac
+# The base: .factory/BASE (in a request worktree the upstream of its base branch, for
+# example origin/dev; elsewhere the default branch), else factory.defaultBranch.
+BASE=$(cat "$(git rev-parse --show-toplevel)/.factory/BASE" 2>/dev/null || true)
+[ -n "$BASE" ] || BASE=$(git config --get factory.defaultBranch 2>/dev/null || true)
+git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || { echo "factory: no valid base ('$BASE'). Run factory-init in this worktree." >&2; exit 1; }
+REQ_FILE=".factory/required-tools.txt"
+KIT_BIN=$(cd "$(dirname "$0")" && pwd)
+fail=0
+warns=0
+cd "$(git rev-parse --show-toplevel)" || exit 2
+
+run() { echo "+ $*"; if ! "$@"; then echo "FAIL: $*"; fail=1; fi; }
+warn() { echo "WARN: $*"; warns=$((warns + 1)); }
+have() { command -v "$1" >/dev/null 2>&1; }
+required() {
+  [ -f "$REQ_FILE" ] || return 1
+  grep -qxF -- "$1" <<<"$(sed -e 's/#.*//' "$REQ_FILE" | tr -d ' \t\r')"
+}
+# need TOOL: true when TOOL is on PATH. Otherwise WARN, or FAIL when required.
+need() {
+  if have "$1"; then return 0; fi
+  if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+  else warn "$1 is not installed. Skipped. (Add it to $REQ_FILE to make it required.)"; fi
+  return 1
+}
+# anyf PATTERN...: true when at least one file exists (call with unquoted globs).
+anyf() { for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
+section() { echo; echo "== $* =="; }
+# Find files, but skip build output, dependencies and git data.
+findf() {
+  find . \( -name .git -o -name node_modules -o -name target -o -name build \
+    -o -name dist -o -name .venv -o -name venv -o -name .gradle -o -name .tox \) -prune \
+    -o -type f \( "$@" \) -print 2>/dev/null | sed 's#^\./##' | sort
+}
+
+section "test integrity"
+run "$KIT_BIN/factory-integrity" "$BASE"
+
+# ---------- Java and Kotlin: Gradle ----------
+if anyf build.gradle build.gradle.kts settings.gradle settings.gradle.kts; then
+  section "Gradle (Java/Kotlin)"
+  if [ -x ./gradlew ]; then GRADLE=./gradlew
+  elif need gradle; then GRADLE=gradle
+  else GRADLE=""; fi
+  if [ -n "$GRADLE" ]; then
+    gfiles=$(findf -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml')
+    gtext=$(printf '%s\n' "$gfiles" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    # A here-string, not a pipe: with pipefail, grep -q can make a pipe fail.
+    gplugin() { grep -qE "$1" <<<"$gtext"; }
+    lint=""
+    if gplugin 'com\.diffplug\.spotless|spotless'; then lint="$lint spotlessCheck"; fi
+    if gplugin 'org\.jlleitschuh\.gradle\.ktlint|ktlint'; then lint="$lint ktlintCheck"; fi
+    if gplugin 'io\.gitlab\.arturbosch\.detekt|detekt'; then lint="$lint detekt"; fi
+    if [ -z "$lint" ]; then warn "no Spotless, ktlint or detekt plugin found in the Gradle build"; fi
+    if [ "$MODE" = fast ]; then
+      # shellcheck disable=SC2086
+      run "$GRADLE" --quiet $lint classes testClasses
+    else
+      # build = compile + test + check (check includes the lint tasks of the plugins above).
+      # shellcheck disable=SC2086
+      run "$GRADLE" build $lint
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if gplugin 'info\.solidsoft\.pitest'; then run "$GRADLE" pitest
+        else warn "FACTORY_MUTATION=1 but the Gradle PIT plugin (info.solidsoft.pitest) is not configured"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Maven ----------
+if [ -f pom.xml ]; then
+  section "Maven (Java/Kotlin)"
+  if [ -x ./mvnw ]; then MVN=./mvnw
+  elif need mvn; then MVN=mvn
+  else MVN=""; fi
+  if [ -n "$MVN" ]; then
+    poms=$(findf -name pom.xml)
+    mtext=$(printf '%s\n' "$poms" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    mplugin() { grep -qE "$1" <<<"$mtext"; }
+    if [ "$MODE" = fast ]; then
+      if mplugin 'spotless-maven-plugin'; then run "$MVN" --batch-mode --no-transfer-progress --quiet spotless:check; fi
+      run "$MVN" --batch-mode --no-transfer-progress --quiet test-compile
+    else
+      # verify = compile + unit tests (surefire) + integration tests (failsafe) + bound checks.
+      run "$MVN" --batch-mode --no-transfer-progress verify
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if mplugin 'pitest-maven'; then run "$MVN" --batch-mode --no-transfer-progress org.pitest:pitest-maven:mutationCoverage
+        else warn "FACTORY_MUTATION=1 but pitest-maven is not configured in pom.xml"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Python ----------
+if anyf pyproject.toml requirements*.txt setup.py setup.cfg; then
+  section "Python"
+  PYMODE=plain
+  if [ -f uv.lock ] && have uv; then PYMODE=uv
+  elif [ -f poetry.lock ] && have poetry; then PYMODE=poetry
+  elif [ -f uv.lock ]; then need uv || true
+  elif [ -f poetry.lock ]; then need poetry || true
+  fi
+  py() {
+    case "$PYMODE" in
+      uv) uv run --frozen "$@" ;;
+      poetry) poetry run "$@" ;;
+      *) "$@" ;;
+    esac
+  }
+  pyhave() { py sh -c "command -v $1" >/dev/null 2>&1; }
+  pyneed() {
+    if pyhave "$1"; then return 0; fi
+    if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+    else warn "$1 is not installed ($PYMODE). Skipped. (Add it to $REQ_FILE to make it required.)"; fi
+    return 1
+  }
+  pycfg() { grep -qsE "$1" pyproject.toml setup.cfg tox.ini 2>/dev/null; }
+  if pyneed ruff; then
+    run py ruff check .
+    if pycfg '^\[tool\.ruff' || [ -f ruff.toml ] || [ -f .ruff.toml ]; then run py ruff format --check .; fi
+  fi
+  if pycfg '^\[(tool\.)?mypy' || [ -f mypy.ini ] || [ -f .mypy.ini ]; then
+    if pyneed mypy; then run py mypy .; fi
+  elif pycfg '^\[tool\.pyright' || [ -f pyrightconfig.json ]; then
+    if pyneed pyright; then run py pyright; fi
+  else
+    warn "no mypy or pyright config found. Type check skipped."
+  fi
+  if [ "$MODE" = full ]; then
+    if pyneed pytest; then run py pytest -q; fi
+    if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+      if pycfg '^\[(tool\.)?mutmut'; then
+        if pyneed mutmut; then run py mutmut run; fi
+      else warn "FACTORY_MUTATION=1 but mutmut is not configured"; fi
+    fi
+  fi
+fi
+
+# ---------- JavaScript and TypeScript ----------
+if [ -f package.json ]; then
+  section "JavaScript/TypeScript"
+  if [ -f pnpm-lock.yaml ]; then PM=pnpm
+  elif [ -f yarn.lock ]; then PM=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+  else PM=npm; fi
+  if need node && need "$PM"; then
+    hasscript() { node -e 'const s=(require("./package.json").scripts||{}); process.exit(s[process.argv[1]] ? 0 : 1)' "$1"; }
+    bin() { [ -x "node_modules/.bin/$1" ]; }
+    if [ ! -d node_modules ]; then warn "node_modules is missing. Run '$PM install' first. Local tools are skipped."; fi
+    if hasscript lint; then run "$PM" run lint
+    elif anyf eslint.config.* .eslintrc*; then
+      if bin eslint; then run node_modules/.bin/eslint .
+      elif required eslint; then echo "FAIL: required tool eslint is not installed"; fail=1
+      else warn "eslint config found, but eslint is not installed. Skipped."; fi
+    else warn "no lint script and no eslint config"; fi
+    if [ -f tsconfig.json ]; then
+      if hasscript typecheck; then run "$PM" run typecheck
+      elif hasscript type-check; then run "$PM" run type-check
+      elif bin tsc; then run node_modules/.bin/tsc --noEmit
+      elif required tsc; then echo "FAIL: required tool tsc is not installed"; fail=1
+      else warn "tsconfig.json found, but tsc is not installed. Skipped."; fi
+    fi
+    if [ "$MODE" = full ]; then
+      if hasscript test; then run "$PM" run test
+      else warn "package.json has no test script"; fi
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if anyf stryker.conf.* stryker.config.* && bin stryker; then
+          run node_modules/.bin/stryker run --incremental
+        else warn "FACTORY_MUTATION=1 but Stryker is not configured or not installed"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Rust ----------
+if [ -f Cargo.toml ]; then
+  section "Rust"
+  if need cargo; then
+    run cargo fmt --all --check
+    run cargo clippy --all-targets -- -D warnings
+    if [ "$MODE" = full ]; then
+      if need cargo-nextest; then
+        # The factory profile is a tool config: the repo's own .config/nextest.toml wins.
+        if [ -f .factory/nextest.toml ]; then run cargo nextest run --tool-config-file "factory:$PWD/.factory/nextest.toml"
+        else run cargo nextest run; fi
+      else run cargo test; fi
+      if need cargo-mutants; then
+        git diff "$(git merge-base "$BASE" HEAD)" > "${TMPDIR:-/tmp}/factory-pr.diff"
+        run cargo mutants --in-diff "${TMPDIR:-/tmp}/factory-pr.diff"
+      fi
+      if need cargo-deny; then run cargo deny check; fi
+      if grep -rqE 'unsafe[[:space:]]*(\{|fn|impl|trait)' --include='*.rs' --exclude-dir=target . 2>/dev/null; then
+        if cargo +nightly miri --version >/dev/null 2>&1; then run cargo +nightly miri test
+        elif required miri; then echo "FAIL: required tool miri is not installed"; fail=1
+        else warn "unsafe code found, but Miri is not installed. Skipped."; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Helm ----------
+charts=$(findf -name Chart.yaml | grep -v '/charts/' | sed 's#/\{0,1\}Chart\.yaml$##' | sed 's#^$#.#')
+if [ -n "$charts" ]; then
+  section "Helm"
+  if need helm; then
+    have kubeconform || need kubeconform || true
+    while read -r c; do
+      [ -z "$c" ] && continue
+      run helm lint "$c"
+      if grep -qE '^dependencies:' "$c/Chart.yaml" && ! anyf "$c"/charts/*.tgz; then
+        warn "$c has chart dependencies that are not downloaded. helm template skipped. (Run 'helm dependency build $c' yourself.)"
+        continue
+      fi
+      vals=$(cd "$c" && ls values*.yaml values*.yml 2>/dev/null || true)
+      [ -z "$vals" ] && vals="-"
+      for v in $vals; do
+        if [ "$v" = "-" ]; then vflag=""; else vflag="$c/$v"; fi
+        echo "+ helm template factory-gate $c ${vflag:+-f $vflag} | kubeconform"
+        # helm template renders locally. Never add --validate: it contacts the cluster.
+        if [ -n "$vflag" ]; then out=$(helm template factory-gate "$c" -f "$vflag" 2>&1)
+        else out=$(helm template factory-gate "$c" 2>&1); fi
+        # shellcheck disable=SC2181
+        if [ $? -ne 0 ]; then echo "$out"; echo "FAIL: helm template $c $v"; fail=1; continue; fi
+        if have kubeconform; then
+          if ! printf '%s\n' "$out" | kubeconform -strict -summary -ignore-missing-schemas -; then
+            echo "FAIL: kubeconform on $c $v"; fail=1
+          fi
+        fi
+      done
+      if have kube-linter; then run kube-linter lint "$c"; fi
+    done <<HELM_EOF
+$charts
+HELM_EOF
+    if ! have kube-linter && ! have conftest; then need kube-linter || true; fi
+  fi
+fi
+
+# ---------- Docker ----------
+dockerfiles=$(findf -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' -o -name 'Containerfile')
+if [ -n "$dockerfiles" ]; then
+  section "Docker"
+  if need hadolint; then
+    while read -r d; do [ -n "$d" ] && run hadolint "$d"; done <<DOCKER_EOF
+$dockerfiles
+DOCKER_EOF
+  fi
+  if [ "$MODE" = full ] && [ "${FACTORY_SCAN:-0}" = 1 ]; then
+    if need trivy; then run trivy config --exit-code 1 --severity HIGH,CRITICAL .; fi
+    if have grype; then run grype dir:. --fail-on high
+    else warn "grype is not installed. Dependency scan skipped."; fi
+  fi
+fi
+
+# ---------- Kubernetes manifests (outside Helm charts) ----------
+# A manifest is a YAML file with apiVersion: and kind: lines. Helm templates are skipped.
+k8s=""
+while read -r y; do
+  [ -z "$y" ] && continue
+  case "$y" in */templates/*|.github/*|*/.github/*) continue ;; esac
+  if grep -qE '^apiVersion:' "$y" && grep -qE '^kind:' "$y"; then k8s="$k8s$y
+"; fi
+done <<YAML_EOF
+$(findf -name '*.yaml' -o -name '*.yml')
+YAML_EOF
+if [ -n "$k8s" ]; then
+  section "Kubernetes manifests"
+  if need kubeconform; then
+    while read -r m; do
+      [ -n "$m" ] && run kubeconform -strict -summary -ignore-missing-schemas "$m"
+    done <<K8S_EOF
+$k8s
+K8S_EOF
+  fi
+  if [ -d policy ] && have conftest; then
+    while read -r m; do [ -n "$m" ] && run conftest test "$m"; done <<K8S_EOF
+$k8s
+K8S_EOF
+  elif have kube-linter; then
+    while read -r m; do [ -n "$m" ] && run kube-linter lint "$m"; done <<K8S_EOF
+$k8s
+K8S_EOF
+  else
+    need kube-linter || true
+  fi
+fi
+
+echo
+if [ "$fail" -ne 0 ]; then echo "gate ($MODE): FAIL on $(git rev-parse --short HEAD)"; exit 1; fi
+echo "gate ($MODE): OK on $(git rev-parse --short HEAD) ($warns warnings)"

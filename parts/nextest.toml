@@ -1,0 +1,5 @@
+# .factory/nextest.toml (Rust only; not in git). factory-gate passes it with
+# --tool-config-file, so the repo's own .config/nextest.toml wins where both set a value.
+[profile.default]
+retries = 2
+flaky-result = "fail"

@@ -1,0 +1,66 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-approve: the user approves planner task files.
+# It copies .factory/tasks/<ID>.md to .factory/approved/<ID>.md in the home (the folder
+# where the user started OpenCode). Only approved tasks run in the request worktree.
+#
+#   factory-approve --show TASK-ID       Print the task file and its approval code.
+#   factory-approve TASK-ID --code CODE  Approve. CODE must match the task file now,
+#                                        so the approval is for the text that the user saw.
+#   factory-approve TASK-ID              In a terminal: show the task, then ask "yes".
+# The orchestrator may run only the --code form, and OpenCode asks the user first
+# (permission "ask"). The user's click on that prompt is the approval. No other agent
+# may run this command.
+set -euo pipefail
+# OpenCode "Always allow" saves a rule (for example "factory-approve *") that skips
+# the prompt next time. Then a click is no longer an approval, so stop.
+saved_allow() { # word
+  local db="${FACTORY_OPENCODE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+  [ -f "$db" ] || return 1
+  command -v sqlite3 >/dev/null || { echo "factory: sqlite3 not found; cannot check saved OpenCode approvals." >&2; return 0; }
+  [ "$(sqlite3 -readonly "$db" "select count(*) from permission where action = 'shell' and (resource like '%$1%' or resource = '*')" 2>/dev/null || echo 1)" != 0 ]
+}
+usage() { echo "usage: factory-approve --show TASK-ID | factory-approve TASK-ID [--code CODE]"; exit 2; }
+show=0; code=''; t=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --show) show=1 ;;
+    --code) shift; code=${1:-} ;;
+    -*) usage ;;
+    *) [ -z "$t" ] || usage; t=$1 ;;
+  esac
+  shift
+done
+[ -n "$t" ] || usage
+case "$t" in *[!A-Za-z0-9_-]*) echo "factory-approve: bad task ID $t"; exit 1 ;; esac
+[ -n "$(git config --local --get factory.main || true)" ] || { echo "factory-approve: the factory is not on for this repo."; exit 1; }
+HOMEDIR=$(git rev-parse --show-toplevel)
+[ ! -f "$HOMEDIR/.factory/REQUEST" ] || { echo "factory-approve: $HOMEDIR is a request worktree. Approve in the home."; exit 1; }
+src="$HOMEDIR/.factory/tasks/$t.md"
+dst="$HOMEDIR/.factory/approved/$t.md"
+[ -f "$src" ] || { echo "factory-approve: $src not found"; exit 1; }
+if command -v shasum >/dev/null; then sum=$(shasum -a 256 "$src"); else sum=$(sha256sum "$src"); fi
+now=$(printf '%s' "$sum" | cut -c1-12)
+if [ "$show" -eq 1 ]; then
+  printf '%s\n' "----- $src -----"; cat "$src"; printf '%s\n' "-----"
+  if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then echo "Changes since the last approval:"; diff "$dst" "$src" || true; fi
+  echo "Approval code: $now"
+  echo "To approve: factory-approve $t --code $now"
+  exit 0
+fi
+if [ -f "$dst" ] && cmp -s "$src" "$dst"; then echo "$t: already approved"; exit 0; fi
+if [ -n "$code" ] && saved_allow factory-approve; then
+  echo "$t: NOT approved. OpenCode has a saved \"Always allow\" rule for factory-approve (or for all shell commands)."
+  echo "Each approval must be your click. Remove the rule (factory-setup.md, D6), then ask again."
+  exit 1
+fi
+if [ -n "$code" ]; then
+  [ "$code" = "$now" ] || { echo "$t: NOT approved. The code does not match the task file now (code now: $now). Show the task again."; exit 1; }
+else
+  [ -t 0 ] || { echo "factory-approve: no terminal. Use --code (see --show)."; exit 1; }
+  printf '%s\n' "----- $src -----"; cat "$src"; printf '%s\n' "-----"
+  read -rp "Approve $t? Type yes: " ans
+  [ "$ans" = yes ] || { echo "$t: not approved"; exit 1; }
+fi
+mkdir -p "$HOMEDIR/.factory/approved"
+cp "$src" "$dst"
+echo "$t: approved (code $now)"

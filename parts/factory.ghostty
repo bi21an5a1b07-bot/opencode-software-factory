@@ -1,0 +1,13 @@
+# ~/.config/ghostty/factory.ghostty
+# Factory settings for Ghostty. Your main config loads this file with one
+# config-file line. Ghostty reads config-file files after the main file,
+# so a key here overrides the same key in your main file. Remove any line
+# here that you do not want to override.
+
+macos-option-as-alt = left          # left Option = Alt for OpenCode, Worktrunk and shell keys
+clipboard-paste-protection = true   # confirm unsafe multi-line pastes
+confirm-close-surface = true        # ask before a window with a running agent closes
+
+# Keep AppleScript off unless you use it. When it is on, any app that you
+# allow in macOS Automation settings can type into your terminals.
+macos-applescript = false

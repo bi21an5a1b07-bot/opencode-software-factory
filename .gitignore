@@ -1,0 +1,6 @@
+.kitout/
+.kitout-ext/
+__pycache__/
+*.pyc
+*.bak*
+.DS_Store

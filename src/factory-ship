@@ -1,0 +1,230 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-ship REQ [--title TEXT] [--body-file FILE]
+# The finish of a request, after the user accepts it: push the request branch factory/REQ
+# to the remote of its base branch, and open a merge request (GitLab) or a pull request
+# (GitHub) into the base branch. Run it in the home. Only the orchestrator runs it, and
+# OpenCode asks the user first (permission "ask"). Their click is the acceptance.
+#
+# Checks before the push (each one stops the push):
+# - The request file exists. The branch is factory/REQ, its worktree is on it.
+# - The branch is not the base, not the target, not main or master, and not a name in
+#   the local git setting factory.protectedBranches (space separated patterns).
+# - factory-sync REQ --check prints DONE (target merged in, clean, no lock, APPROVE).
+# - The remote branch, if it exists, is an ancestor of HEAD (no force-push ever).
+# The push: git push <remote> refs/heads/factory/REQ:refs/heads/factory/REQ, with the
+# hooks on (the pre-push hook checks the APPROVE note and the protected files again).
+# GitHub: gh pr create --base <target> after the push, with the user's own gh login.
+# GitLab (path "glab"): a plain push, then glab mr create with the user's own glab login
+#   (source = the request branch, target = the base branch, no prompt). Before the push,
+#   the script asks glab for the open merge requests of the branch. If glab is missing or
+#   that call fails (login, network, project), it uses path "push options" instead:
+#   the push itself carries merge_request.create, merge_request.target and
+#   merge_request.title (GitLab push options). A push option acts only when the push
+#   changes the branch on the remote, so there is no fallback after the plain push.
+# The script prints "path: glab" or "path: push options (fallback: reason)", and appends
+# ship_path= and mr= to the request file. The host comes from the remote URL: github.com
+# is GitHub. Every other host is GitLab. The user can override it with
+# git config --local factory.forge gitlab (or github).
+# Body (version 3.5, optional): --body-file FILE sets the text of the merge request (pull
+#   request). FILE must be a plain file in <home>/.factory/review/ (no link). Rules, checked
+#   BEFORE any push (a wrong body stops with exit 1 and nothing is pushed):
+#   - 40 lines or fewer and 6000 bytes or fewer, no NUL byte, no token-like text
+#     (glpat-, ghp_, github_pat_, AKIA, a private key header);
+#   - these "## " headings, each one time and in this order: Why, What changed, Scope,
+#     (Tradeoffs, optional), Blast Radius, Verification. No other "## " heading.
+#   The factory line ("Factory request ... Accepted by the user.") is added after the body.
+#   With no --body-file the text is the factory line alone, as in 3.4. glab and gh get the body
+#   as it is. The GitLab push option merge_request.description cannot hold a line break, so the
+#   fallback path writes each break as the two characters \n (GitLab turns them back into line
+#   breaks). A body with a backslash is not sent on that path: the factory line is used and
+#   the script says so. The title idea is "type(scope): subject" (the orchestrator writes it).
+#   Exit codes, forge detection, the glab path, the fallback and exit 5 do not change.
+# It never uses --force, --force-with-lease, a + refspec, --no-verify or a token.
+# Exit: 0 pushed and merge request open, 1 refused, 2 usage, 3 push failed (network or
+# login), 5 pushed but no merge request or pull request (the user opens it; the command is printed).
+# Works with macOS bash 3.2.
+set -u
+usage() { echo "usage: factory-ship REQ [--title TEXT] [--body-file FILE]" >&2; exit 2; }
+REQ=${1:-}; shift || true
+case "$REQ" in ''|*[!a-z0-9-]*) usage ;; esac
+TITLE=""; BODYFILE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --title) shift; TITLE=${1:-} ;;
+    --body-file) shift; BODYFILE=${1:-}; [ -n "$BODYFILE" ] || usage ;;
+    *) usage ;;
+  esac
+  shift
+done
+case "$TITLE" in *"
+"*) echo "factory-ship: the title must be one line." >&2; exit 2 ;; esac
+[ ${#TITLE} -le 120 ] || { echo "factory-ship: the title is longer than 120 characters." >&2; exit 2; }
+for t in jq wt git; do command -v "$t" >/dev/null || { echo "factory-ship: $t is not installed." >&2; exit 1; }; done
+KIT_BIN=$(cd "$(dirname "$0")" && pwd)
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
+refuse() { echo "factory-ship: REFUSED. $*" >&2; exit 1; }
+rq() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+# OpenCode "Always allow" for factory-ship would skip the user's click. Then stop.
+saved_allow() {
+  local db="${FACTORY_OPENCODE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+  [ -f "$db" ] || return 1
+  command -v sqlite3 >/dev/null || { echo "factory: sqlite3 not found; cannot check saved OpenCode approvals." >&2; return 0; }
+  [ "$(sqlite3 -readonly "$db" "select count(*) from permission where action = 'shell' and (resource like '%factory-ship%' or resource = '*')" 2>/dev/null || echo 1)" != 0 ]
+}
+saved_allow && refuse "OpenCode has a saved \"Always allow\" rule for factory-ship (or for all shell commands). Each ship must be the user's click. Remove the rule (factory-setup.md, D6)."
+
+HOMEDIR=$(git rev-parse --show-toplevel 2>/dev/null) || refuse "not in a git work tree."
+REQFILE="$HOMEDIR/.factory/requests/$REQ"
+[ -f "$REQFILE" ] || refuse "no request $REQ in $HOMEDIR/.factory/requests/. Run it in the home."
+BR="factory/$REQ"
+[ "$(rq branch "$REQFILE")" = "$BR" ] || refuse "the request file names branch '$(rq branch "$REQFILE")', not $BR."
+BASE=$(rq base "$REQFILE"); REMOTE=$(rq remote "$REQFILE"); TARGET=$(rq target "$REQFILE"); UP=$(rq upstream "$REQFILE")
+[ -n "$BASE" ] && [ -n "$REMOTE" ] && [ -n "$TARGET" ] && [ -n "$UP" ] || refuse "$REQFILE has no base, remote, target or upstream."
+[ -n "$TITLE" ] || TITLE="$REQ"
+
+# The optional body: all checks here, before any push.
+BODY=''
+if [ -n "$BODYFILE" ]; then
+  case "$BODYFILE" in /*) bf=$BODYFILE ;; *) bf="$PWD/$BODYFILE" ;; esac
+  [ -f "$bf" ] && [ ! -L "$bf" ] || refuse "the body file $BODYFILE is not a plain file."
+  bd=$(cd "$(dirname "$bf")" && pwd -P) || refuse "the body file folder is not readable."
+  hd=$(cd "$HOMEDIR" && pwd -P)
+  [ "$bd" = "$hd/.factory/review" ] || refuse "the body file must be in $hd/.factory/review/ (it is in $bd)."
+  [ "$(wc -c < "$bf" | tr -d ' ')" -le 6000 ] || refuse "the body is longer than 6000 bytes."
+  [ "$(wc -l < "$bf" | tr -d ' ')" -le 40 ] || refuse "the body is longer than 40 lines. Make it shorter."
+  [ "$(tr -d '\000' < "$bf" | wc -c | tr -d ' ')" = "$(wc -c < "$bf" | tr -d ' ')" ] || refuse "the body has a NUL byte."
+  if grep -Eq 'glpat-|ghp_|github_pat_|AKIA[0-9A-Z]|BEGIN [A-Z ]*PRIVATE KEY' "$bf"; then refuse "the body has a token-like text. Remove it."; fi
+  heads=$(grep '^## ' "$bf" | sed 's/[[:space:]]*$//' | tr '\n' '|')
+  case "$heads" in
+    '## Why|## What changed|## Scope|## Blast Radius|## Verification|'|'## Why|## What changed|## Scope|## Tradeoffs|## Blast Radius|## Verification|') ;;
+    *) refuse "the body headings are wrong. Use, in this order: ## Why, ## What changed, ## Scope, (## Tradeoffs,) ## Blast Radius, ## Verification. Found: ${heads:-none}" ;;
+  esac
+  BODY=$(cat "$bf")
+fi
+
+# The pushed branch name: always factory/REQ, never a base or protected name.
+for n in "$BASE" "$TARGET" main master; do
+  [ "$BR" != "$n" ] || refuse "$BR is the name of the base or the default branch."
+done
+for pat in $(git config --get factory.protectedBranches 2>/dev/null || true); do
+  # shellcheck disable=SC2254
+  case "$BR" in $pat) refuse "$BR matches the protected branch pattern $pat (factory.protectedBranches)." ;; esac
+done
+
+WT=$(wt -C "$HOMEDIR" list --format=json </dev/null | jq -r --arg b "$BR" '.items[] | select(.branch == $b) | .worktree.path // empty' | head -n 1)
+[ -n "$WT" ] && [ -d "$WT" ] || refuse "no worktree for $BR."
+[ "$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null)" = "$BR" ] || refuse "$WT is not on $BR."
+
+# Done check: fetch, target merged in, clean, no lock, APPROVE on HEAD.
+if ! "$KIT_BIN/factory-sync" "$REQ" --check; then
+  refuse "factory-sync $REQ --check is not DONE. Nothing is pushed."
+fi
+HEAD_SHA=$(git -C "$WT" rev-parse HEAD)
+FOOT="Factory request $REQ. Verified and reviewed by the factory at $HEAD_SHA (APPROVE). Accepted by the user."
+if [ -n "$BODY" ]; then DESC="$BODY
+
+$FOOT"; else DESC="$FOOT"; fi
+
+# The host of the remote.
+URL=$(git -C "$WT" remote get-url --push "$REMOTE" 2>/dev/null || true)
+[ -n "$URL" ] || refuse "remote $REMOTE has no URL."
+FORGE=$(git config --get factory.forge 2>/dev/null || true)
+if [ -z "$FORGE" ]; then
+  host=$(printf '%s\n' "$URL" | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#[:/].*$##')
+  case "$host" in
+    github.com) FORGE=github ;;
+    *) FORGE=gitlab ;;
+  esac
+fi
+case "$FORGE" in gitlab|github) ;; *) refuse "factory.forge is '$FORGE'. Use gitlab or github." ;; esac
+
+# No force-push: the remote branch, if it exists, must be an ancestor of HEAD.
+rsha=$(git -C "$WT" ls-remote --heads "$REMOTE" "refs/heads/$BR" </dev/null | cut -f1) || {
+  echo "factory-ship: STOP. git ls-remote $REMOTE failed (offline or login)." >&2; exit 3; }
+if [ -n "$rsha" ]; then
+  git -C "$WT" cat-file -e "$rsha^{commit}" 2>/dev/null || refuse "$REMOTE has $BR at $rsha, which this Mac does not have. Someone else pushed to it. The user decides."
+  git -C "$WT" merge-base --is-ancestor "$rsha" "$HEAD_SHA" || refuse "$REMOTE has $BR at $rsha, which is not in HEAD. A push would need force. The user decides."
+fi
+
+# The GitLab path. glab must work before the push, because a push option cannot act
+# on a branch that is already up to date on the remote.
+PATHNAME=''; FALLBACK_WHY=''; OPEN_MR=''
+if [ "$FORGE" = gitlab ]; then
+  if ! command -v glab >/dev/null 2>&1; then
+    FALLBACK_WHY="glab is not installed"
+  elif ! mrs=$(cd "$WT" && glab mr list --source-branch "$BR" --target-branch "$TARGET" --output json </dev/null 2>/dev/null) \
+       || ! printf '%s' "$mrs" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    FALLBACK_WHY="glab could not list the merge requests (login, network or project)"
+  else
+    PATHNAME=glab
+    OPEN_MR=$(printf '%s' "$mrs" | jq -r '[.[] | select(.web_url != null) | .web_url] | first // empty')
+  fi
+  if [ -z "$PATHNAME" ]; then PATHNAME="push options"; fi
+else
+  PATHNAME=gh
+fi
+if [ -n "$FALLBACK_WHY" ]; then
+  echo "factory-ship: path: push options (fallback: $FALLBACK_WHY)"
+else
+  echo "factory-ship: path: $PATHNAME"
+fi
+echo "factory-ship: pushing $BR ($HEAD_SHA) to $REMOTE ($FORGE). Merge request target: $TARGET."
+set -- push --porcelain
+if [ "$PATHNAME" = "push options" ]; then
+  set -- "$@" -o merge_request.create -o "merge_request.target=$TARGET" -o "merge_request.title=$TITLE"
+  if [ -n "$BODY" ]; then
+    case "$BODY" in
+      *\\*) echo "factory-ship: the body has a backslash, and a push option cannot hold it. The merge request gets the factory line only. Add the body by hand." ;;
+      *) opt=$(printf '%s\n\n%s\n' "$BODY" "$FOOT" | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }')
+         set -- "$@" -o "merge_request.description=$opt" ;;
+    esac
+  fi
+fi
+if ! out=$(git -C "$WT" "$@" "$REMOTE" "refs/heads/$BR:refs/heads/$BR" </dev/null 2>&1); then
+  printf '%s\n' "$out" >&2
+  echo "factory-ship: STOP. git push failed. Read the lines above (hook, network or login)." >&2
+  exit 3
+fi
+printf '%s\n' "$out"
+printf 'shipped=%s %s\nship_path=%s\n' "$HEAD_SHA" "$(date '+%Y-%m-%d %H:%M %Z')" "$PATHNAME" >> "$REQFILE"
+done_mr() { printf 'mr=%s\n' "$1" >> "$REQFILE"; echo "factory-ship: $2: $1"; exit 0; }
+
+if [ "$FORGE" = gitlab ]; then
+  if [ "$PATHNAME" = "push options" ]; then
+    mr=$(printf '%s\n' "$out" | sed -n 's#^remote:[[:space:]]*\(https://[^[:space:]]*merge_requests/[0-9][0-9]*\).*#\1#p' | head -n 1)
+    [ -z "$mr" ] || done_mr "$mr" "merge request"
+    echo "factory-ship: pushed, but GitLab printed no merge request URL. Open it yourself: $BR into $TARGET." >&2
+    exit 5
+  fi
+  [ -z "$OPEN_MR" ] || done_mr "$OPEN_MR" "merge request exists"
+  if res=$(cd "$WT" && glab mr create --source-branch "$BR" --target-branch "$TARGET" --title "$TITLE" --description "$DESC" --push=false --no-editor --yes </dev/null 2>&1); then
+    mr=$(printf '%s\n' "$res" | grep -Eo 'https://[^[:space:]]*merge_requests/[0-9]+' | head -n 1)
+    [ -z "$mr" ] || done_mr "$mr" "merge request"
+    echo "factory-ship: glab created the merge request but printed no URL."; exit 0
+  fi
+  printf '%s\n' "$res" >&2
+  echo "factory-ship: pushed, but glab mr create failed. The branch is on the remote, so push options cannot help now. Open the merge request yourself: glab mr create --source-branch $BR --target-branch $TARGET" >&2
+  exit 5
+fi
+# GitHub
+# The compare link only for a github.com URL; else name the branches.
+case "$URL" in
+  *github.com[:/]*)
+    path=$(printf '%s\n' "$URL" | sed -E 's#^[a-z+]+://##; s#^[^@/]*@##; s#^github\.com[:/]##; s#\.git$##')
+    compare="https://github.com/$path/compare/$TARGET...$BR?expand=1" ;;
+  *) compare="$BR into $TARGET (remote $REMOTE)" ;;
+esac
+if ! command -v gh >/dev/null 2>&1; then
+  echo "factory-ship: pushed. gh is not installed. Open the pull request yourself: $compare" >&2; exit 5
+fi
+if pr=$(cd "$WT" && gh pr view "$BR" --json url --jq .url 2>/dev/null) && [ -n "$pr" ]; then
+  done_mr "$pr" "pull request exists"
+fi
+if pr=$(cd "$WT" && gh pr create --base "$TARGET" --head "$BR" --title "$TITLE" --body "$DESC" </dev/null 2>&1); then
+  url=$(printf '%s\n' "$pr" | grep -Eo 'https://[^[:space:]]+' | tail -n 1)
+  done_mr "${url:-$pr}" "pull request"
+fi
+printf '%s\n' "$pr" >&2
+echo "factory-ship: pushed, but gh pr create failed (login?). Open the pull request yourself: $compare" >&2
+exit 5

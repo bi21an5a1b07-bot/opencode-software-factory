@@ -1,0 +1,36 @@
+# .github/workflows/factory.yml
+# Deterministic gates only. No agent, no model key, no secrets, no cluster or registry access.
+# Keep only the setup steps for the stacks that this repo uses. Action versions were
+# the latest releases on Nov 17, 2026; check them before you merge.
+name: factory-gates
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Java / Kotlin
+      # - uses: actions/setup-java@v6
+      #   with: { distribution: temurin, java-version: "21" }
+      # - uses: gradle/actions/setup-gradle@v6
+      # Python
+      # - uses: astral-sh/setup-uv@v10
+      # - run: uv sync --frozen
+      # JavaScript / TypeScript
+      # - uses: actions/setup-node@v7
+      #   with: { node-version: "22" }
+      # - run: npm ci
+      # Rust
+      # - uses: dtolnay/rust-toolchain@stable
+      #   with: { components: "rustfmt, clippy" }
+      # Helm, Kubernetes, Docker linters
+      # - uses: azure/setup-helm@v5
+      # - run: <install kubeconform, kube-linter and hadolint from their release pages>
+      - name: Gates
+        run: scripts/factory/gate.sh full
+        env:
+          FACTORY_BASE: origin/${{ github.base_ref }}

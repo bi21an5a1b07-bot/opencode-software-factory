@@ -1,0 +1,396 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-init: set up the factory in one repo or worktree.
+# Nothing it creates is tracked by git. It never edits .gitignore or a tracked file.
+#
+# Usage:
+#   factory-init --main [DIR]   Turn on the factory for the repo of DIR (default: current
+#                               folder). DIR becomes the main checkout (the shared .factory/).
+#   factory-init [DIR]          Set up one worktree: link the config. A home (any branch
+#                               that is not factory/*) gets its own .factory/ state. A
+#                               request worktree (factory/<REQ>) gets copies from its home.
+#   factory-init --hook DIR     For the Worktrunk pre-start hook. Like [DIR], but it does
+#                               nothing when the factory is not on for this repo.
+#   factory-init --check [DIR]  Check the setup. Exit 1 on a FAIL line.
+#   factory-init --remove [DIR] Turn off the factory hooks for the repo (keeps .factory/ data).
+# Idempotent: a second run changes nothing (no duplicate exclude lines, the saved
+# original hooks path is never overwritten, hook wrappers are rewritten with the same
+# text, files in .factory/ are created only when missing). It repairs drift: a hooks
+# path that a hook manager reset, a missing config link, a missing exclude line or
+# hook wrapper. A changed default branch on origin gives a WARN; it never switches.
+# --main in a sibling worktree of an initialized repo sets up that worktree only.
+# Works with macOS bash 3.2 and BSD tools.
+set -u
+KIT="${FACTORY_KIT:-$HOME/factory-kit}"
+EXCLUDES='/.factory/
+/.opencode/opencode.jsonc'
+CONFIG_LINK='.opencode/opencode.jsonc'
+mode=worktree
+case "${1:-}" in
+  --main) mode=main; shift ;;
+  --hook) mode=hook; shift ;;
+  --check) mode=check; shift ;;
+  --remove) mode=remove; shift ;;
+  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+  -*) echo "factory-init: unknown option $1" >&2; exit 2 ;;
+esac
+dir="${1:-$PWD}"
+fails=0
+say() { [ "$mode" = hook ] || echo "$*"; }
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+
+if ! top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null); then
+  [ "$mode" = hook ] && exit 0
+  echo "factory-init: $dir is not in a git work tree" >&2; exit 2
+fi
+common=$(cd "$top" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
+# The kit is not a work project. Never turn the factory on in the kit repo.
+kit_real=$(cd "$KIT" 2>/dev/null && pwd -P || true)
+top_real=$(cd "$top" && pwd -P)
+if [ -n "$kit_real" ]; then
+  case "$top_real/" in
+    "$kit_real/"*)
+      [ "$mode" = hook ] && exit 0
+      echo "factory-init: $top is the factory kit ($KIT), not a work project. Stop." >&2; exit 2 ;;
+  esac
+fi
+if [ -f "$top/opencode/factory-repo.jsonc" ] && [ -f "$top/bin/factory-init" ]; then
+  [ "$mode" = hook ] && exit 0
+  echo "factory-init: $top looks like a copy of the factory kit, not a work project. Stop." >&2; exit 2
+fi
+hooks_dir="$common/factory-hooks"
+main=$(git -C "$top" config --local --get factory.main 2>/dev/null || true)
+
+if [ "$mode" = hook ] && [ -z "$main" ]; then
+  exit 0   # The factory is not on for this repo. Do nothing.
+fi
+
+# The default branch: main or master. Detected once by --main, kept in the local git
+# config as factory.defaultBranch (never committed). Order: origin/HEAD, then Worktrunk,
+# then whichever of main and master exists. Both or neither: the user decides.
+detect_default() {
+  local b="" have=""
+  b=$(git -C "$top" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  b=${b#origin/}
+  if [ -z "$b" ] && command -v wt >/dev/null 2>&1; then
+    b=$(wt -C "$top" config state default-branch get 2>/dev/null </dev/null | tail -n 1 || true)
+  fi
+  if [ -z "$b" ]; then
+    for c in main master; do
+      if git -C "$top" show-ref --verify --quiet "refs/heads/$c" || \
+         git -C "$top" show-ref --verify --quiet "refs/remotes/origin/$c"; then have="$have $c"; fi
+    done
+    case "$have" in " main"|" master") b=${have# } ;; esac
+  fi
+  case "$b" in
+    main|master) printf '%s\n' "$b" ;;
+    *) return 1 ;;
+  esac
+}
+
+# A path that git tracks must never be touched.
+tracked() { [ -n "$(git -C "$top" ls-files -- "$1" 2>/dev/null)" ]; }
+
+add_excludes() {
+  local ex="$common/info/exclude" line
+  mkdir -p "$common/info"
+  [ -f "$ex" ] || : > "$ex"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qxF -- "$line" "$ex" || printf '%s\n' "$line" >> "$ex"
+  done <<EOT
+$EXCLUDES
+EOT
+}
+
+# Copy one file only if the target does not exist (never overwrite the user's data).
+seed() { [ -e "$2" ] || cp "$1" "$2"; }
+
+link_config() { # worktree
+  local wt=$1 target="$KIT/opencode/factory-repo.jsonc"
+  if tracked "$CONFIG_LINK" || tracked .factory; then
+    fail "$wt: git tracks $CONFIG_LINK or .factory. Stop: the factory must not change tracked files."
+    return 1
+  fi
+  mkdir -p "$wt/.opencode"
+  if [ -L "$wt/$CONFIG_LINK" ] || [ ! -e "$wt/$CONFIG_LINK" ]; then
+    ln -sfn "$target" "$wt/$CONFIG_LINK"
+  else
+    fail "$wt/$CONFIG_LINK exists and is not a link. Move it away, then run again."
+    return 1
+  fi
+}
+
+install_hooks() {
+  local cur prev name f saved
+  cur=$(git -C "$top" config --local --get core.hooksPath 2>/dev/null || true)
+  if [ "$cur" != "$hooks_dir" ]; then
+    saved=$(git -C "$top" config --local --get factory.prevHooksPath 2>/dev/null || true)
+    if [ -n "$saved" ] && { [ "$cur" = "$saved" ] || { [ -z "$cur" ] && [ "$saved" = "$common/hooks" ]; }; }; then
+      # A hook manager (for example husky on npm install) set its path again. The
+      # factory hooks chain to that path already, so take the setting back.
+      git -C "$top" config --local core.hooksPath "$hooks_dir"
+      echo "factory-init: core.hooksPath was reset to '${cur:-<unset>}' (by a hook manager?). Set it back to $hooks_dir." >&2
+      cur=$hooks_dir
+    elif [ -n "$saved" ]; then
+      fail "core.hooksPath changed to '$cur' after the factory set it. Decide which hooks to keep, then run: factory-init --remove and factory-init --main"
+      return 1
+    fi
+  fi
+  if [ "$cur" != "$hooks_dir" ]; then
+    # The hooks that ran before. Empty core.hooksPath means git's default folder.
+    prev=${cur:-$common/hooks}
+    git -C "$top" config --local factory.prevHooksPath "$prev"
+    git -C "$top" config --local core.hooksPath "$hooks_dir"
+    say "core.hooksPath: $hooks_dir (the factory hooks run first, then the hooks in $prev)"
+  fi
+  prev=$(git -C "$top" config --local --get factory.prevHooksPath)
+  case "$prev" in /*) ;; *) prev="$top/$prev" ;; esac
+  mkdir -p "$hooks_dir"
+  # One wrapper for each hook that the factory uses or that existed before.
+  for name in pre-commit pre-push $(ls "$prev" 2>/dev/null); do
+    case "$name" in *.sample|*.*) continue ;; esac
+    [ "$name" = pre-commit ] || [ "$name" = pre-push ] || [ -x "$prev/$name" ] || continue
+    f="$hooks_dir/$name"
+    printf '#!/bin/bash\nexec "%s/hooks/dispatch" %s "$@"\n' "$KIT" "$name" > "$f.tmp"
+    chmod +x "$f.tmp"
+    mv "$f.tmp" "$f"
+  done
+}
+
+# Read one key of a request file (key=value). Never source the file.
+rq() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+
+# A request worktree (branch factory/<REQ>) gets read-only copies from its home: the
+# folder where the user started OpenCode. FACTORY_HOME and FACTORY_REQ come from factory-run;
+# later runs read .factory/HOME. FACTORY_TASK (from factory-run) selects the handoff.
+setup_request() { # worktree path, branch
+  local wt=$1 br=$2 home req rf f d cur
+  req=${br#factory/}
+  home=${FACTORY_HOME:-}
+  [ -n "$home" ] || home=$(cat "$wt/.factory/HOME" 2>/dev/null || true)
+  if [ -z "$home" ]; then
+    # The Worktrunk hook at creation, before factory-run knows the home: config link only.
+    git -C "$top" config --local --get factory.defaultBranch > "$wt/.factory/BASE" 2>/dev/null || true
+    return 0
+  fi
+  rf="$home/.factory/requests/$req"
+  if [ ! -f "$rf" ]; then
+    fail "$wt: no request file $rf. Run factory-run --start $req in the home $home."
+    return 1
+  fi
+  printf '%s\n' "$home" > "$wt/.factory/HOME"
+  cp "$rf" "$wt/.factory/REQUEST"
+  rq upstream "$rf" > "$wt/.factory/BASE"
+  for f in notes.md required-tools.txt nextest.toml; do
+    [ -f "$home/.factory/$f" ] && cp "$home/.factory/$f" "$wt/.factory/$f"
+  done
+  for d in specs approved; do
+    rm -rf "$wt/.factory/$d"
+    if [ -d "$home/.factory/$d" ]; then
+      mkdir -p "$wt/.factory/$d"
+      cp -R "$home/.factory/$d/." "$wt/.factory/$d/"
+    fi
+  done
+  # The agreed understanding of the request (terms and success criteria from the grill).
+  rm -f "$wt/.factory/UNDERSTANDING.md"
+  [ -f "$home/.factory/docs/$req-understanding.md" ] && cp "$home/.factory/docs/$req-understanding.md" "$wt/.factory/UNDERSTANDING.md"
+  # Agents read the task files from .factory/tasks in a request worktree.
+  rm -rf "$wt/.factory/tasks"
+  [ -d "$wt/.factory/approved" ] && cp -R "$wt/.factory/approved" "$wt/.factory/tasks"
+  # The handoff of the current task. When the task changes, the files of the last task
+  # move to .factory/handoff/done/<task>/, and TASK_START records the HEAD where the new
+  # task starts (the verifier and reviewer check the task diff from there).
+  if [ -n "${FACTORY_TASK:-}" ]; then
+    mkdir -p "$wt/.factory/handoff"
+    cur=$(cat "$wt/.factory/TASK" 2>/dev/null || true)
+    if [ "$cur" != "$FACTORY_TASK" ]; then
+      if [ -n "$cur" ]; then
+        mkdir -p "$wt/.factory/handoff/done/$cur"
+        for f in "$wt/.factory/handoff"/*.md; do
+          [ -f "$f" ] && mv "$f" "$wt/.factory/handoff/done/$cur/"
+        done
+      fi
+      printf '%s\n' "$FACTORY_TASK" > "$wt/.factory/TASK"
+      git -C "$wt" rev-parse HEAD > "$wt/.factory/TASK_START"
+    fi
+    for f in "$home/.factory/handoff/$FACTORY_TASK"/to-*.md; do
+      [ -f "$f" ] && cp "$f" "$wt/.factory/handoff/"
+    done
+  fi
+  return 0
+}
+
+# A home: any worktree that is not a request worktree. The user starts OpenCode there and
+# the orchestrator keeps its state there. The main checkout is a home too.
+setup_home() { # worktree path
+  local wt=$1 f
+  mkdir -p "$wt/.factory/specs" "$wt/.factory/tasks" "$wt/.factory/approved" "$wt/.factory/requests" "$wt/.factory/handoff"
+  # Repo-wide files: copy them from the main checkout once, else from the kit.
+  for f in notes.md required-tools.txt; do
+    if [ -f "$main/.factory/$f" ]; then seed "$main/.factory/$f" "$wt/.factory/$f"; else seed "$KIT/templates/$f" "$wt/.factory/$f"; fi
+  done
+  seed "$KIT/templates/ledger.md" "$wt/.factory/ledger.md"
+  seed "$KIT/templates/findings.md" "$wt/.factory/findings.md"
+  seed "$KIT/templates/task-template.md" "$wt/.factory/tasks/TEMPLATE.md"
+  if [ -f "$wt/Cargo.toml" ] && [ -f "$main/.factory/nextest.toml" ]; then seed "$main/.factory/nextest.toml" "$wt/.factory/nextest.toml"; fi
+}
+
+setup_worktree() { # worktree path
+  local wt=$1 br
+  link_config "$wt" || return 1
+  mkdir -p "$wt/.factory"
+  printf '%s\n' "$main" > "$wt/.factory/MAIN"
+  br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  case "$br" in
+    factory/*) setup_request "$wt" "$br" || return 1 ;;
+    *)
+      # Agents read the default branch (main or master) from .factory/BASE.
+      git -C "$top" config --local --get factory.defaultBranch > "$wt/.factory/BASE" 2>/dev/null || true
+      [ "$wt" = "$main" ] || setup_home "$wt" ;;
+  esac
+  return 0
+}
+
+check() {
+  local ex="$common/info/exclude" line cur out
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    grep -qxF -- "$line" "$ex" 2>/dev/null || fail "$ex has no line $line"
+  done <<EOT
+$EXCLUDES
+EOT
+  [ -n "$main" ] || fail "the factory is not on for this repo (no factory.main). Run factory-init --main"
+  case "$(git -C "$top" config --local --get factory.defaultBranch 2>/dev/null)" in
+    main|master) ;;
+    *) fail "factory.defaultBranch is not main or master. Run factory-init --main" ;;
+  esac
+  cur=$(git -C "$top" config --get core.hooksPath 2>/dev/null || true)
+  [ "$cur" = "$hooks_dir" ] || fail "core.hooksPath is '$cur', not $hooks_dir"
+  [ -x "$hooks_dir/pre-commit" ] && [ -x "$hooks_dir/pre-push" ] || fail "factory hook wrappers are missing in $hooks_dir"
+  [ "$(readlink "$top/$CONFIG_LINK" 2>/dev/null)" = "$KIT/opencode/factory-repo.jsonc" ] || fail "$top/$CONFIG_LINK is not a link to $KIT/opencode/factory-repo.jsonc"
+  out=$(git -C "$top" status --porcelain --untracked-files=all -- .factory .opencode 2>/dev/null)
+  [ -z "$out" ] || fail "git status shows factory files: $out"
+  if git -C "$top" config --get-regexp '^remote\..*\.(push|fetch)$' 2>/dev/null | grep -q 'refs/notes'; then
+    fail "a remote refspec names refs/notes. The factory verdict notes must stay local"
+  fi
+  # The factory agents and commands are global (factory-install links them).
+  ocfg="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  for a in orchestrator planner builder builder-strong verifier reviewer; do
+    [ -f "$ocfg/agents/factory-$a.md" ] || echo "WARN: the global agent factory-$a is missing ($ocfg/agents). Run factory-install in $KIT." >&2
+  done
+  [ -f "$ocfg/commands/factory-init.md" ] || echo "WARN: the global command /factory-init is missing ($ocfg/commands). Run factory-install in $KIT." >&2
+  # The kit sits beside the work repos, but it must never have a remote or be pushed.
+  # Git hooks export GIT_DIR and GIT_INDEX_FILE. Clear them so these checks read the kit, not the work repo.
+  kitgit() { (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX; git "$@"); }
+  if [ -n "$(kitgit -C "$KIT" remote 2>/dev/null)" ]; then
+    echo "WARN: the kit $KIT has a git remote. Never push the kit to a work server." >&2
+  fi
+  if kitgit -C "$(dirname "$KIT")" rev-parse --show-toplevel >/dev/null 2>&1 && \
+     [ "$(kitgit -C "$(dirname "$KIT")" rev-parse --show-toplevel 2>/dev/null)" != "$kit_real" ]; then
+    echo "WARN: $(dirname "$KIT") is inside a git repo. The kit must not be in a work repo." >&2
+  fi
+  if git -C "$top" config --get-regexp '^notes\.' 2>/dev/null | grep -q 'factory'; then
+    fail "a notes.* setting names the factory notes (for example notes.rewriteRef). Remove it"
+  fi
+}
+
+case "$mode" in
+  main)
+    if [ -n "$main" ] && [ "$main" != "$top" ]; then
+      if [ -d "$main" ]; then
+        # A sibling worktree of a repo that is on: set up this worktree only.
+        echo "factory-init: the factory is on for this repo; its main checkout is $main. Setting up this worktree only."
+        mode=worktree
+        add_excludes
+        install_hooks || exit 1
+        setup_worktree "$top" || exit 1
+        check
+        if [ "$fails" -gt 0 ]; then exit 1; fi
+        echo "factory-init: OK for $top"
+        exit 0
+      fi
+      echo "factory-init: factory.main is $main, but that folder does not exist." >&2
+      echo "The user decides. To move the main checkout here: git config --local --unset factory.main, then factory-init --main" >&2
+      exit 1
+    fi
+    if tracked .factory || tracked "$CONFIG_LINK"; then
+      echo "factory-init: git tracks .factory or $CONFIG_LINK in this repo. Stop." >&2; exit 1
+    fi
+    def=$(git -C "$top" config --local --get factory.defaultBranch 2>/dev/null || true)
+    case "$def" in
+      main|master)
+        now=$(detect_default || true)
+        if [ -n "$now" ] && [ "$now" != "$def" ]; then
+          echo "WARN: origin now names '$now' as the default branch, but this repo uses '$def' (factory.defaultBranch). Not changed. The user decides." >&2
+        fi ;;
+      *)
+        if ! def=$(detect_default); then
+          echo "factory-init: cannot tell the default branch of this repo (main or master: both or neither exist)." >&2
+          echo "The user decides. Then run: git config --local factory.defaultBranch main   (or master), and factory-init --main again." >&2
+          exit 1
+        fi ;;
+    esac
+    cur_br=$(git -C "$top" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    if [ "$cur_br" != "$def" ]; then
+      echo "factory-init: the main checkout must be on $def (the default branch), not '$cur_br'." >&2; exit 1
+    fi
+    git -C "$top" config --local factory.defaultBranch "$def"
+    say "default branch: $def (local git setting factory.defaultBranch)"
+    main=$top
+    git -C "$top" config --local factory.main "$top"
+    add_excludes
+    install_hooks || exit 1
+    mkdir -p "$top/.factory/specs" "$top/.factory/tasks" "$top/.factory/approved"
+    seed "$KIT/templates/notes.md" "$top/.factory/notes.md"
+    seed "$KIT/templates/required-tools.txt" "$top/.factory/required-tools.txt"
+    seed "$KIT/templates/ledger.md" "$top/.factory/ledger.md"
+    seed "$KIT/templates/findings.md" "$top/.factory/findings.md"
+    seed "$KIT/templates/protected-paths.txt" "$top/.factory/protected-paths.txt"
+    seed "$KIT/templates/task-template.md" "$top/.factory/tasks/TEMPLATE.md"
+    if [ -f "$top/Cargo.toml" ]; then seed "$KIT/templates/nextest.toml" "$top/.factory/nextest.toml"; fi
+    setup_worktree "$top" || exit 1
+    check
+    ;;
+  worktree|hook)
+    if [ -z "$main" ]; then
+      echo "factory-init: the factory is not on for this repo. Run factory-init --main in the main checkout." >&2; exit 1
+    fi
+    add_excludes
+    install_hooks || exit 1
+    setup_worktree "$top" || exit 1
+    [ "$mode" = hook ] || check
+    ;;
+  check) check ;;
+  remove)
+    prev=$(git -C "$top" config --local --get factory.prevHooksPath 2>/dev/null || true)
+    if [ "$prev" = "$common/hooks" ] || [ -z "$prev" ]; then
+      git -C "$top" config --local --unset core.hooksPath 2>/dev/null || true
+    else
+      git -C "$top" config --local core.hooksPath "$prev"
+    fi
+    git -C "$top" config --local --unset factory.prevHooksPath 2>/dev/null || true
+    git -C "$top" config --local --unset factory.main 2>/dev/null || true
+    git -C "$top" config --local --unset factory.defaultBranch 2>/dev/null || true
+    rm -rf "$hooks_dir"
+    # The worktrees of the repo, from Worktrunk (the factory uses only Worktrunk for worktrees).
+    if command -v wt >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+      wt -C "$top" list --format=json </dev/null 2>/dev/null | jq -r '.items[].worktree.path // empty'
+    else
+      echo "factory-init: wt or jq is missing. Remove $CONFIG_LINK in the other worktrees by hand." >&2
+      printf '%s\n' "$top"
+    fi | while IFS= read -r wt; do
+      [ -L "$wt/$CONFIG_LINK" ] && rm -f "$wt/$CONFIG_LINK"
+    done
+    echo "Factory hooks are off. Your .factory/ folders and the lines in $common/info/exclude stay."
+    echo "Delete them by hand if you do not need them."
+    exit 0
+    ;;
+esac
+
+if [ "$fails" -gt 0 ]; then exit 1; fi
+if [ "$mode" != hook ]; then
+  echo "factory-init: OK for $top"
+  st=$(git -C "$top" status --porcelain)
+  if [ -z "$st" ]; then echo "git status --porcelain: empty"; else echo "git status --porcelain (not from the factory):"; printf '%s\n' "$st"; fi
+fi
+exit 0

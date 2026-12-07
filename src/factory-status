@@ -1,0 +1,122 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-status: read-only status of each request
+# worktree (branch factory/<REQ>) of this repo. The list comes from Worktrunk.
+# Usage: factory-status                  One tab-separated line per request worktree,
+#                                        with a header line.
+#        factory-status --handoff REQ    Print the handoff files that the builder and
+#                                        verifier wrote back in that worktree.
+#        factory-status --summary        Is this a factory repo? Print the repo, the main
+#                                        checkout, the default branch, what this folder
+#                                        is (home or request worktree), the configured
+#                                        model of each factory agent, then the table.
+#                                        Exit 1 when the factory is not on here. It ends the
+#                                        agent lines with one "models:" line (the local check).
+#        factory-status --models         Check the models of the factory agents (version 3.7):
+#                                        it runs bin/factory_models.py check. A placeholder
+#                                        that is not replaced, a model that "opencode models"
+#                                        does not list, and the families: the verifier must be
+#                                        another family than the builder (FAIL; WARN for the
+#                                        strong builder). Exit 1 on a FAIL line, else 0. The
+#                                        families are in factory_models.py (gemini-4, gemini-pro,
+#                                        gemini-flash, gpt, gpt-oss, nova, nemotron, and others).
+#                                        The output of "opencode debug agents" is not read.
+# It never changes a file, a branch, a note or a worktree.
+set -u
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+m=$(git config --get factory.main 2>/dev/null || true)
+if [ -z "$top" ] || [ -z "$m" ]; then
+  echo "factory: NOT A FACTORY REPO (${top:-$PWD}). Open OpenCode in a worktree of a factory repo, or run /factory-init in the main or master worktree."
+  exit 1
+fi
+for t in jq wt; do command -v "$t" >/dev/null || { echo "factory-status: $t is not installed." >&2; exit 1; }; done
+items() { wt -C "$top" list --format=json </dev/null | jq -r '.items[] | select(.branch != null and .worktree.path != null) | [.branch, .worktree.path] | @tsv'; }
+
+# --- model check ---------------------------------------------------------------------
+KIT_DIR=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+# models_check ONLINE(0|1): prints FAIL, WARN and OK lines; sets MC_FAIL to 1 when a FAIL
+# line was printed. Version 3.7: the check is in bin/factory_models.py (Python 3.9 or
+# later, standard library only); this script is the thin wrapper. The families, the
+# sources of each model and the line texts are in that file.
+models_check() {
+  local py="$KIT_DIR/bin/factory_models.py"
+  MC_FAIL=0
+  if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$py" ]; then
+    echo "models: WARN not verified: python3 or $py is missing, so the models are not checked."
+    return 0
+  fi
+  if [ "$1" = 1 ]; then python3 "$py" check || MC_FAIL=1
+  else python3 "$py" check --offline || MC_FAIL=1; fi
+  return 0
+}
+
+if [ "${1:-}" = --models ]; then
+  models_check 1
+  [ "$MC_FAIL" -eq 0 ] || exit 1
+  exit 0
+fi
+
+if [ "${1:-}" = --summary ]; then
+  b=$(git config --get factory.defaultBranch 2>/dev/null || echo '?')
+  echo "factory: on"
+  echo "repo: $top"
+  echo "main checkout: $m   default branch: $b"
+  if [ -f "$top/.factory/REQUEST" ]; then
+    echo "this folder: request worktree $(sed -n 's/^request=//p' "$top/.factory/REQUEST") (base $(sed -n 's/^base=//p' "$top/.factory/REQUEST"), merge request target $(cat "$top/.factory/BASE" 2>/dev/null))"
+  else
+    echo "this folder: home on branch $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'DETACHED') (a new request starts from this branch)"
+  fi
+  ad="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/agents"
+  for a in orchestrator planner builder builder-strong verifier reviewer review-rules review-bugs review-history review-score; do
+    f="$ad/factory-$a.md"
+    if [ -f "$f" ]; then
+      mod=$(sed -n '2,/^---$/s/^model:[[:space:]]*//p' "$f" | tr -d '"' | head -n 1)
+      case "$a" in
+        review-*) echo "agent factory-$a: configured model ${mod:-none (uses the model of the session)}" ;;
+        *) echo "agent factory-$a: configured model ${mod:-?}" ;;
+      esac
+    else
+      echo "agent factory-$a: NOT INSTALLED ($f). Run factory-install."
+    fi
+  done
+  models_check 0
+  shift
+fi
+
+if [ "${1:-}" = --handoff ]; then
+  r=${2:-}
+  case "$r" in ''|*[!a-z0-9-]*) echo "factory-status: bad request name" >&2; exit 2 ;; esac
+  p=$(items | awk -F '\t' -v b="factory/$r" '$1 == b { print $2; exit }')
+  [ -n "$p" ] || { echo "factory-status: no worktree for factory/$r" >&2; exit 1; }
+  echo "task now: $(cat "$p/.factory/TASK" 2>/dev/null || echo none)"
+  found=0
+  for f in "$p"/.factory/handoff/from-*.md; do
+    [ -f "$f" ] || continue
+    found=1
+    printf '===== %s =====\n' "$f"; cat "$f"
+  done
+  [ "$found" -eq 1 ] || echo "factory-status: no handoff back yet in $p/.factory/handoff/"
+  exit 0
+fi
+[ -z "${1:-}" ] || { echo "usage: factory-status [--summary | --models | --handoff REQ]" >&2; exit 2; }
+
+printf 'REQUEST\tBRANCH\tTARGET\tTASK\tHEAD\tAHEAD\tDIRTY\tLOCK\tLAST_COMMIT\tVERDICT\tPATH\n'
+items | while IFS="$(printf '\t')" read -r branch path; do
+  case "$branch" in factory/*) ;; *) continue ;; esac
+  req=${branch#factory/}
+  if [ ! -d "$path" ]; then
+    printf '%s\t%s\t-\t-\t-\t-\t-\t-\t-\tMISSING\t%s\n' "$req" "$branch" "$path"; continue
+  fi
+  base=$(cat "$path/.factory/BASE" 2>/dev/null || echo '?')
+  task=$(cat "$path/.factory/TASK" 2>/dev/null || echo '-')
+  head=$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo '-')
+  ahead=$(git -C "$path" rev-list --count "$base..HEAD" 2>/dev/null || echo '-')
+  if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then dirty=yes; else dirty=no; fi
+  if [ -f "$path/.factory/ACTIVE" ]; then lock=$(cut -d' ' -f1-2 "$path/.factory/ACTIVE" | tr ' ' ':'); else lock=no; fi
+  if [ "$ahead" = 0 ]; then subject='-'; else subject=$(git -C "$path" log -1 --format=%s 2>/dev/null | cut -c1-60); fi
+  verdict=$(git -C "$path" notes --ref=factory show HEAD 2>/dev/null | sed -n 's/^Verdict: *//p' | head -n 1)
+  [ -n "$verdict" ] || verdict=none
+  # A verdict counts only for the SHA it names. Uncommitted changes make it stale.
+  if [ "$verdict" != none ] && [ "$dirty" = yes ]; then verdict="$verdict(stale:dirty)"; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$req" "$branch" "$base" "$task" "$head" "$ahead" "$dirty" "$lock" "$subject" "$verdict" "$path"
+done
+exit 0

@@ -1,0 +1,40 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-log REQ PHASE DECISION WHY EVIDENCE RESULT
+# The decision log of a request: one tab-separated row for each decision that changes the
+# scope, the shape, the risk or the plan. It only APPENDS to
+# <home>/.factory/decisions/REQ.tsv (the file is not in git). Only the orchestrator runs it.
+# Idea from the decision log of the public "pstack" plugin (MIT, Lauren Tan); this script is
+# written again for the factory.
+# - PHASE: understand, plan, approve, build, verify, review, ship or other.
+# - Each cell: one line, 300 characters or fewer. Tabs and line breaks become spaces.
+#   A cell that starts with = + - or @ gets a leading ' so a spreadsheet does not run it.
+# - A cell with a token-like text (glpat-, ghp_, github_pat_, AKIA, a private key header) is refused.
+# Exit: 0 written, 1 refused, 2 usage. Works with macOS bash 3.2.
+set -u
+usage() { echo "usage: factory-log REQ PHASE DECISION WHY EVIDENCE RESULT" >&2; exit 2; }
+refuse() { echo "factory-log: REFUSED. $*" >&2; exit 1; }
+[ $# -eq 6 ] || usage
+REQ=$1; PHASE=$2; shift 2
+case "$REQ" in ''|*[!a-z0-9-]*) usage ;; esac
+[ ${#REQ} -le 40 ] || usage
+case "$PHASE" in understand|plan|approve|build|verify|review|ship|other) ;; *) usage ;; esac
+HOMEDIR=$(git rev-parse --show-toplevel 2>/dev/null) || refuse "not in a git work tree."
+[ -n "$(git config --get factory.main 2>/dev/null || true)" ] || refuse "the factory is not on for this repo."
+[ ! -f "$HOMEDIR/.factory/REQUEST" ] || refuse "$HOMEDIR is a request worktree. Run factory-log in the home."
+[ -d "$HOMEDIR/.factory" ] || refuse "$HOMEDIR/.factory does not exist."
+clean() {
+  local c
+  c=$(printf '%s' "$1" | tr '\t\r\n' '   ' | cut -c1-300)
+  case "$c" in
+    *glpat-*|*ghp_*|*github_pat_*|*AKIA[0-9A-Z]*|*"BEGIN "*"PRIVATE KEY"*) refuse "a cell looks like a token or a key. Write no secret in the log." ;;
+    [=+@-]*) c="'$c" ;;
+  esac
+  printf '%s' "$c"
+}
+D=$(clean "$1") || exit 1; W=$(clean "$2") || exit 1; E=$(clean "$3") || exit 1; R=$(clean "$4") || exit 1
+[ -n "$D" ] || refuse "the decision is empty."
+F="$HOMEDIR/.factory/decisions/$REQ.tsv"
+mkdir -p "$HOMEDIR/.factory/decisions"
+[ -f "$F" ] || printf 'time\tphase\tdecision\twhy\tevidence\tresult\n' > "$F"
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M %Z')" "$PHASE" "$D" "$W" "$E" "$R" >> "$F"
+echo "factory-log: row $(( $(wc -l < "$F") - 1 )) written to $F"

@@ -1,0 +1,714 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // SOURCE file for build.py and gen.py. It is not in the kit. gen.py makes:
+  //   opencode/agents/factory-*.md    global agents (linked by factory-install)
+  //   opencode/commands/factory*.md   global commands (linked by factory-install)
+  //   opencode/factory-repo.jsonc     repo config (linked by factory-init as .opencode/opencode.jsonc)
+  // Agent and command names here are short; gen.py adds the factory- prefix.
+  "model": "PROVIDER/gemini-4-hydrogen",
+  "default_agent": "orchestrator",
+  // Loaded after any AGENTS.md of the repo. ".factory/notes.md" is the repo map (not in git).
+  "instructions": [
+    "~/factory-kit/standards/factory-rules.md",
+    "~/factory-kit/standards/coding-standards.md",
+    ".factory/notes.md"
+  ],
+  "share": "disabled",
+  // The verifier runs as a subagent and starts the reviewer subagent. OpenCode
+  // allows only one level of subagents by default (experimental.subagent_depth 1).
+  "experimental": { "subagent_depth": 2 },
+
+  // Policies are hard limits. Agents and saved approvals cannot undo them.
+  // There is no model or provider limit: each model that OpenCode shows for you is permitted.
+  "policies": [
+    // No agent runs git push. The only push is inside factory-ship (the orchestrator
+    // runs it, the user clicks): the request branch factory/<REQ>, to the same name on the
+    // remote of its base branch, as a fast-forward, with the hooks on.
+    { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push*--force*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push* -f*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push*--force-with-lease*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push* +*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push*--mirror*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push*--delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git push*--no-verify*", "effect": "deny" },
+    // Forge CLIs: they can merge, approve or push. Only factory-ship runs gh pr create and glab mr create (after the user's click).
+    { "action": "tool.use", "resource": "shell:gh *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*/gh *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*glab *", "effect": "deny" },
+    // Remote and history commands. Only factory-sync fetches and merges (a merge
+    // commit in the request worktree).
+    { "action": "tool.use", "resource": "shell:git pull*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git fetch*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git merge*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git rebase*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git reset*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git stash*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git remote*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git checkout*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git switch*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:osascript *", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.env", "effect": "deny" },
+    // Factory files are not in git, so these rules protect them. Only the user
+    // approves tasks (factory-approve) and changes the kit or the config link.
+    { "action": "tool.use", "resource": "edit:*.factory/approved/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.opencode/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*factory-kit/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.factory/protected-paths.txt", "effect": "deny" },
+    // factory-approve, factory-run, factory-sync and factory-ship are denied in the permissions below for every
+    // agent except the orchestrator. A policy cannot name one agent, so it is not here.
+    // GitLab CI is company infrastructure. No agent changes it (a hard rule).
+    // Policies apply to every agent, and no permission can undo them. A shell
+    // command that names these paths is denied too, also to read them; agents
+    // read them with the read tool. Local files that .gitlab-ci.yml includes
+    // outside .gitlab/ are not in these rules: the hooks and factory-integrity
+    // block them (factory-protected). Add a line here for each such file if you
+    // want the edit tool to stop them too.
+    { "action": "tool.use", "resource": "edit:*.gitlab-ci.yml", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*.gitlab/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*.gitlab-ci.yml*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*.gitlab/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*protected-paths*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*factory-init*--remove*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git clean*", "effect": "deny" },
+    // git -C, --git-dir and --work-tree hide the subcommand from the rules above.
+    { "action": "tool.use", "resource": "shell:*git -C *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git --git-dir*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git --work-tree*", "effect": "deny" },
+    // Worktrees are Worktrunk work (factory-run creates them, the user removes them).
+    { "action": "tool.use", "resource": "shell:*git*worktree*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*refs/notes*", "effect": "deny" },
+    // Ignored factory files must never go into git.
+    { "action": "tool.use", "resource": "shell:*git add -f*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git add --force*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git add*.factory*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*git add*.opencode*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*info/exclude*", "effect": "deny" },
+    // Worktrunk: no agent merges, removes, commits through wt, or changes wt config or approvals.
+    { "action": "tool.use", "resource": "shell:*wt merge*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*wt remove*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*wt step*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*wt hook*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*wt config*", "effect": "deny" },
+    // Infra safety: no agent touches a live cluster, a registry or a release.
+    // The leading * also catches wrappers (env, uv run, npx, sh -c). It also blocks
+    // a commit message that contains these words; reword the message.
+    { "action": "tool.use", "resource": "shell:*kubectl *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*k9s*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm install*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm upgrade*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm uninstall*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm rollback*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm test*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm registry*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm status*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm list*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm get *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm history*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm diff*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm plugin*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*helm *--validate*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker image push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker manifest push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker login*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker context*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*docker compose push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*--push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*podman push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*buildah push*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*skopeo *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*crane *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*oras *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*argocd *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*flux *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*aws *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*gcloud *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*az *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*gsutil *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*doctl *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*ibmcloud *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:oci *", "effect": "deny" },
+    // No publish or deploy from build tools.
+    { "action": "tool.use", "resource": "shell:*gradle*publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*gradle*deploy*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*gradle*jib*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*gradle*--publishImage*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*mvn*deploy*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*mvn*jib:build*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*mvn*release:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*npm publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*pnpm publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*yarn publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*yarn npm publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*twine upload*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*poetry publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*uv publish*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:*cargo publish*", "effect": "deny" },
+    // MCP servers from your global config are off in this project.
+    // To use one here, add an allow line after this one with its server name.
+    { "action": "mcp.use", "resource": "*", "effect": "deny" }
+  ],
+
+  // Rules for every agent. The last matching rule wins. Agent rules come after these.
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "ask" },
+    { "action": "websearch", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "git diff *", "effect": "allow" },
+    { "action": "shell", "resource": "git log *", "effect": "allow" },
+    { "action": "shell", "resource": "git show *", "effect": "allow" },
+    { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
+    { "action": "shell", "resource": "ls *", "effect": "allow" },
+    { "action": "shell", "resource": "factory-gate *", "effect": "allow" },
+    { "action": "shell", "resource": "factory-integrity *", "effect": "allow" },
+    { "action": "shell", "resource": "factory-status*", "effect": "allow" },
+    { "action": "shell", "resource": "factory-init --check*", "effect": "allow" },
+    { "action": "shell", "resource": "~/factory-kit/bin/factory-gate *", "effect": "allow" },
+    { "action": "shell", "resource": "~/factory-kit/bin/factory-integrity *", "effect": "allow" },
+    { "action": "shell", "resource": "factory-protected", "effect": "allow" },
+    { "action": "shell", "resource": "factory-protected --match*", "effect": "allow" },
+    { "action": "shell", "resource": "git config *", "effect": "deny" },
+    { "action": "shell", "resource": "git -c *", "effect": "deny" },
+    { "action": "shell", "resource": "git reset --hard *", "effect": "deny" },
+    { "action": "shell", "resource": "git notes *", "effect": "deny" },
+    { "action": "shell", "resource": "git commit *--no-verify*", "effect": "deny" },
+    { "action": "shell", "resource": "git commit -n *", "effect": "deny" },
+    { "action": "shell", "resource": "git commit * -n *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf *", "effect": "deny" },
+    { "action": "shell", "resource": "curl *", "effect": "deny" },
+    { "action": "shell", "resource": "wget *", "effect": "deny" },
+    // Spec-phase skills belong to the orchestrator (its agent rules allow them).
+    { "action": "skill", "resource": "grill-me", "effect": "deny" },
+    { "action": "skill", "resource": "grilling", "effect": "deny" },
+    { "action": "skill", "resource": "grill-with-docs", "effect": "deny" },
+    { "action": "skill", "resource": "domain-modeling", "effect": "deny" },
+    { "action": "skill", "resource": "wayfinder", "effect": "deny" },
+    { "action": "skill", "resource": "to-questionnaire", "effect": "deny" },
+    { "action": "skill", "resource": "handoff", "effect": "deny" },
+    // Verify-phase skills belong to the verifier (its agent rules allow them).
+    { "action": "skill", "resource": "code-review", "effect": "deny" },
+    { "action": "skill", "resource": "diagnosing-bugs", "effect": "deny" },
+    { "action": "skill", "resource": "resolving-merge-conflicts", "effect": "deny" },
+    { "action": "shell", "resource": "*factory-approve*", "effect": "deny" },
+    { "action": "shell", "resource": "*factory-run*", "effect": "deny" },
+    // The decision log (factory-log) appends to .factory/decisions/<request>.tsv. Only the orchestrator runs it.
+    { "action": "shell", "resource": "*factory-log*", "effect": "deny" },
+    { "action": "shell", "resource": "*factory-sync*", "effect": "deny" },
+    { "action": "shell", "resource": "*factory-ship*", "effect": "deny" },
+    { "action": "shell", "resource": "*factory-review*", "effect": "deny" },
+    // Worktrunk: only factory-run creates the request worktree (agent rules come later).
+    { "action": "shell", "resource": "wt", "effect": "deny" },
+    { "action": "shell", "resource": "*wt *", "effect": "deny" }
+  ],
+
+  // Slash commands. Each template is a file in ~/factory-kit/commands/.
+  // A command's agent and model win over the model of the session.
+  "commands": {
+    "spec": { "description": "Strong model writes a spec with numbered ACs and small tasks", "agent": "planner", "template": "{file:~/factory-kit/commands/spec.md}" },
+    "build": { "description": "Weak model implements one task", "agent": "builder", "template": "{file:~/factory-kit/commands/build.md}" },
+    "escalate": { "description": "Same builder rules and permissions, strong model", "agent": "builder-strong", "template": "{file:~/factory-kit/commands/escalate.md}" },
+    "resolve": { "description": "Strong model resolves the conflicts of a factory-sync merge (builder rules)", "agent": "builder-strong", "template": "{file:~/factory-kit/commands/resolve.md}" },
+    "rework": { "description": "Weak model fixes the findings of the last verifier verdict", "agent": "builder", "template": "{file:~/factory-kit/commands/rework.md}" },
+    "verify": { "description": "Strong model verifies this SHA and records a verdict", "agent": "verifier", "template": "{file:~/factory-kit/commands/verify.md}" },
+    "repro": { "description": "Strong model runs one existing command for each kept review issue; edits nothing and records no verdict", "agent": "verifier", "template": "{file:~/factory-kit/commands/repro.md}" },
+    "ledger": { "description": "Add one ledger row for a merged task", "agent": "planner", "template": "{file:~/factory-kit/commands/ledger.md}" },
+    "retro": { "description": "Strong model reviews the factory after every 5 merged tasks", "agent": "planner", "template": "{file:~/factory-kit/commands/retro.md}" },
+    "review": { "description": "Run the review step for a finished request: four read-only reviewers and a scorer; findings stay local", "agent": "orchestrator", "template": "{file:~/factory-kit/commands/review.md}" },
+    "factory": { "description": "Talk to the orchestrator. One request runs on one Worktrunk branch; builders and verifiers run as OpenCode subagents.", "agent": "orchestrator", "template": "{file:~/factory-kit/commands/factory.md}" }
+  },
+
+  "agents": {
+    // The built-in build and plan agents stay available (version 3.5). The factory does
+    // not change their prompts or their permissions. The policies above and the global
+    // permissions below still apply to them. default_agent still selects the orchestrator.
+
+    // The hidden title agent names sessions. It replaces the OpenCode 1 small_model.
+    "title": { "model": "PROVIDER/nova-micro" },
+
+    "orchestrator": {
+      "description": "STRONG model. The one agent the user talks to, and the default agent. Makes one Worktrunk branch and worktree per request from the current branch (factory-run), runs the builder and verifier subagents there one at a time, and ships the branch as a merge request after the user accepts (factory-ship). Never edits code, approves, merges or removes worktrees.",
+      "mode": "primary",
+      "model": "PROVIDER/gemini-4-hydrogen",
+      "color": "#8b5cf6",
+      "system": "{file:~/factory-kit/prompts/orchestrator.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".factory/runs.md", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/handoff/*/to-builder.md", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/handoff/*/to-verifier.md", "effect": "allow" },
+        // Review step: the change summary and the candidate issues (factory-review).
+        { "action": "edit", "resource": ".factory/review/*", "effect": "allow" },
+        // Spec-phase files stay in .factory/. The grill drafts (glossary, ADRs) go to
+        // .factory/docs/<request>/ and the agreed understanding to
+        // .factory/docs/<request>-understanding.md. factory-run --apply-docs puts the drafts
+        // on the request branch. The orchestrator never writes GLOSSARY.md or docs/adr/ itself.
+        { "action": "edit", "resource": ".factory/docs/*", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/wayfinder/*", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/questionnaires/*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "grilling", "effect": "allow" },
+        { "action": "skill", "resource": "grill-me", "effect": "allow" },
+        { "action": "skill", "resource": "handoff", "effect": "allow" },
+        { "action": "skill", "resource": "grill-with-docs", "effect": "allow" },
+        { "action": "skill", "resource": "domain-modeling", "effect": "allow" },
+        { "action": "skill", "resource": "wayfinder", "effect": "allow" },
+        { "action": "skill", "resource": "to-questionnaire", "effect": "allow" },
+        { "action": "skill", "resource": "factory-gate", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "planner", "effect": "allow" },
+        { "action": "subagent", "resource": "explore", "effect": "allow" },
+        // Task workers. The orchestrator starts them only with the values that
+        // factory-run prints. The strong builder needs the user's click each time.
+        { "action": "subagent", "resource": "builder", "effect": "allow" },
+        { "action": "subagent", "resource": "verifier", "effect": "allow" },
+        { "action": "subagent", "resource": "builder-strong", "effect": "ask" },
+        // Review step: four read-only reviewers start together (two for rules files, one
+        // for bugs, one for history), then one scorer. They are children of the
+        // orchestrator and start nothing (depth 1 of the allowed 2).
+        { "action": "subagent", "resource": "review-rules", "effect": "allow" },
+        { "action": "subagent", "resource": "review-bugs", "effect": "allow" },
+        { "action": "subagent", "resource": "review-history", "effect": "allow" },
+        { "action": "subagent", "resource": "review-score", "effect": "allow" },
+        // Shell: deny all, then allow read-only git and the wt commands of the flow.
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git status*", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
+        { "action": "shell", "resource": "ls *", "effect": "allow" },
+        { "action": "shell", "resource": "factory-status*", "effect": "allow" },
+        { "action": "shell", "resource": "~/factory-kit/bin/factory-status*", "effect": "allow" },
+        { "action": "shell", "resource": "factory-init --check *", "effect": "allow" },
+        { "action": "shell", "resource": "~/factory-kit/bin/factory-init --check *", "effect": "allow" },
+        // Worktrunk: list only. factory-run creates the request worktree.
+        { "action": "shell", "resource": "wt --version", "effect": "allow" },
+        { "action": "shell", "resource": "wt list*", "effect": "allow" },
+        // factory-run --start records the base branch and makes (or reuses) the request
+        // branch and worktree. factory-run REQ TASK ROLE prints the subagent call (agent,
+        // description, prompt) and sets the worktree lock; --release removes it. It starts
+        // no agent and no model.
+        { "action": "shell", "resource": "factory-run --start *", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run --release *", "effect": "allow" },
+        // Grill docs: --docs-seed copies the repo's GLOSSARY.md files into the draft folder
+        // .factory/docs/<request>/ (before the branch exists). --apply-docs commits the
+        // drafts on the request branch (after --start) and compares each file with its draft.
+        { "action": "shell", "resource": "factory-run --docs-seed *", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run --apply-docs *", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run * build", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run * rework", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run * verify", "effect": "allow" },
+        // Review step e2: the verifier runs existing commands for the kept bug issues (no edit, no verdict).
+        { "action": "shell", "resource": "factory-run * repro", "effect": "allow" },
+        { "action": "shell", "resource": "factory-log *", "effect": "allow" },
+        // The strong builder: the user clicks the subagent prompt (see subagent rules above).
+        { "action": "shell", "resource": "factory-run * escalate", "effect": "allow" },
+        { "action": "shell", "resource": "factory-run * resolve", "effect": "allow" },
+        // Review step: factory-review reads git, prints prompts and links, and records
+        // the round in the request file. It posts nothing to GitLab or GitHub.
+        { "action": "shell", "resource": "factory-review *", "effect": "allow" },
+        // Sync stage: the script checks every input and does only ff-only and a merge commit.
+        { "action": "shell", "resource": "factory-sync *", "effect": "allow" },
+        // Finish: push the request branch and open the merge request or pull request.
+        // OpenCode asks the user. Their click is the acceptance. Never change "ask" to "allow".
+        { "action": "shell", "resource": "factory-ship *", "effect": "ask" },
+        // /factory-init (the only factory action in a repo that is not on yet).
+        { "action": "shell", "resource": "factory-init --main", "effect": "allow" },
+        { "action": "shell", "resource": "factory-init --check", "effect": "allow" },
+        { "action": "shell", "resource": "factory-status --handoff *", "effect": "allow" },
+        // Approval: the orchestrator shows the task, then runs factory-approve with the
+        // approval code. OpenCode asks the user. Their click on that prompt is the approval.
+        // Never change "ask" to "allow".
+        { "action": "shell", "resource": "factory-approve --show *", "effect": "allow" },
+        { "action": "shell", "resource": "factory-approve * --code *", "effect": "ask" },
+        // These win over the allows above (last match wins).
+        { "action": "shell", "resource": "*--trust-repository*", "effect": "deny" },
+        { "action": "shell", "resource": "*--machine*", "effect": "deny" },
+        { "action": "shell", "resource": "*--env*", "effect": "deny" },
+        { "action": "shell", "resource": "*--path*", "effect": "deny" },
+        { "action": "shell", "resource": "* --focus*", "effect": "deny" },
+        { "action": "shell", "resource": "*--auto*", "effect": "deny" },
+        { "action": "shell", "resource": "*--standalone*", "effect": "deny" },
+        { "action": "shell", "resource": "*--server*", "effect": "deny" },
+        { "action": "shell", "resource": "*--yes*", "effect": "deny" },
+        { "action": "shell", "resource": "* -y*", "effect": "deny" },
+        { "action": "shell", "resource": "*--no-hooks*", "effect": "deny" },
+        { "action": "shell", "resource": "*--no-verify*", "effect": "deny" },
+        { "action": "shell", "resource": "* -x*", "effect": "deny" },
+        { "action": "shell", "resource": "*--execute*", "effect": "deny" },
+        { "action": "shell", "resource": "*--clobber*", "effect": "deny" },
+        { "action": "shell", "resource": "*--config*", "effect": "deny" },
+        { "action": "shell", "resource": "* -C *", "effect": "deny" },
+        { "action": "shell", "resource": "*;*", "effect": "deny" },
+        { "action": "shell", "resource": "*|*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" },
+        { "action": "shell", "resource": "*$(*", "effect": "deny" },
+        { "action": "shell", "resource": "*`*", "effect": "deny" },
+        { "action": "shell", "resource": "*&*", "effect": "deny" },
+        { "action": "shell", "resource": "*<*", "effect": "deny" },
+        { "action": "shell", "resource": "*\n*", "effect": "deny" }
+      ]
+    },
+
+    "planner": {
+      "description": "STRONG model. Writes specs with numbered ACs and splits them into small tasks. Never writes product code.",
+      "mode": "all",
+      "model": "PROVIDER/gemini-4-carbon",
+      "color": "#3b82f6",
+      "system": "{file:~/factory-kit/prompts/planner.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": ".factory/specs/*", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/tasks/*", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/ledger.md", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/findings.md", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/retro-*", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "explore", "effect": "allow" },
+        // Only the orchestrator runs these (last match wins, so this line is last).
+        { "action": "shell", "resource": "*factory-approve*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-run*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-sync*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-ship*", "effect": "deny" }
+      ]
+    },
+
+    "builder": {
+      "description": "WEAK or older model. Implements one small task file. Cannot change acceptance tests, specs, gates, test config, CI config or production values.",
+      "mode": "all",
+      "model": "PROVIDER/gemini-4-hydrogen",
+      "steps": 60,
+      "color": "#f59e0b",
+      "system": "{file:~/factory-kit/prompts/builder.md}",
+      "permissions": [
+        // Build files and Dockerfiles: the user approves each edit.
+        { "action": "edit", "resource": "pom.xml", "effect": "ask" },
+        { "action": "edit", "resource": "*/pom.xml", "effect": "ask" },
+        { "action": "edit", "resource": "*.gradle", "effect": "ask" },
+        { "action": "edit", "resource": "*.gradle.kts", "effect": "ask" },
+        { "action": "edit", "resource": "gradle.properties", "effect": "ask" },
+        { "action": "edit", "resource": "gradle/*", "effect": "ask" },
+        { "action": "edit", "resource": "*package.json", "effect": "ask" },
+        { "action": "edit", "resource": "*tsconfig*.json", "effect": "ask" },
+        { "action": "edit", "resource": "*pyproject.toml", "effect": "ask" },
+        { "action": "edit", "resource": "*requirements*.txt", "effect": "ask" },
+        { "action": "edit", "resource": "*Cargo.toml", "effect": "ask" },
+        { "action": "edit", "resource": "*.lock", "effect": "ask" },
+        { "action": "edit", "resource": "*package-lock.json", "effect": "ask" },
+        { "action": "edit", "resource": "*pnpm-lock.yaml", "effect": "ask" },
+        { "action": "edit", "resource": "*Dockerfile*", "effect": "ask" },
+        { "action": "edit", "resource": "*.dockerfile", "effect": "ask" },
+        { "action": "edit", "resource": "*Containerfile*", "effect": "ask" },
+        { "action": "edit", "resource": "*Chart.yaml", "effect": "ask" },
+        // Never: acceptance tests, factory files, CI, hooks, agent config, test config, lint config, prod values.
+        { "action": "edit", "resource": "*acceptance/*", "effect": "deny" },
+        { "action": "edit", "resource": "*acceptanceTest/*", "effect": "deny" },
+        { "action": "edit", "resource": ".factory/*", "effect": "deny" },
+        // The builder writes its handoff back here (the orchestrator reads it).
+        { "action": "edit", "resource": ".factory/handoff/from-builder.md", "effect": "allow" },
+        { "action": "edit", "resource": ".githooks/*", "effect": "deny" },
+        { "action": "edit", "resource": ".husky/*", "effect": "deny" },
+        { "action": "edit", "resource": "lefthook*", "effect": "deny" },
+        { "action": "edit", "resource": ".pre-commit-config.yaml", "effect": "deny" },
+        { "action": "edit", "resource": ".config/wt.toml", "effect": "deny" },
+        { "action": "edit", "resource": ".worktreeinclude", "effect": "deny" },
+        { "action": "edit", "resource": "*.gitignore", "effect": "deny" },
+        { "action": "edit", "resource": ".gitattributes", "effect": "deny" },
+        { "action": "edit", "resource": "CLAUDE.md", "effect": "deny" },
+        { "action": "edit", "resource": ".github/*", "effect": "deny" },
+        { "action": "edit", "resource": ".gitlab/*", "effect": "deny" },
+        { "action": "edit", "resource": "Jenkinsfile*", "effect": "deny" },
+        { "action": "edit", "resource": ".gitlab-ci.yml", "effect": "deny" },
+        { "action": "edit", "resource": "azure-pipelines*.yml", "effect": "deny" },
+        { "action": "edit", "resource": ".circleci/*", "effect": "deny" },
+        { "action": "edit", "resource": ".buildkite/*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
+        { "action": "edit", "resource": "opencode.jsonc", "effect": "deny" },
+        { "action": "edit", "resource": "opencode.json", "effect": "deny" },
+        { "action": "edit", "resource": "AGENTS.md", "effect": "deny" },
+        { "action": "edit", "resource": ".config/nextest.toml", "effect": "deny" },
+        { "action": "edit", "resource": "*jest.config.*", "effect": "deny" },
+        { "action": "edit", "resource": "*vitest.config.*", "effect": "deny" },
+        { "action": "edit", "resource": "*vitest.workspace.*", "effect": "deny" },
+        { "action": "edit", "resource": "*.mocharc*", "effect": "deny" },
+        { "action": "edit", "resource": "*.nycrc*", "effect": "deny" },
+        { "action": "edit", "resource": "*karma.conf.*", "effect": "deny" },
+        { "action": "edit", "resource": "*stryker.conf*", "effect": "deny" },
+        { "action": "edit", "resource": "*pytest.ini", "effect": "deny" },
+        { "action": "edit", "resource": "*tox.ini", "effect": "deny" },
+        { "action": "edit", "resource": "*.coveragerc", "effect": "deny" },
+        { "action": "edit", "resource": "*setup.cfg", "effect": "deny" },
+        { "action": "edit", "resource": "*codecov.y*ml", "effect": "deny" },
+        { "action": "edit", "resource": "*eslint.config.*", "effect": "deny" },
+        { "action": "edit", "resource": "*.eslintrc*", "effect": "deny" },
+        { "action": "edit", "resource": "*ruff.toml", "effect": "deny" },
+        { "action": "edit", "resource": "*mypy.ini", "effect": "deny" },
+        { "action": "edit", "resource": "*pyrightconfig.json", "effect": "deny" },
+        { "action": "edit", "resource": "*detekt*.yml", "effect": "deny" },
+        { "action": "edit", "resource": "*.editorconfig", "effect": "deny" },
+        { "action": "edit", "resource": "*clippy.toml", "effect": "deny" },
+        { "action": "edit", "resource": "*deny.toml", "effect": "deny" },
+        { "action": "edit", "resource": "*.hadolint.y*ml", "effect": "deny" },
+        { "action": "edit", "resource": "*.kube-linter.y*ml", "effect": "deny" },
+        { "action": "edit", "resource": "policy/*", "effect": "deny" },
+        { "action": "edit", "resource": "*values*prod*", "effect": "deny" },
+        { "action": "edit", "resource": "*prod*values*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        // Local build, test, lint and render commands only.
+        { "action": "shell", "resource": "./gradlew *", "effect": "allow" },
+        { "action": "shell", "resource": "./mvnw *", "effect": "allow" },
+        { "action": "shell", "resource": "gradle *", "effect": "allow" },
+        { "action": "shell", "resource": "mvn *", "effect": "allow" },
+        { "action": "shell", "resource": "npm test*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run lint*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run test*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run typecheck*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run build*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm test*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm run lint*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm run test*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm run typecheck*", "effect": "allow" },
+        { "action": "shell", "resource": "yarn test*", "effect": "allow" },
+        { "action": "shell", "resource": "yarn run lint*", "effect": "allow" },
+        { "action": "shell", "resource": "yarn run test*", "effect": "allow" },
+        { "action": "shell", "resource": "npx tsc --noEmit*", "effect": "allow" },
+        { "action": "shell", "resource": "npx eslint *", "effect": "allow" },
+        { "action": "shell", "resource": "npx vitest *", "effect": "allow" },
+        { "action": "shell", "resource": "npx jest *", "effect": "allow" },
+        { "action": "shell", "resource": "pytest *", "effect": "allow" },
+        { "action": "shell", "resource": "ruff *", "effect": "allow" },
+        { "action": "shell", "resource": "mypy *", "effect": "allow" },
+        { "action": "shell", "resource": "pyright*", "effect": "allow" },
+        { "action": "shell", "resource": "uv run pytest*", "effect": "allow" },
+        { "action": "shell", "resource": "uv run ruff *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run mypy*", "effect": "allow" },
+        { "action": "shell", "resource": "poetry run pytest*", "effect": "allow" },
+        { "action": "shell", "resource": "poetry run ruff *", "effect": "allow" },
+        { "action": "shell", "resource": "poetry run mypy*", "effect": "allow" },
+        { "action": "shell", "resource": "cargo *", "effect": "allow" },
+        { "action": "shell", "resource": "cargo install *", "effect": "deny" },
+        { "action": "shell", "resource": "helm lint *", "effect": "allow" },
+        { "action": "shell", "resource": "helm template *", "effect": "allow" },
+        { "action": "shell", "resource": "kubeconform *", "effect": "allow" },
+        { "action": "shell", "resource": "kube-linter lint *", "effect": "allow" },
+        { "action": "shell", "resource": "hadolint *", "effect": "allow" },
+        { "action": "shell", "resource": "git add *", "effect": "allow" },
+        { "action": "shell", "resource": "git commit -m *", "effect": "allow" },
+        // Finish a factory-sync merge after /factory-resolve (the message is git's merge message).
+        { "action": "shell", "resource": "git commit --no-edit", "effect": "allow" },
+        { "action": "skill", "resource": "resolving-merge-conflicts", "effect": "allow" },
+        { "action": "shell", "resource": "git commit *--no-verify*", "effect": "deny" },
+        { "action": "shell", "resource": "git commit * -n *", "effect": "deny" },
+        // Only the orchestrator runs these (last match wins, so this line is last).
+        { "action": "shell", "resource": "*factory-approve*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-run*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-sync*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-ship*", "effect": "deny" }
+      ]
+    },
+
+    "verifier": {
+      "description": "STRONG model, other family than the builder. Writes acceptance tests from the ACs, runs every gate, records a verdict for one SHA.",
+      "mode": "all",
+      "model": "PROVIDER/gpt-5.6-terra",
+      "color": "#10b981",
+      "system": "{file:~/factory-kit/prompts/verifier.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "edit", "resource": "*acceptance/*", "effect": "allow" },
+        { "action": "edit", "resource": "*acceptanceTest/*", "effect": "allow" },
+        { "action": "edit", "resource": ".factory/handoff/from-verifier.md", "effect": "allow" },
+        // code-review (step 4) and diagnosing-bugs (failing gate or test). No new edit or shell rule.
+        { "action": "skill", "resource": "code-review", "effect": "allow" },
+        { "action": "skill", "resource": "diagnosing-bugs", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "reviewer", "effect": "allow" },
+        { "action": "shell", "resource": "./gradlew *", "effect": "allow" },
+        { "action": "shell", "resource": "./mvnw *", "effect": "allow" },
+        { "action": "shell", "resource": "gradle *", "effect": "allow" },
+        { "action": "shell", "resource": "mvn *", "effect": "allow" },
+        { "action": "shell", "resource": "npm test*", "effect": "allow" },
+        { "action": "shell", "resource": "npm run test*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm test*", "effect": "allow" },
+        { "action": "shell", "resource": "pnpm run test*", "effect": "allow" },
+        { "action": "shell", "resource": "yarn test*", "effect": "allow" },
+        { "action": "shell", "resource": "yarn run test*", "effect": "allow" },
+        { "action": "shell", "resource": "npx vitest *", "effect": "allow" },
+        { "action": "shell", "resource": "npx jest *", "effect": "allow" },
+        { "action": "shell", "resource": "npx stryker run*", "effect": "allow" },
+        { "action": "shell", "resource": "pytest *", "effect": "allow" },
+        { "action": "shell", "resource": "uv run pytest*", "effect": "allow" },
+        { "action": "shell", "resource": "poetry run pytest*", "effect": "allow" },
+        { "action": "shell", "resource": "mutmut *", "effect": "allow" },
+        { "action": "shell", "resource": "cargo test *", "effect": "allow" },
+        { "action": "shell", "resource": "cargo nextest *", "effect": "allow" },
+        { "action": "shell", "resource": "cargo mutants *", "effect": "allow" },
+        { "action": "shell", "resource": "helm lint *", "effect": "allow" },
+        { "action": "shell", "resource": "helm template *", "effect": "allow" },
+        { "action": "shell", "resource": "kubeconform *", "effect": "allow" },
+        { "action": "shell", "resource": "kube-linter lint *", "effect": "allow" },
+        { "action": "shell", "resource": "conftest test *", "effect": "allow" },
+        { "action": "shell", "resource": "hadolint *", "effect": "allow" },
+        { "action": "shell", "resource": "git add *acceptance*", "effect": "allow" },
+        { "action": "shell", "resource": "git commit -m *", "effect": "allow" },
+        { "action": "shell", "resource": "git notes --ref=factory add *", "effect": "allow" },
+        // Only the orchestrator runs these (last match wins, so this line is last).
+        { "action": "shell", "resource": "*factory-approve*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-run*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-sync*", "effect": "deny" },
+        { "action": "shell", "resource": "*factory-ship*", "effect": "deny" }
+      ]
+    },
+
+    "reviewer": {
+      "description": "STRONG model, read-only. Reviews the diff against the spec for the verifier. Never edits.",
+      "mode": "subagent",
+      "model": "PROVIDER/gpt-5.6-luna",
+      "system": "{file:~/factory-kit/prompts/reviewer.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        // The worker check at the start of a session (move to the worktree, pwd, status).
+        { "action": "shell", "resource": "pwd", "effect": "allow" },
+        { "action": "shell", "resource": "factory-status --summary", "effect": "allow" }
+      ]
+    },
+
+    // ---- Review step agents (version 3.5) -------------------------------------------
+    // The orchestrator starts them after all tasks are done and before the user accepts.
+    // They are read-only: no edit, no write, no network, no subagent, and only these git
+    // commands: diff, log, show and blame. They work from full SHAs, so they need no
+    // worktree and no session move.
+    // MODEL (version 3.7): each review agent has its own "model" line. The shipped value is
+    // PROVIDER/<model name>; factory_models.py allow sets the ID from your own list
+    // (install.md, section 3). It prefers a vendor other than the builder, so a reviewer
+    // does not share the blind spots of the builder.
+    "review-rules": {
+      "description": "Read-only. Checks the changed lines of a request against project rules files (AGENTS.md, coding standards, repo notes) and reports clear violations. Started by the orchestrator in the review step.",
+      "model": "PROVIDER/gpt-5.6-luna",
+      "mode": "subagent",
+      "system": "{file:~/factory-kit/prompts/review_rules.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        // The kit rules files are outside the repo: allow reading them without a prompt.
+        { "action": "external_directory", "resource": "~/factory-kit/standards/*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        { "action": "shell", "resource": "git blame *", "effect": "allow" },
+        { "action": "shell", "resource": "*--output*", "effect": "deny" },
+        { "action": "shell", "resource": "*--ext-diff*", "effect": "deny" },
+        { "action": "shell", "resource": "*;*", "effect": "deny" },
+        { "action": "shell", "resource": "*|*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" },
+        { "action": "shell", "resource": "*$(*", "effect": "deny" },
+        { "action": "shell", "resource": "*`*", "effect": "deny" },
+        { "action": "shell", "resource": "*&*", "effect": "deny" }
+      ]
+    },
+    "review-bugs": {
+      "description": "Read-only. Looks for clear bugs in the changed lines of a request. Started by the orchestrator in the review step.",
+      "model": "PROVIDER/gpt-5.6-terra",
+      "mode": "subagent",
+      "system": "{file:~/factory-kit/prompts/review_bugs.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        { "action": "shell", "resource": "git blame *", "effect": "allow" },
+        { "action": "shell", "resource": "*--output*", "effect": "deny" },
+        { "action": "shell", "resource": "*--ext-diff*", "effect": "deny" },
+        { "action": "shell", "resource": "*;*", "effect": "deny" },
+        { "action": "shell", "resource": "*|*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" },
+        { "action": "shell", "resource": "*$(*", "effect": "deny" },
+        { "action": "shell", "resource": "*`*", "effect": "deny" },
+        { "action": "shell", "resource": "*&*", "effect": "deny" }
+      ]
+    },
+    "review-history": {
+      "description": "Read-only. Uses git log, blame and show to find problems in a request that its history proves. Started by the orchestrator in the review step.",
+      "model": "PROVIDER/nemotron-super-120b",
+      "mode": "subagent",
+      "system": "{file:~/factory-kit/prompts/review_history.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        { "action": "shell", "resource": "git blame *", "effect": "allow" },
+        { "action": "shell", "resource": "*--output*", "effect": "deny" },
+        { "action": "shell", "resource": "*--ext-diff*", "effect": "deny" },
+        { "action": "shell", "resource": "*;*", "effect": "deny" },
+        { "action": "shell", "resource": "*|*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" },
+        { "action": "shell", "resource": "*$(*", "effect": "deny" },
+        { "action": "shell", "resource": "*`*", "effect": "deny" },
+        { "action": "shell", "resource": "*&*", "effect": "deny" }
+      ]
+    },
+    "review-score": {
+      "description": "Read-only. Scores the candidate issues of the review step from 0 to 100 after checking each one itself. Started by the orchestrator in the review step.",
+      "model": "PROVIDER/gpt-oss-120b",
+      "mode": "subagent",
+      "system": "{file:~/factory-kit/prompts/review_score.md}",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "skill", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" },
+        { "action": "shell", "resource": "git blame *", "effect": "allow" },
+        { "action": "shell", "resource": "*--output*", "effect": "deny" },
+        { "action": "shell", "resource": "*--ext-diff*", "effect": "deny" },
+        { "action": "shell", "resource": "*;*", "effect": "deny" },
+        { "action": "shell", "resource": "*|*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" },
+        { "action": "shell", "resource": "*$(*", "effect": "deny" },
+        { "action": "shell", "resource": "*`*", "effect": "deny" },
+        { "action": "shell", "resource": "*&*", "effect": "deny" }
+      ]
+    }
+  }
+}

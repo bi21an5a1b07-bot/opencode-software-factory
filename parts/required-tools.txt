@@ -1,0 +1,11 @@
+# .factory/required-tools.txt (in the main checkout; not in git)
+# One tool per line. factory-gate FAILS when a tool in this list is missing.
+# A tool that is not in this list is skipped with a WARN when it is missing.
+# Use the command name, for example:
+#   ruff
+#   mypy
+#   helm
+#   kubeconform
+#   hadolint
+#   kube-linter
+#   cargo-nextest

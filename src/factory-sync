@@ -1,0 +1,97 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-sync REQ [--check]
+# The sync stage before a request is done (the user's rule): merge the newest base branch
+# (the merge request target) into the request branch factory/REQ. Run it in the home.
+#
+#   factory-sync REQ          1. git fetch of the target branch from its remote (for
+#                                example origin dev into origin/dev). It does not change
+#                                your base branch or your home folder.
+#                             2. Request worktree: git merge --no-ff <upstream> (a merge
+#                                commit, never a rebase). Conflicts in protected files
+#                                (factory-protected) take the upstream version. Other
+#                                conflicts stay for /factory-resolve (exit 4).
+#   factory-sync REQ --check  Read-only "done" check after a fetch: the upstream is merged
+#                             into the request branch, no merge in progress, clean tree,
+#                             no subagent lock, APPROVE note on HEAD. Prints DONE or
+#                             NOT DONE.
+# It never rebases, resets, stashes, forces, pushes or aborts a merge.
+# Network: it uses the user's own git credentials. It never waits for a password
+# (GIT_TERMINAL_PROMPT=0, ssh BatchMode): a login problem stops it.
+# Exit: 0 OK or DONE, 1 refused or NOT DONE, 2 usage, 3 fetch failed, 4 conflicts remain.
+# Works with macOS bash 3.2.
+set -u
+REQ=${1:-}; MODE=${2:-sync}
+usage() { echo "factory-sync: usage: factory-sync REQ [--check]" >&2; exit 2; }
+case "$REQ" in ''|*[!a-z0-9-]*) usage ;; esac
+case "$MODE" in sync|--check) ;; *) usage ;; esac
+for t in jq wt git; do command -v "$t" >/dev/null || { echo "factory-sync: $t is not installed." >&2; exit 1; }; done
+KIT_BIN=$(cd "$(dirname "$0")" && pwd)
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}"
+rq() { sed -n "s/^$1=//p" "$2" | head -n 1; }
+HOMEDIR=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "factory-sync: not in a git work tree." >&2; exit 1; }
+REQFILE="$HOMEDIR/.factory/requests/$REQ"
+[ -f "$REQFILE" ] || { echo "factory-sync: no request $REQ in $HOMEDIR/.factory/requests/. Run it in the home." >&2; exit 1; }
+BR="factory/$REQ"
+UP=$(rq upstream "$REQFILE"); REMOTE=$(rq remote "$REQFILE"); TARGET=$(rq target "$REQFILE")
+[ -n "$UP" ] && [ -n "$REMOTE" ] && [ -n "$TARGET" ] || { echo "factory-sync: $REQFILE has no upstream, remote or target." >&2; exit 1; }
+WT=$(wt -C "$HOMEDIR" list --format=json </dev/null | jq -r --arg b "$BR" '.items[] | select(.branch == $b) | .worktree.path // empty' | head -n 1)
+[ -n "$WT" ] && [ -d "$WT" ] || { echo "factory-sync: no worktree for $BR." >&2; exit 1; }
+dirty() { git -C "$1" status --porcelain --untracked-files=no; }
+
+# --- 1. Fetch the merge request target ---------------------------------------------
+if ! git -C "$HOMEDIR" fetch --quiet "$REMOTE" "+refs/heads/$TARGET:refs/remotes/$UP" </dev/null; then
+  echo "factory-sync: STOP. git fetch $REMOTE $TARGET failed (offline or login). The request is not done. The user fixes access, then run again." >&2; exit 3
+fi
+u=$(git -C "$HOMEDIR" rev-parse "$UP")
+
+# --- --check: is the request done? -------------------------------------------------
+if [ "$MODE" = --check ]; then
+  ok=1
+  [ "$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null)" = "$BR" ] || { echo "NOT DONE: $WT is not on $BR."; ok=0; }
+  git -C "$WT" merge-base --is-ancestor "$u" HEAD || { echo "NOT DONE: $UP is not merged into $BR. Run: factory-sync $REQ"; ok=0; }
+  [ ! -e "$(git -C "$WT" rev-parse --git-path MERGE_HEAD)" ] || { echo "NOT DONE: a merge is in progress in $WT."; ok=0; }
+  [ -z "$(dirty "$WT")" ] || { echo "NOT DONE: $WT has changes that are not committed."; ok=0; }
+  [ ! -f "$WT/.factory/ACTIVE" ] || { echo "NOT DONE: a subagent lock is set ($(cat "$WT/.factory/ACTIVE"))."; ok=0; }
+  h=$(git -C "$WT" rev-parse HEAD)
+  git -C "$WT" notes --ref=factory show "$h" 2>/dev/null | grep -q '^Verdict: APPROVE' || { echo "NOT DONE: no APPROVE verdict on HEAD $h. Run the gate and the verifier."; ok=0; }
+  if [ "$ok" = 1 ]; then echo "DONE: $BR at $h has $UP ($u) merged in and an APPROVE verdict."; exit 0; fi
+  exit 1
+fi
+
+# --- 2. Request worktree: merge the upstream --------------------------------------
+[ ! -f "$WT/.factory/ACTIVE" ] || { echo "factory-sync: REFUSED. A subagent works in $WT ($(cat "$WT/.factory/ACTIVE"))." >&2; exit 1; }
+cd "$WT" || exit 1
+tb=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+[ "$tb" = "$BR" ] || { echo "factory-sync: REFUSED. $WT is on '$tb', not $BR." >&2; exit 1; }
+if [ -e "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+  left=$(git diff --name-only --diff-filter=U)
+  if [ -n "$left" ]; then printf 'factory-sync: CONFLICT. The merge is still in progress. Files:\n%s\nRun factory-run %s <task> resolve.\n' "$left" "$REQ"; exit 4; fi
+  echo "factory-sync: a merge is in progress with no conflict left. The builder commits it (resolve)." >&2; exit 4
+fi
+d=$(dirty "$WT")
+[ -z "$d" ] || { printf 'factory-sync: REFUSED. %s has changes that are not committed:\n%s\n' "$WT" "$d" >&2; exit 1; }
+old=$(git rev-parse HEAD)
+if git merge-base --is-ancestor "$u" HEAD; then
+  echo "$BR: $UP is already merged in. HEAD $old is unchanged."; exit 0
+fi
+msg="$REQ: merge $UP into $BR"
+if git merge --no-ff --no-edit -m "$msg" "$UP" </dev/null >/dev/null 2>&1; then
+  echo "$BR: merged $UP. HEAD $old -> $(git rev-parse HEAD). An earlier verdict does not count now: run the gate and the verifier again."
+  exit 0
+fi
+[ -e "$(git rev-parse --git-path MERGE_HEAD)" ] || { echo "factory-sync: STOP. git merge failed and no merge is in progress (a hook failed?). Run git status." >&2; exit 1; }
+# Protected files: never hand-edited. Take the upstream version.
+prot=$(git diff --name-only --diff-filter=U | "$KIT_BIN/factory-protected" --match --rev "$UP" --rev HEAD || true)
+for f in $prot; do
+  if git cat-file -e "$UP:$f" 2>/dev/null; then git checkout "$UP" -- "$f"; else git rm --quiet -- "$f"; fi
+  echo "protected file $f: took the $UP version"
+done
+left=$(git diff --name-only --diff-filter=U)
+if [ -z "$left" ]; then
+  git commit --no-edit --quiet </dev/null || { echo "factory-sync: STOP. The merge commit failed (hook?). The merge is still in progress." >&2; exit 1; }
+  echo "$BR: merged $UP. HEAD $old -> $(git rev-parse HEAD). An earlier verdict does not count now: run the gate and the verifier again."
+  exit 0
+fi
+printf 'factory-sync: CONFLICT. Merge of %s into %s stopped. Files:\n%s\nRun factory-run %s <task> resolve (builder, strong model).\n' "$UP" "$BR" "$left" "$REQ"
+exit 4

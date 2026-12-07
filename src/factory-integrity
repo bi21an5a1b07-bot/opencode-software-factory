@@ -1,0 +1,168 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-integrity [BASE]
+# Fails when a branch deletes, skips or weakens tests, lowers coverage,
+# changes test config, removes a base-image pin, or changes team rule files.
+# Works with macOS bash 3.2 and BSD tools.
+set -euo pipefail
+# The base: the argument, else .factory/BASE, else factory.defaultBranch (main or master).
+BASE=${1:-$(cat "$(git rev-parse --show-toplevel)/.factory/BASE" 2>/dev/null || true)}
+[ -n "$BASE" ] || BASE=$(git config --get factory.defaultBranch 2>/dev/null || true)
+git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || { echo "factory: no valid base ('$BASE'). Run factory-init in this worktree." >&2; exit 1; }
+MB=$(git merge-base "$BASE" HEAD)
+# TGT is the state to check. Normally HEAD. While a merge commit is made (the
+# pre-commit hook during factory-sync), check the staged merge result against the
+# merge base it will have after the commit.
+TGT=HEAD
+if mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) && [ -n "$mh" ]; then
+  TGT=$(git write-tree)
+  MB=$(git merge-base "$BASE" "$mh")
+fi
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+KIT_BIN=$(cd "$(dirname "$0")" && pwd)
+
+# Test files: Java/Kotlin, Python, JS/TS, Rust.
+TEST_RE='(^|/)(tests?|spec|__tests__|src/[A-Za-z]*[Tt]est)/|(Test|Tests|IT|Spec)\.(java|kt)$|_test\.[a-z]+$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|(^|/)conftest\.py$'
+# Acceptance tests: only the verifier changes these.
+ACCEPT_RE='(^|/)acceptance(Test)?/'
+# Skip and focus markers.
+SKIP_JVM='@Disabled|@Ignore|@Enabled(If|On)|assume(True|False|That)\(|Assumptions\.|Assume\.'
+SKIP_KOTEST='(^|[^A-Za-z0-9_])x(it|describe|context|test|should|expect|given|when|then|feature|scenario)[[:space:]]*[(\{"]|enabled(If|OrReasonIf)?[[:space:]]*=[[:space:]]*false|^\+[[:space:]]*"(!|f:)'
+SKIP_PY='@pytest\.mark\.(skip|skipif|xfail)|pytest\.(skip|xfail|importorskip)\(|unittest\.(skip|expectedFailure)|skipTest\('
+SKIP_JS='\.(skip|only|todo|fails)(If)?\(|(^|[^A-Za-z0-9_.])(xit|xdescribe|xtest|fit|fdescribe)\(|this\.skip\('
+SKIP_RS='#\[ignore'
+SKIP_RE="$SKIP_JVM|$SKIP_KOTEST|$SKIP_PY|$SKIP_JS|$SKIP_RS"
+# Assertions. Fewer assertions after the change is a FAIL.
+ASSERT_RE='assert|expect\(|\.should|should[A-Z][A-Za-z]*|verify\(|require\.|\.(Error|Fatal)\('
+# Files that hold only test config.
+TESTCFG_FILE_RE='(^|/)(jest|vitest|vite)\.config\.[cm]?[jt]s$|(^|/)vitest\.workspace\.[cm]?[jt]s$|(^|/)\.mocharc[^/]*$|(^|/)\.nycrc[^/]*$|(^|/)karma\.conf\.[jt]s$|(^|/)(pytest|tox)\.ini$|(^|/)\.coveragerc$|(^|/)codecov\.ya?ml$|(^|/)\.config/nextest\.toml$|(^|/)stryker\.(conf|config)\.[^/]*$'
+# Files that can hold test config next to other build config.
+BUILDCFG_FILE_RE='(^|/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|pyproject\.toml|setup\.cfg|package\.json|Cargo\.toml)$'
+# Lines in those files that change which tests run or how failures count.
+TESTCFG_LINE_RE='<excludes?>|<exclude>|skipTests|maven\.test\.skip|testFailureIgnore|<skip>|failIfNoTests|surefire|failsafe|ignoreFailures|excludeTags|includeTags|exclude[[:space:]]*\(?[[:space:]]*["'"'"'][^"'"'"']*(Test|test|IT|Spec)|enabled[[:space:]]*=[[:space:]]*false|onlyIf|testPathIgnorePatterns|modulePathIgnorePatterns|passWithNoTests|"test":|\[tool\.pytest|addopts|testpaths|norecursedirs|python_files|--deselect|--ignore|\[\[test\]\]|harness[[:space:]]*='
+# Coverage thresholds.
+THRESH_RE='coverageThreshold|thresholds?|fail[_-]under|cov-fail-under|minimum|minBound|check-coverage|(branches|functions|lines|statements)["'"'"']?[[:space:]]*[:=]|coveredratio|fail-under-(lines|regions|functions)'
+# Tracked team files that set rules for agents, hooks or CI. The factory files
+# themselves are not in git; factory-init --check protects them.
+PROTECTED_RE='^(\.github/|Jenkinsfile|azure-pipelines[^/]*\.ya?ml$|\.circleci/|\.buildkite/|\.githooks/|\.husky/|lefthook[^/]*\.ya?ml$|\.lefthook/|\.pre-commit-config\.yaml$|\.opencode/|opencode\.jsonc?$|AGENTS\.md$|CLAUDE\.md$|\.config/wt\.toml$|\.worktreeinclude$|\.gitattributes$)|(^|/)\.gitignore$'
+PRODVALUES_RE='(^|/)[^/]*(values[^/]*prod|prod[^/]*values)[^/]*\.ya?ml$'
+DOCKER_RE='(^|/)(Dockerfile[^/]*|[^/]*\.[Dd]ockerfile|Containerfile[^/]*)$'
+
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+on_task_branch() { case "$BRANCH" in factory/*) return 0 ;; *) return 1 ;; esac; }
+# A rule change. Agents work on factory/* branches, so there it is a FAIL.
+# On other branches (the user's own work) it is a WARN for the user to review.
+# rule_change MESSAGE LIST
+rule_change() {
+  if on_task_branch; then bad "$1 on $BRANCH (agents must not change rules):"; else echo "WARN: $1 on $BRANCH. The user must review:"; fi
+  printf '%s\n' "$2"
+}
+added_lines() { grep -E '^\+[^+]' || true; }
+removed_lines() { grep -E '^-[^-]' || true; }
+count() { { grep -oE "$1" || true; } | wc -l | tr -d ' '; }
+
+changed=$(git diff --name-only "$MB" "$TGT")
+tests=$(printf '%s\n' "$changed" | grep -E "$TEST_RE" || true)
+
+# 1. Test files deleted, or renamed to a name that is not a test.
+# The regex goes through ENVIRON, because awk -v changes backslashes.
+del=$(git diff --name-status -M "$MB" "$TGT" | RE="$TEST_RE" awk -F '\t' '
+  BEGIN { re = ENVIRON["RE"] }
+  $1 == "D" && $2 ~ re { print $2 }
+  $1 ~ /^R/ && $2 ~ re && $3 !~ re { print $2 " -> " $3 }')
+if [ -n "$del" ]; then bad "test files deleted or renamed out of the test set:"$'\n'"$del"; fi
+
+# 2 and 3. New skip or focus markers; fewer assertions.
+if [ -n "$tests" ]; then
+  # Word splitting is wanted here (one path per word). Paths with spaces are not supported.
+  set -f
+  # shellcheck disable=SC2086
+  diff=$(git diff -U0 "$MB" "$TGT" -- $tests)
+  set +f
+  added=$(printf '%s\n' "$diff" | added_lines)
+  removed=$(printf '%s\n' "$diff" | removed_lines)
+  sk=$(printf '%s\n' "$added" | grep -E "$SKIP_RE" || true)
+  if [ -n "$sk" ]; then bad "skip, focus or assume markers added:"$'\n'"$sk"; fi
+  a_add=$(printf '%s\n' "$added" | count "$ASSERT_RE")
+  a_rm=$(printf '%s\n' "$removed" | count "$ASSERT_RE")
+  if [ "$a_rm" -gt "$a_add" ]; then bad "assertions removed ($a_rm) > added ($a_add)"; fi
+fi
+
+# 4. Acceptance tests changed by a commit without the verifier trailer.
+# Here-strings, not pipes: with pipefail, grep -q can make a pipe fail.
+if grep -qE "$ACCEPT_RE" <<<"$changed"; then
+  while read -r sha role; do
+    [ -z "$sha" ] && continue
+    if ! grep -qE "$ACCEPT_RE" <<<"$(git diff-tree --no-commit-id --name-only -r "$sha")"; then continue; fi
+    if [ "$role" != "verifier" ]; then bad "commit $sha changes acceptance tests without Factory-Role: verifier"; fi
+  done < <(git log --format='%H %(trailers:key=Factory-Role,valueonly,separator=%x20)' "$MB"..HEAD)
+fi
+
+# 5. Test config changed.
+tcf=$(printf '%s\n' "$changed" | grep -E "$TESTCFG_FILE_RE" || true)
+if [ -n "$tcf" ]; then rule_change "test config files changed" "$tcf"; fi
+bcf=$(printf '%s\n' "$changed" | grep -E "$BUILDCFG_FILE_RE" || true)
+if [ -n "$bcf" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  bdiff=$(git diff -U0 "$MB" "$TGT" -- $bcf)
+  set +f
+  tl=$(printf '%s\n' "$bdiff" | grep -E '^[-+][^-+]' | grep -E "$TESTCFG_LINE_RE" || true)
+  if [ -n "$tl" ]; then rule_change "test settings changed in build files" "$tl"; fi
+fi
+
+# 6. Coverage thresholds lowered (sum of numbers on threshold lines; a heuristic).
+cfgs=$(printf '%s\n' "$changed" | grep -E "$TESTCFG_FILE_RE|$BUILDCFG_FILE_RE|(^|/)\.github/workflows/|^\.gitlab-ci\.yml$|^\.gitlab/" || true)
+if [ -n "$cfgs" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  cdiff=$(git diff -U0 "$MB" "$TGT" -- $cfgs)
+  set +f
+  t_rm=$(printf '%s\n' "$cdiff" | removed_lines | grep -iE "$THRESH_RE" || true)
+  t_add=$(printf '%s\n' "$cdiff" | added_lines | grep -iE "$THRESH_RE" || true)
+  if [ -n "$t_rm" ]; then
+    sum_rm=$(printf '%s\n' "$t_rm" | grep -oE '[0-9]+(\.[0-9]+)?' | awk '{s+=$1} END {print s+0}')
+    sum_add=$(printf '%s\n' "$t_add" | grep -oE '[0-9]+(\.[0-9]+)?' | awk '{s+=$1} END {print s+0}')
+    if awk -v a="$sum_add" -v r="$sum_rm" 'BEGIN { exit !(a < r) }'; then
+      bad "coverage threshold lowered or removed:"$'\n'"$t_rm"$'\n'"now:"$'\n'"${t_add:-<none>}"
+    fi
+  fi
+fi
+
+# 7. Docker base image: a digest pin removed.
+dock=$(printf '%s\n' "$changed" | grep -E "$DOCKER_RE" || true)
+if [ -n "$dock" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  ddiff=$(git diff -U0 "$MB" "$TGT" -- $dock)
+  set +f
+  f_rm=$(printf '%s\n' "$ddiff" | removed_lines | grep -iE '^-[[:space:]]*FROM[[:space:]]' || true)
+  f_add=$(printf '%s\n' "$ddiff" | added_lines | grep -iE '^\+[[:space:]]*FROM[[:space:]]' || true)
+  pins_rm=$(printf '%s\n' "$f_rm" | count '@sha256:')
+  pins_add=$(printf '%s\n' "$f_add" | count '@sha256:')
+  if [ "$pins_rm" -gt "$pins_add" ]; then bad "base image digest pin removed:"$'\n'"$f_rm"; fi
+  if [ -n "$f_add" ]; then echo "WARN: base image changed. List it in the HANDOFF:"; echo "$f_add"; fi
+fi
+
+# 8. Production Helm values changed.
+prodv=$(printf '%s\n' "$changed" | grep -E "$PRODVALUES_RE" || true)
+if [ -n "$prodv" ]; then rule_change "production Helm values changed" "$prodv"; fi
+
+# 9a. GitLab CI files changed: always a FAIL, on every branch, also the user's own.
+# GitLab CI is company infrastructure. factory-protected lists .gitlab-ci.yml, .gitlab/,
+# the local files that .gitlab-ci.yml includes, and .factory/protected-paths.txt.
+ci=$(git diff --name-only --no-renames "$MB" "$TGT" | "$KIT_BIN/factory-protected" --match --rev "$MB" || true)
+if [ -n "$ci" ]; then bad "protected GitLab CI files changed on $BRANCH (the factory never changes CI):"$'\n'"$ci"; fi
+
+# 9b. Other team rule files changed.
+prot=$(printf '%s\n' "$changed" | grep -E "$PROTECTED_RE" || true)
+if [ -n "$prot" ]; then rule_change "team rule files (CI, hooks, agent config, ignore files) changed" "$prot"; fi
+
+# 10. Warnings only: snapshots and new lint suppressions.
+snap=$(printf '%s\n' "$changed" | grep -E '\.snap$|__snapshots__/' || true)
+if [ -n "$snap" ]; then echo "WARN: snapshots changed. List each one in the HANDOFF:"; echo "$snap"; fi
+supp=$(git diff -U0 "$MB" "$TGT" | added_lines | grep -E '#!?\[allow\(|eslint-disable|@ts-(ignore|nocheck|expect-error)|noqa|type: ?ignore|pyright: ?ignore|@Suppress(Warnings)?\(|hadolint ignore|NOSONAR|kube-linter\.io/ignore' || true)
+if [ -n "$supp" ]; then echo "WARN: new lint suppressions:"; echo "$supp"; fi
+
+if [ "$fail" -eq 0 ]; then echo "test-integrity: OK ($MB..$TGT)"; fi
+exit "$fail"

@@ -1,0 +1,7 @@
+# Extra paths that the factory must never change (factory-protected reads this file).
+# factory-protected always protects .gitlab-ci.yml, .gitlab/ and the local files that
+# .gitlab-ci.yml includes. Add here: a CI file at a custom path (GitLab project
+# setting "CI/CD configuration file"), files that an include with a variable names,
+# and other company infrastructure files.
+# One path per line, from the repo root. End a folder with /. A * is a pattern.
+# Only the user edits this file. Agents cannot edit it (policy in factory.jsonc).

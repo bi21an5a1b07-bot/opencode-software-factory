@@ -1,0 +1,25 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory: start OpenCode on the factory orchestrator.
+# Usage: factory [opencode flags]
+# Run it in the worktree of the branch that the work starts from (for example dev, after
+# wt switch dev). A new request branch starts from the branch of this folder.
+# You can also run opencode yourself: in a factory worktree the repo config
+# (.opencode/opencode.jsonc, ignored) sets default_agent to factory-orchestrator, so a
+# new session starts on it. The agent name shows in the prompt footer; /factory-status
+# prints it with the configured model.
+set -u
+m=$(git config --get factory.main 2>/dev/null || true)
+if [ -z "$m" ]; then
+  echo "factory: this folder is not in a factory repo. Open the main or master worktree, start opencode and run /factory-init." >&2
+  exit 1
+fi
+top=$(git rev-parse --show-toplevel)
+if [ "$(readlink "$top/.opencode/opencode.jsonc" 2>/dev/null)" = "" ]; then
+  echo "factory: $top has no factory config link. Run: factory-init $top" >&2; exit 1
+fi
+if [ -f "$top/.factory/REQUEST" ]; then
+  echo "factory: $top is a request worktree. Start the orchestrator in the folder of the base branch (for example dev)." >&2; exit 1
+fi
+br=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'DETACHED')
+echo "factory: starting OpenCode in $top (branch $br). Agent: factory-orchestrator (repo default). A new request branch starts from $br."
+exec opencode "$@"
