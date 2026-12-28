@@ -1,0 +1,118 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory: start OpenCode or Pi in a factory repo (base worktree).
+set -eu
+export PYTHONDONTWRITEBYTECODE=1
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+_kit_dir="$(cd -P -- "$_script_dir/.." 2>/dev/null && pwd -P)"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+
+_rt=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --req)
+      r=${2:-}
+      case "$r" in [a-z0-9]*) ;; *) echo "factory: --req needs a request name (a-z, 0-9, -; 40 characters or fewer)." >&2; exit 2 ;; esac
+      case "$r" in *[!a-z0-9-]*) echo "factory: --req needs a request name (a-z, 0-9, -; 40 characters or fewer)." >&2; exit 2 ;; esac
+      [ ${#r} -le 40 ] || { echo "factory: the request name has more than 40 characters." >&2; exit 2; }
+      export FACTORY_REQ="$r"; shift 2 ;;
+    --runtime)
+      _rt=${2:-}
+      case "$_rt" in
+        opencode|pi) ;;
+        *) echo "factory: --runtime must be 'opencode' or 'pi'." >&2; exit 2 ;;
+      esac
+      shift 2 ;;
+    --runtime=*)
+      _rt="${1#--runtime=}"
+      case "$_rt" in
+        opencode|pi) ;;
+        *) echo "factory: --runtime must be 'opencode' or 'pi'." >&2; exit 2 ;;
+      esac
+      shift ;;
+    *) break ;;
+  esac
+done
+
+m=$(git config --get factory.main 2>/dev/null || true)
+if [ -z "$m" ]; then
+  echo "factory: this folder is not in a factory repo. Open the main or master worktree, start OpenCode or Pi, and run /factory-init." >&2
+  exit 1
+fi
+top=$(git rev-parse --show-toplevel)
+if [ -f "$top/.factory/REQUEST" ]; then
+  echo "factory: $top is a request worktree. Start the orchestrator in the folder of the base branch (for example dev)." >&2; exit 1
+fi
+
+_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/factory"
+# Runtime precedence: --runtime > .factory/runtime > ~/.config/factory/runtime.json > auto-detect
+if [ -z "$_rt" ] && [ -r "$top/.factory/runtime" ]; then
+  _rt=$(tr -d '[:space:]' < "$top/.factory/runtime")
+fi
+if [ -z "$_rt" ] && [ -r "$_cfg/runtime.json" ]; then
+  _rt=$("$_script_dir/factory-python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("default",""))' "$_cfg/runtime.json" 2>/dev/null || true)
+fi
+if [ -z "$_rt" ]; then
+  if command -v opencode >/dev/null 2>&1; then
+    _rt="opencode"
+  elif command -v pi >/dev/null 2>&1; then
+    _rt="pi"
+  else
+    _rt="opencode"
+  fi
+fi
+
+br=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'DETACHED')
+
+if [ "$_rt" = "pi" ]; then
+  for _arg in "$@"; do
+    case "$_arg" in
+      -ne|--no-extensions|--no-extensions=*)
+        echo "factory: refusing '$_arg' because Pi security policy enforcement requires the factory extension." >&2
+        exit 2 ;;
+    esac
+  done
+  _prompt="$_cfg/rendered/pi/agents/factory-orchestrator.md"
+  if [ ! -r "$_prompt" ]; then
+    echo "factory: rendered Pi prompt not found at $_prompt. Run: $_kit_dir/install --runtime pi" >&2
+    exit 1
+  fi
+  _model=""
+  if [ -r "$_cfg/rendered/pi/models.json" ]; then
+    _model=$("$_script_dir/factory-python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("agents") or {}).get("orchestrator",""))' "$_cfg/rendered/pi/models.json" 2>/dev/null || true)
+  fi
+  export FACTORY_RUNTIME="pi"
+  export FACTORY_PI_AGENT="factory-orchestrator"
+  export FACTORY_PARALLEL_OWNER_PID="$$"
+  echo "factory: starting Pi in $top (branch $br). Agent: factory-orchestrator. A new request branch starts from $br."
+  [ -z "${FACTORY_REQ:-}" ] || echo "factory: this instance works on request $FACTORY_REQ only (FACTORY_REQ). The orchestrator claims it first: factory-run --claim $FACTORY_REQ"
+  if [ -n "$_model" ]; then
+    exec pi --model "$_model" --system-prompt "$_prompt" --tools read,bash,grep,find,ls --extension "$_kit_dir/pi/extensions/factory" "$@"
+  else
+    exec pi --system-prompt "$_prompt" --tools read,bash,grep,find,ls --extension "$_kit_dir/pi/extensions/factory" "$@"
+  fi
+fi
+
+if [ "$(readlink "$top/.opencode/opencode.jsonc" 2>/dev/null)" = "" ]; then
+  echo "factory: $top has no factory config link. Run: factory-init $top" >&2; exit 1
+fi
+echo "factory: starting OpenCode in $top (branch $br). Agent: factory-orchestrator (repo default). A new request branch starts from $br."
+[ -z "${FACTORY_REQ:-}" ] || echo "factory: this instance works on request $FACTORY_REQ only (FACTORY_REQ). The orchestrator claims it first: factory-run --claim $FACTORY_REQ"
+exec opencode "$@"

@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-feedback: write one plain text file with the run facts
+of the factory, so that the user can carry them by hand from an isolated system.
+
+Version 4.3. Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. No network. No model. It only reads
+the repo and the kit, and it writes only <home>/.factory/feedback/feedback-<date>[-REQ].txt.
+Run it in the home (the folder where OpenCode started), after factory-ship pushed the branch.
+
+Usage:
+  factory-feedback            all requests of this home
+  factory-feedback REQ        one request
+Exit: 0 written, 1 refused (not a factory home), 2 usage.
+
+The file holds facts only: the factory version, the OpenCode version and the models (when
+known), the steps of each request and their times, the skills that each subagent was told to
+load and the skills that it reported as loaded, the gate, checks and
+properties results (PASS and FAIL counts, rule IDs only), the failures (trimmed messages), and
+an empty "User notes" section. It never copies source code, a diff, a file body, a
+counterexample, a secret, an environment value, a host name, a user name, an absolute path or a
+repo URL. Each message goes through redact() first. READ THE FILE BEFORE YOU MOVE IT.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-feedback: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import datetime
+import getpass
+import os
+import re
+import subprocess
+import sys
+import factory_constants  # noqa: E402
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+BIN = os.path.dirname(os.path.realpath(__file__))
+KIT = os.path.dirname(BIN)
+SKILLS = ("blast-radius", "business-rules", "code-review", "diagnosing-bugs", "domain-modeling",
+          "factory-gate", "grill-me", "grill-with-docs", "grilling", "handoff",
+          "resolving-merge-conflicts", "rule-properties", "tdd", "test-behavior",
+          "to-questionnaire", "wayfinder")
+MAXLEN = 120
+# Words that start or shape code in the languages of the factory: a tool message loses them.
+CODE_WORDS = {"def", "return", "class", "function", "const", "let", "var", "import", "from", "public",
+              "private", "protected", "static", "void", "fn", "impl", "struct", "enum", "lambda", "new",
+              "true", "false", "null", "none", "self", "this", "async", "await", "yield", "pub", "mut",
+              "int", "str", "string", "bool", "float", "double", "long", "char", "elif", "else", "if",
+              "for", "while", "match", "case", "switch", "try", "catch", "except", "raise", "throw"}
+SECRET_PATTERNS = [
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+    r"\b(?:glpat|ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs]|sk|pk|rk)[-_][A-Za-z0-9_\-]{8,}",
+    r"\bAKIA[0-9A-Z]{12,}\b",
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)?",
+    r"(?i)\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth|credential|bearer)\b\s*[:=]?\s*\S+",
+]
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def git(args, cwd):
+    try:
+        p = factory_git.run_git(["-C", cwd] + args, stderr=subprocess.DEVNULL, timeout=30)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+class Redactor:
+    """Removes everything that can identify a person, a machine, a repo or a secret."""
+
+    def __init__(self, roots):
+        self.roots = sorted({os.path.realpath(r) for r in roots if r} | {r for r in roots if r}, key=len, reverse=True)
+        home = os.path.expanduser("~")
+        self.home = home if len(home) > 1 else None
+        names = set()
+        for f in (getpass.getuser, lambda: os.uname().nodename, lambda: os.uname().nodename.split(".")[0]):
+            try:
+                n = f()
+                if n and len(n) >= 3:
+                    names.add(n)
+            except Exception:
+                pass
+        for k in ("USER", "LOGNAME", "HOSTNAME"):
+            if len(os.environ.get(k, "")) >= 3:
+                names.add(os.environ[k])
+        self.names = sorted(names, key=len, reverse=True)
+        vals = set()
+        for k, v in os.environ.items():
+            v = v.strip()
+            if len(v) >= 6 and v not in ("/bin/bash", "/bin/zsh", "xterm-256color", "en_US.UTF-8"):
+                vals.add(v)
+        self.env = sorted(vals, key=len, reverse=True)
+
+    def __call__(self, text, limit=MAXLEN, words=False):
+        t = str(text).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+        for p in SECRET_PATTERNS:
+            t = re.sub(p, "<secret>", t, flags=re.S)
+        t = re.sub(r"\b[a-z][a-z0-9+.\-]*://\S+", "<url>", t, flags=re.I)
+        t = re.sub(r"\b[\w.\-]+@[\w.\-]+:[\w./\-~]+", "<url>", t)
+        t = re.sub(r"\b[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+\b", "<email>", t)
+        t = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>", t)
+        for r in self.roots:
+            t = t.replace(r + os.sep, "").replace(r, ".")
+        for v in self.env:
+            if "/" in v or len(v) >= 8:
+                t = t.replace(v, "<env>")
+        if self.home:
+            t = t.replace(self.home, "~")
+        t = re.sub(r"(?<![\w.<>~])/[^\s'\"`:,;()]+", "<path>", t)
+        t = re.sub(r"~/[^\s'\"`:,;()]+", "<path>", t)
+        t = re.sub(r"\b[A-Za-z]:\\\S+", "<path>", t)
+        for n in self.names:
+            t = re.sub(r"(?<![\w-])%s(?![\w-])" % re.escape(n), "<name>", t)
+        t = re.sub(r"(['\"`]).*?\1", "<text>", t)
+        t = re.sub(r"(?<![\w/+=-])[A-Za-z0-9+/=_]{24,}(?![\w/+=-])", lambda m: "<redacted>" if re.search(r"\d", m.group(0)) else m.group(0), t)
+        t = re.sub(r"\b[0-9a-f]{12,64}\b", "<sha>", t)
+        out = []
+        for w in t.split():
+            if re.fullmatch(r"<[a-z]+>[.,:;)]?", w):
+                out.append(w)
+            elif words:
+                # A tool message: keep plain words, short numbers and relative file references only.
+                core = w.strip(".,:;()")
+                if core.lower() in CODE_WORDS:
+                    out.append("<x>")
+                elif re.fullmatch(r"[A-Za-z][a-z]{0,23}|[A-Z][A-Z0-9-]{0,23}|\d{1,3}|BR-\d+|[\w.\-]+/?[\w.\-]*\.[a-z]{1,5}(?::\d+){0,2}", core):
+                    out.append(w if re.fullmatch(r"[\w.\-/:,()]+", w) else core)
+                else:
+                    out.append("<x>")
+            elif re.search(r"[{}\[\]=<>|&\\]|\w\(", w):
+                out.append("<code>")
+            else:
+                out.append(w)
+        t = re.sub(r"(?:<x> ?){2,}", "<x> ", " ".join(out)).strip()
+        return t[:limit] + (" ..." if len(t) > limit else "")
+
+
+def kv(text):
+    out = {}
+    for line in (text or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def skill_names(text):
+    return [s for s in SKILLS if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(s), text or "")]
+
+
+def line_of(text, label):
+    m = re.search(r"(?mi)^\s*%s\s*(.*)$" % re.escape(label), text or "")
+    return m.group(1) if m else None
+
+
+def opencode_version():
+    for cmd in (["opencode", "--version"],):
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               universal_newlines=True, timeout=15)
+            m = re.search(r"\d+\.\d+(?:\.\d+)?", p.stdout or "")
+            if p.returncode == 0 and m:
+                return m.group(0)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "unknown"
+
+
+def models():
+    out = []
+    d = os.path.join(KIT, "opencode", "agents")
+    for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        m = factory_constants.MODEL_LINE_RE.search( read(os.path.join(d, name)) or "")
+        if m and name.endswith(".md"):
+            out.append("%s: %s" % (name[:-3], re.sub(r"[^A-Za-z0-9_./:\-]", "", m.group(1))))
+    return out
+
+
+def counts(lines, kinds):
+    c = dict((k, 0) for k in kinds)
+    for l in lines:
+        w = l.split(" ", 1)[0]
+        if w in c:
+            c[w] += 1
+    return ", ".join("%s %d" % (k, c[k]) for k in kinds)
+
+
+def results(wt, red):
+    out = []
+    gate = read(os.path.join(wt, ".factory", "gate", "last.txt"))
+    if gate is None:
+        out.append("  gate: no record")
+    else:
+        ls = [l for l in gate.splitlines() if l.strip()]
+        last = next((l for l in reversed(ls) if l.startswith("gate (")), "gate: no end line")
+        out.append("  %s; checks: %s" % (red(last), counts(ls, ("ok", "FAIL"))))
+        for l in ls:
+            if l.startswith("FAIL "):
+                out.append("    FAIL %s" % red(l.split(" ", 1)[1], 60))
+    chk = read(os.path.join(wt, ".factory", "checks", "last.txt"))
+    if chk is None:
+        out.append("  factory-checks: no record")
+    else:
+        ls = [l for l in chk.splitlines() if l.strip()]
+        last = next((l for l in reversed(ls) if l.startswith("checks:")), "checks: no summary")
+        last = re.sub(r" on [0-9a-f]{7,40}", "", last)
+        out.append("  %s; lines: %s" % (red(last), counts(ls, ("OK", "FAIL", "WARN", "SKIP"))))
+        for l in ls:
+            if l.startswith("FAIL "):
+                head, _, detail = l.partition(":")
+                out.append("    %s%s" % (red(head, 60), (": " + red(detail.strip(), 80, words=True)) if detail.strip() else ""))
+    prop = read(os.path.join(wt, ".factory", "properties", "last.txt"))
+    if prop is None:
+        out.append("  properties: no record")
+    else:
+        ls = [l for l in prop.splitlines() if l.strip()]
+        last = next((l for l in reversed(ls) if l.startswith("properties:")), "properties: no summary")
+        out.append("  %s" % red(last))
+        for kind in ("PASS", "FAIL", "WARN", "SKIP", "ERROR"):
+            ids = [m.group(1) for m in (re.match(r"%s (BR-\d+)\b" % kind, l) for l in ls) if m]
+            if ids:
+                out.append("    %s: %s" % (kind, ", ".join(ids)))
+    return out
+
+
+def steps(home, req, red):
+    out = []
+    text = read(os.path.join(home, ".factory", "events", req + ".tsv")) or ""
+    open_at = {}
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) != 5 or not f[0].isdigit():
+            continue
+        t, when, task, role, ev = int(f[0]), f[1], red(f[2], 20), red(f[3], 20), red(f[4], 20)
+        if ev == "start" and role != "request":
+            open_at["cur"] = (t, task, role)
+            out.append("  %s  %s %s start" % (red(when, 30), task, role))
+        elif ev == "release":
+            st = open_at.pop("cur", None)
+            took = (" (%d min)" % round((t - st[0]) / 60.0)) if st else ""
+            out.append("  %s  %s %s release%s" % (red(when, 30), task, role, took))
+        else:
+            out.append("  %s  %s %s %s" % (red(when, 30), task, role, ev))
+    dec = read(os.path.join(home, ".factory", "decisions", req + ".tsv")) or ""
+    phases = {}
+    for line in dec.splitlines()[1:]:
+        f = line.split("\t")
+        if len(f) >= 2 and re.fullmatch(r"[a-z]+", f[1]):
+            phases.setdefault(f[1], []).append(f[0])
+    for ph in ("understand", "plan", "approve", "build", "verify", "review", "ship", "other"):
+        if ph in phases:
+            out.append("  decision log %s: %d rows (first %s, last %s)" % (ph, len(phases[ph]), red(phases[ph][0], 30), red(phases[ph][-1], 30)))
+    return out or ["  no step record (.factory/events/ is new in 4.2)"]
+
+
+def skills(home, wt, red):
+    out = []
+    hd = os.path.join(home, ".factory", "handoff")
+    for task in sorted(os.listdir(hd)) if os.path.isdir(hd) else []:
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", task):
+            continue
+        for who in ("builder", "verifier"):
+            told = line_of(read(os.path.join(hd, task, "to-%s.md" % who)), "Skills:")
+            if told is not None:
+                out.append("  %s %s told: %s" % (task, who, ", ".join(skill_names(told)) or "none"))
+    for who in ("builder", "verifier"):
+        text = read(os.path.join(wt, ".factory", "handoff", "from-%s.md" % who)) if wt else None
+        if text is None:
+            continue
+        task = line_of(text, "Task:") or line_of(text, "SHA:") or ""
+        m = re.search(r"\bT-(?:[a-z0-9][a-z0-9-]*-)?\d+\b", task)  # T-<n> and T-<request>-<n> (t264u)
+        loaded = line_of(text, "Skills loaded:")
+        verdict = line_of(text, "Verdict:")
+        out.append("  last %s report%s: skills loaded: %s%s" % (
+            who, (" (%s)" % m.group(0)) if m else "",
+            (", ".join(skill_names(loaded)) or "none") if loaded is not None else "no \"Skills loaded:\" line",
+            ("; verdict %s" % verdict.split()[0]) if verdict and verdict.split()[0] in ("APPROVE", "CHANGES", "BLOCKED") else ""))
+        if re.search(r"Escalate: yes", text):
+            out.append("  last %s report: Escalate: yes" % who)
+    return out or ["  no handoff files"]
+
+
+def main(argv):
+    req = None
+    for a in argv:
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a.startswith("-") or req or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", a):
+            sys.stderr.write("usage: factory-feedback [REQ]\n")
+            return 2
+        req = a
+    rc, top = git(["rev-parse", "--show-toplevel"], os.getcwd())
+    if rc != 0:
+        sys.stderr.write("factory-feedback: REFUSED. Not in a git work tree.\n")
+        return 1
+    home = top.strip()
+    if os.path.isfile(os.path.join(home, ".factory", "REQUEST")):
+        sys.stderr.write("factory-feedback: REFUSED. This is a request worktree. Run it in the home.\n")
+        return 1
+    if not os.path.isdir(os.path.join(home, ".factory")):
+        sys.stderr.write("factory-feedback: REFUSED. No .factory folder: the factory is not on here.\n")
+        return 1
+    rd = os.path.join(home, ".factory", "requests")
+    names = sorted(n for n in (os.listdir(rd) if os.path.isdir(rd) else []) if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", n))
+    if req:
+        if req not in names:
+            sys.stderr.write("factory-feedback: REFUSED. No request %s in .factory/requests/.\n" % req)
+            return 1
+        names = [req]
+    wts = {}
+    for n in names:
+        w = kv(read(os.path.join(rd, n))).get("worktree", "")
+        wts[n] = w if w and os.path.isdir(w) else ""
+    red = Redactor([home] + list(wts.values()) + [KIT])
+    today = datetime.date.today().isoformat()
+    L = ["FACTORY FEEDBACK (run facts only; read this file before you move it)",
+         "written: %s" % today,
+         "factory version: %s (kit %s)" % (VERSION, red((read(os.path.join(KIT, "VERSION")) or "unknown").strip(), 20)),
+         "OpenCode version: %s" % opencode_version(),
+         "models:"]
+    L += ["  " + red(m, 80) for m in models()] or ["  unknown"]
+    for n in names:
+        info = kv(read(os.path.join(rd, n)))
+        shipped = info.get("shipped", "")
+        L += ["", "== request %s ==" % n,
+              "created: %s" % red(info.get("created", "unknown"), 30),
+              "shipped: %s" % (red(" ".join(shipped.split()[1:]), 30) if shipped else "no"),
+              "ship path: %s" % red(info.get("ship_path", "none"), 30),
+              "steps:"]
+        for m in re.finditer(r"(?m)^review=\S+ round=(\d+) kept=(\d+) dropped=(\d+)", read(os.path.join(rd, n)) or ""):
+            L.insert(len(L) - 1, "review round %s: kept %s, dropped %s" % m.groups())
+        if re.search(r"(?m)^fix_task=", read(os.path.join(rd, n)) or ""):
+            L.insert(len(L) - 1, "review fix task: yes")
+        L += steps(home, n, red)
+        L += ["skills:"] + skills(home, wts[n], red)
+        L += ["results (last records in the request worktree):"]
+        L += results(wts[n], red) if wts[n] else ["  no worktree (removed)"]
+    if not names:
+        L += ["", "no requests in .factory/requests/"]
+    L += ["", "== User notes ==", "(write your notes here, by hand)", ""]
+    out_dir = os.path.join(home, ".factory", "feedback")
+    os.makedirs(out_dir, exist_ok=True)
+    rel = os.path.join(".factory", "feedback", "feedback-%s%s.txt" % (today, ("-" + req) if req else ""))
+    path = os.path.join(home, rel)
+    body = "\n".join(L)
+    old = read(path)
+    if old is not None:
+        # A file of an older version has the notes header with the name of the first owner: it is read as the new header.
+        old = re.sub(r"== B[r]ian's notes ==", "== User notes ==", old)
+    if old is not None and "== User notes ==" in old and old.split("== User notes ==", 1)[1].strip() != "(write your notes here, by hand)":
+        body = body.split("== User notes ==", 1)[0] + "== User notes ==" + old.split("== User notes ==", 1)[1]
+    if old != body:
+        with factory_lock.safe_open_write(path, "w", root=home) as f:
+            f.write(body)
+        print("factory-feedback: wrote %s (%d lines)" % (rel, body.count("\n")))
+    else:
+        print("factory-feedback: %s is up to date (no change)" % rel)
+    print("Read the file before you move it. It must hold only run facts: no code, no secrets, no paths.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

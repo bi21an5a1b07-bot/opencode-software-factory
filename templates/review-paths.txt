@@ -1,0 +1,40 @@
+# High-risk paths (version 4.0). factory-review never skips a change to one of these files, also
+# when it is small. One pattern on each line; "*" matches any text, also "/". Add your own
+# patterns in .factory/review-paths.txt of the home checkout. The "paths:" of each rule in
+# business-rules/RULES.md count too (factory-rules --paths).
+business-rules/*
+*openapi*.yaml
+*openapi*.yml
+*openapi*.json
+*swagger*
+*.proto
+*buf.yaml
+*.graphql
+*.gql
+*.graphqls
+*.avsc
+*migrations/*
+*db/migrate/*
+*alembic/versions/*
+*.sql
+*changelog*.xml
+*.api.md
+*public-api.txt
+*config*
+*settings*
+*feature-flag*
+*feature_flag*
+*featureflag*
+*flags.*
+*auth*
+*security*
+*permission*
+# Version 4.4 (OWASP layers): code that holds secrets, sessions, crypto or model prompts.
+*crypto*
+*session*
+*secret*
+*password*
+*login*
+*cors*
+*csrf*
+*prompt*

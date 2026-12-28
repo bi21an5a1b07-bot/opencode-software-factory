@@ -1,0 +1,31 @@
+#!/bin/bash
+# hygiene:allow-no-errexit uninstaller inspects multiple cleanup targets explicitly
+# bin/factory-uninstall: remove the Software Factory from this machine and restore
+# the original OpenCode settings. The factory repository (kit) folder is never changed.
+# Only the user runs this command in their own terminal. Every factory agent is denied it.
+#
+# Usage: factory-uninstall [--dry-run] [--yes] [--help]
+# Works with macOS bash 3.2 and Linux bash.
+set -u
+export PYTHONDONTWRITEBYTECODE=1
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+# shellcheck source=/dev/null
+[ -r "$_script_dir/factory-env.sh" ] && . "$_script_dir/factory-env.sh"
+exec "$_script_dir/factory-python" "$_script_dir/factory_uninstall.py" "$@"

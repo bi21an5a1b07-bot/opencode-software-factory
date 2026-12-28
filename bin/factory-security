@@ -1,0 +1,1918 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-security: the security layer of the factory (version 4.4).
+
+Dec 15, 2026: the factory checks the items of the OWASP Top 10:2025 (A01 to A10) and of the
+OWASP Top 10 for LLM Applications 2026 (LLM01 to LLM10). A tool decides first, an agent last.
+Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. It installs nothing. It runs the security tools that
+the repo needs, compares each finding with the baseline of unresolved findings, and prints one
+status line for each tool. factory-checks runs it as the "security" layer.
+
+The tools (each one is skipped with a WARN when it is missing, or a FAIL when
+.factory/required-tools.txt names it; factory-checks does this part):
+  gitleaks     secrets in the commits of the request and in the changed files (A07, LLM02, LLM08)
+  osv-scanner  known vulnerabilities in the dependencies (A03, A08, LLM04). It uses the network
+               (api.osv.dev, api.deps.dev). A NEW HIGH or CRITICAL dependency flaw is a FAIL; lower or PRE is a WARN.
+  grype        known vulnerabilities in the packages that it finds in the folder (lock files and
+               also JAR, wheel and binary files) with the Anchore database (A03, A08, LLM04). A
+               second database next to OSV. Network: grype.anchore.io (the database download).
+               A NEW HIGH or CRITICAL dependency flaw is a FAIL; lower or PRE is a WARN.
+  semgrep      static security rules on the changed files (A01, A02, A04, A05, A07, A08, A10,
+               LLM10). The rules come from the repo (.semgrep.yml, .semgrep.yaml or .semgrep/),
+               else from the Semgrep Registry (p/owasp-top-ten; network: semgrep.dev).
+  bandit       static security checks for Python on the changed files (A04, A05, A07, A08, A10).
+
+Version 4.5 (Dec 15, 2026, t240u): three infrastructure tools that factory-gate runs (not factory-checks, not
+--plan), with the same fingerprints, classes, --ignore, records and later fix as the tools above:
+  hadolint     Dockerfile rules (factory-gate --scan hadolint DOCKERFILE...). Fingerprint: rule, file, line text.
+  kube-linter  Kubernetes and Helm rules (--scan kube-linter PATH...). Fingerprint: check, file, object kind,
+               namespace and name (a finding has no line; it is NEW when this request changes the file or the chart).
+  trivy        trivy config, HIGH and CRITICAL misconfigurations (--scan trivy [PATH]). Fingerprint: ID, target, lines.
+               It downloads its check data (network: ghcr.io, mirror.gcr.io).
+A NEW finding of these tools blocks. A PRE finding (not from this request) is a WARN: record it with factory-issue add.
+
+A finding is:
+  IGN    (4.5) a finding of any tool that the user ignored (--ignore), or a lint suppression that the user allowed
+         (Suppress: allowed). A WARN in every scan, until it is resolved (--prune, or the scan sees that it is
+         fixed in the same request) or the user closes it (--close). Only the user ignores a finding.
+  OLD    its fingerprint is in the baseline (.factory/security-findings.md of the home). It does not
+         block. It stays in the baseline until its fix is merged (--prune) or the user closes it.
+  NEW    on a line that this request adds (or in a commit of the request, for gitleaks). A NEW
+         secret, a NEW semgrep finding of severity ERROR (4.5: not WARNING) and a NEW bandit finding of
+         severity MEDIUM or HIGH with confidence MEDIUM or HIGH is a FAIL. A NEW HIGH or CRITICAL dependency finding (osv-scanner, grype) is a FAIL. Other NEW findings
+         and PRE dependency findings are a WARN.
+  PRE    not in the baseline, on a line that this request did not change. A WARN: record it with
+         factory-issue add (out of scope). The user can accept it into the baseline.
+Network (Dec 15, 2026): a tool that needs the network tries it. When the call is blocked or
+refused, the result is a WARN "NETWORK BLOCKED" with the host and the exact command that the user must
+approve. It is never a FAIL. No sandbox.
+
+Usage (in the repo or a worktree of it):
+  factory-security --scan hadolint|kube-linter|trivy [PATH...]   version 4.5: an infrastructure tool (factory-gate
+                                      does this) on the paths of the gate. Exit codes as for --scan TOOL.
+  factory-security --scan TOOL        run one tool (factory-checks does this). Exit 0 OK, 1 FAIL,
+                                      5 WARN, 2 usage. One status line first, then the details.
+                                      No secret value is ever printed or written.
+  factory-security --plan             print the tools that apply to this repo, with the reason
+  factory-security --llm-scan         print the LLM SDKs that the dependency files name
+  factory-security --list             print the baseline (the unresolved findings)
+  factory-security --candidates       print the findings of the last scans that are not in the baseline
+  factory-security --where            print the baseline file
+  factory-security --prune [--dry-run]
+                                      remove each baseline row whose fix is merged: the tool runs
+                                      again on the file at the tip of the main branch, and the
+                                      finding is gone. Each removal is a line in the log file.
+  factory-security --accept FP... | --accept --all
+                                      USER ONLY, in their own terminal: add the named candidates to
+                                      the baseline. They type "accept <n>". The agents are denied it.
+  factory-security --close FP --reason TEXT
+                                      USER ONLY, in their own terminal: remove one row (a baseline row, or an
+                                      ignored finding). They type "close FP". The agents are denied it.
+  factory-security --ignore FP --reason TEXT
+                                      USER ONLY, in their own terminal (version 4.5, t229u and t236u): ignore one finding of
+                                      the last scan (see --candidates) from ANY tool: gitleaks, osv-scanner, grype, semgrep or
+                                      bandit. They type "ignore FP". The gate then shows it as a WARN, not a FAIL. One pattern
+                                      for all tools: the row goes in the section "Ignored security findings" of the
+                                      baseline file with the stable fingerprint, tool, rule, file:line, date, request and their
+                                      reason. At each start of the factory the row is suggested for remediation (the later-work
+                                      list), until the finding is fixed (the row goes away) or the user closes it. The agents are denied it.
+  factory-security --list-ignored [--brief]
+                                      print the ignored findings of all tools that are still open, and the suggestion to
+                                      resolve them (fix the code and run --prune, or the user runs --close). With
+                                      --brief it prints nothing when there is none (factory-status and
+                                      factory-run use it, so the next use of the factory shows the suggestion).
+  factory-security --sync-suppressions
+                                      INTERNAL (factory-integrity runs it): the lines "FILE<TAB>TEXT" on standard input are the
+                                      lint suppressions that the user allowed with "Suppress: allowed FILE". Each one gets a row in
+                                      the section "Ignored security findings" (tool suppression), the same pattern as an
+                                      ignored finding. A row of this request that is not in the list any more is removed.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-security: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import datetime
+import fcntl
+import fnmatch
+import hashlib
+import ipaddress
+import time
+import urllib.parse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock  # noqa: E402  (version 4.5, t264u: flock and safe writes)
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+TOOLS = ("gitleaks", "osv-scanner", "grype", "semgrep", "bandit")
+# Version 4.5 (t240u): the infrastructure tools of factory-gate (factory-security --scan TOOL PATH...).
+INFRA = ("hadolint", "kube-linter", "trivy")
+ALL_TOOLS = TOOLS + INFRA
+TIMEOUT = int(os.environ.get("FACTORY_CHECKS_TIMEOUT", "900"))
+BASELINE = os.path.join(".factory", "security-findings.md")
+IGN_MARK = "## Ignored security findings"
+IGN_MARK_OLD = "## Ignored semgrep ERROR findings"   # the first 4.5 build (semgrep only); read, and written in the new form
+IGN_HEAD = (IGN_MARK + " (not resolved)\n\n"
+            "Each row below is a finding that the user ignored (factory-security --ignore, any tool) or a lint suppression that the user\n"
+            "allowed (Suppress: allowed). The gate shows each one as a WARN, not a FAIL.\n"
+            "Resolve it: fix the code, then factory-security --prune removes the row when the fix is merged, or the user closes it\n"
+            "(factory-security --close FP --reason TEXT).\n\n"
+            "| Fingerprint | Tool | Rule | File:line | Date | Request | Reason | Status |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n")
+LOGFILE = os.path.join(".factory", "security-findings.log")
+HEADER = ("# Security findings that are not resolved (factory 4.5)\n\n"
+          "Only the user adds a row (factory-security --accept), ignores a finding (factory-security --ignore) or closes\n"
+          "a row (factory-security --close), in their own terminal. factory-security --prune removes a row when its fix is\n"
+          "merged into the main branch. An OLD finding (a row of this file) does not block the gate.\n\n"
+          "| Fingerprint | Tool | OWASP | File | Rule | First seen | Status |\n"
+          "| --- | --- | --- | --- | --- | --- | --- |\n")
+DEP_FILES = factory_constants.DEP_FILES
+SAST_EXT = factory_constants.SAST_EXT
+SEMGREP_LOCAL = (".semgrep.yml", ".semgrep.yaml", ".semgrep")
+SEMGREP_REGISTRY = "p/owasp-top-ten"
+NET_RE = re.compile(r"connection refused|no such host|i/o timeout|timed out|timeout exceeded|proxyconnect|ProxyError|"
+                    r"dial tcp|TLS handshake|tls: |certificate verify failed|x509: |Name or service not known|"
+                    r"Temporary failure in name resolution|nodename nor servname|[Nn]etwork is unreachable|"
+                    r"403 Forbidden|status code 403|status: 403|407 Proxy|ConnectionError|Max retries exceeded|"
+                    r"getaddrinfo|Could not resolve host|SSLError|connection reset", re.I)
+NET_HOSTS = {"osv-scanner": ["api.osv.dev", "api.deps.dev"], "grype": ["grype.anchore.io"], "semgrep": ["semgrep.dev"],
+             "trivy": ["ghcr.io", "mirror.gcr.io"]}
+# The OWASP Top 10:2021 IDs of the semgrep rule metadata, as their 2025 items (the research report of
+# Dec 14, 2026: SSRF moved into A01; vulnerable components became A03).
+OWASP_2021 = {"A01": "A01", "A02": "A04", "A03": "A05", "A04": "A06", "A05": "A02", "A06": "A03",
+              "A07": "A07", "A08": "A08", "A09": "A09", "A10": "A01"}
+CWE_OWASP = {22: "A01", 23: "A01", 200: "A01", 284: "A01", 285: "A01", 352: "A01", 601: "A01", 918: "A01",
+             16: "A02", 611: "A02", 1004: "A02", 732: "A01",
+             77: "A05", 78: "A05", 79: "A05", 89: "A05", 94: "A05", 95: "A05", 116: "A05", 643: "A05", 1336: "A05",
+             259: "A07", 798: "A07", 287: "A07", 295: "A04", 326: "A04", 327: "A04", 328: "A04", 330: "A04",
+             338: "A04", 502: "A08", 494: "A08", 829: "A08", 532: "A09", 117: "A09", 390: "A10", 391: "A10",
+             703: "A10", 754: "A10", 400: "A10", 377: "A01", 20: "A05"}
+LLM_SDKS = ("openai", "google-genai", "google-generativeai", "google-cloud-aiplatform", "vertexai",
+            "langchain", "langchain-core", "langchain-openai", "langchain-community", "langgraph", "llama-index",
+            "llama_index", "litellm", "mistralai", "cohere", "ollama", "groq", "transformers", "huggingface-hub",
+            "@google/genai", "@google/generative-ai", "@langchain/core", "@langchain/openai",
+            "llamaindex", "ai", "@ai-sdk/openai", "@ai-sdk/google", "@mistralai/mistralai",
+            "dev.langchain4j", "com.openai", "com.google.genai", "org.springframework.ai",
+            "async-openai", "genai", "rig-core", "ollama-rs")
+
+
+
+# Version 4.5 (Dec 15, 2026, t225u): only ERROR-level semgrep findings block the gate (ERROR, and the
+# newer names HIGH and CRITICAL). A new WARNING (or MEDIUM) finding is a WARN; it stays in the result file.
+SEMGREP_BLOCKING = ("ERROR", "HIGH", "CRITICAL")
+
+def git(args, cwd="."):
+    p = factory_git.run_git(args, cwd=cwd, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def die(msg, rc=2):
+    sys.stderr.write("factory-security: %s\n" % msg)
+    sys.exit(rc)
+
+
+def run(argv, cwd=None):
+    """(rc, stdout, stderr). rc 127 when the program cannot start, 124 on a timeout."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=TIMEOUT)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %d s" % TIMEOUT
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def tracked():
+    rc, out = git(["ls-files", "-z"])
+    return [x for x in out.split("\0") if x] if rc == 0 else []
+
+
+def base_commit():
+    base = read(os.path.join(".factory", "BASE")).strip()
+    if not base:
+        _, base = git(["config", "--get", "factory.defaultBranch"])
+    if not base or ((0, sha) if (sha := factory_git.resolve_commit(base)) else (1, ""))[0] != 0:
+        return None
+    rc, mb = ((0, sha) if (sha := factory_git.merge_base(base, "HEAD")) else (1, ""))
+    return mb if rc == 0 and mb else None
+
+
+def home_dir():
+    """The home checkout of a request (the pointer that factory-run writes in the git common folder),
+    else this checkout."""
+    _, top = git(["rev-parse", "--show-toplevel"])
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if br.startswith("factory/"):
+        _, cdir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        ptr = os.path.join(cdir, "factory-homes", br[len("factory/"):]) if cdir else ""
+        if ptr and os.path.isfile(ptr):
+            h = read(ptr).strip().split("\n")[0].strip()
+            if h and os.path.isdir(h):
+                return h
+    return top
+
+
+def changed_lines(mb):
+    """{path: set(added line numbers) or None for a whole new file} of the work tree against mb."""
+    out = {}
+    rc, diff = git(["diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", mb, "--", ".", ":!.factory"])
+    cur = None
+    for line in diff.splitlines() if rc == 0 else []:
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            if cur is not None:
+                out.setdefault(cur, set())
+            continue
+        m = re.match(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+        if m and cur is not None:
+            start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            out[cur].update(range(start, start + n))
+    rc, un = git(["ls-files", "--others", "--exclude-standard", "-z"])
+    for p in (un.split("\0") if rc == 0 else []):
+        if p and not p.startswith(".factory/"):
+            out[p] = None
+    return out
+
+
+def added_dep_text(ch):
+    """The added lines of the changed dependency files (all of a new file), lower case."""
+    out = []
+    for p, nums in sorted(ch.items()):
+        if not is_dep_file(p) or not os.path.isfile(p):
+            continue
+        lines = (read(p) or "").splitlines()
+        out.extend(lines if nums is None else [lines[n - 1] for n in sorted(nums) if 0 < n <= len(lines)])
+    return "\n".join(out).lower()
+
+
+def dep_named(pkg, text):
+    if not pkg or not text:
+        return False
+    return re.search(r"(?<![a-z0-9_.-])%s(?![a-z0-9_-])" % re.escape(pkg.lower()), text) is not None
+
+
+def is_dep_file(path):
+    b = os.path.basename(path)
+    return any(fnmatch.fnmatchcase(b, g) for g in DEP_FILES)
+
+
+def fingerprint(*parts):
+    return hashlib.sha256("|".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def norm(text):
+    return re.sub(r"\s+", " ", text).strip()
+
+
+SECRET_RE = re.compile(r"glpat-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|AKIA[0-9A-Z]{12,}|"
+                       r"xox[abprs]-[A-Za-z0-9-]+|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9._-]*|sk-[A-Za-z0-9_-]{16,}|"
+                       r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+
+def redact(text):
+    """No secret value is printed or written: a token-like text becomes <redacted>."""
+    return SECRET_RE.sub("<redacted>", text or "")
+
+
+def lines_of(path, start, end):
+    ls = read(path).splitlines()
+    return norm(" ".join(ls[max(start - 1, 0):max(end, start)]))
+
+
+# ---- baseline ----
+def parse_baseline(path):
+    rows = []
+    for l in read(path).splitlines():
+        if l.startswith("## Ignored "):
+            break
+        if not l.startswith("| ") or l.startswith("| Fingerprint") or l.startswith("| ---"):
+            continue
+        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        if len(cells) >= 7 and re.match(r"^[0-9a-f]{16}$", cells[0]):
+            rows.append({"fp": cells[0], "tool": cells[1], "owasp": cells[2], "file": cells[3], "rule": cells[4],
+                         "first": cells[5], "status": cells[6]})
+    return rows
+
+
+def parse_ignored(path):
+    """Version 4.5: the rows of the section "Ignored security findings" (8 columns, any tool). The first 4.5 build wrote
+    the section "Ignored semgrep ERROR findings" (7 columns, semgrep only): its rows are read as tool semgrep."""
+    rows, mode, seen = [], None, set()
+    for l in read(path).splitlines():
+        if l.startswith(IGN_MARK):
+            mode = "new"
+            continue
+        if l.startswith(IGN_MARK_OLD):
+            mode = "old"
+            continue
+        if mode is None or not l.startswith("| ") or l.startswith("| Fingerprint") or l.startswith("| ---"):
+            continue
+        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        if not cells or not re.match(r"^[0-9a-f]{16}$", cells[0]) or cells[0] in seen:
+            continue
+        if mode == "old" and len(cells) >= 7:
+            tool, rest = "semgrep", cells[1:7]
+        elif mode == "new" and len(cells) >= 8:
+            tool, rest = cells[1], cells[2:8]
+        else:
+            continue
+        rule, loc, date, req, reason, status = rest
+        f, _, n = loc.rpartition(":")
+        seen.add(cells[0])
+        rows.append({"fp": cells[0], "tool": tool, "rule": rule, "file": f or loc, "line": n if f and n.isdigit() else "",
+                     "date": date, "req": req, "reason": reason, "status": status})
+        if f and not n.isdigit():
+            rows[-1]["file"], rows[-1]["line"] = loc, ""
+    return rows
+
+
+def cell(v):
+    return str(v).replace("|", "/").replace("\n", " ").strip()
+
+
+def write_baseline(path, rows, ignored=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if ignored is None:
+        ignored = parse_ignored(path)
+    body = HEADER + "".join("| %s |\n" % " | ".join(cell(r[k]) for k in ("fp", "tool", "owasp", "file", "rule", "first", "status"))
+                            for r in rows)
+    if ignored:
+        body += "\n" + IGN_HEAD + "".join(
+            "| %s |\n" % " | ".join(cell(v) for v in (r["fp"], r.get("tool") or "semgrep", r["rule"],
+                                                      "%s:%s" % (r["file"], r["line"]) if r.get("line") else r["file"],
+                                                      r["date"], r["req"], r["reason"], r["status"])) for r in ignored)
+    factory_lock.atomic_write(path, body, root=factory_lock.write_root(path))  # version 4.5 (t264u): a private temporary file, fsync, then os.replace
+
+
+def baseline_lock(path):
+    """Version 4.5 (Dec 16, 2026, t264u, parallel requests): the same lock file as update_baseline. Every read, change
+    and write of the baseline holds it, so two requests (or the user and the gate) cannot lose a row."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        return factory_lock.FileLock(path + ".lock", timeout=120, what="factory-security baseline").acquire()
+    except factory_lock.LockTimeout as e:
+        die("the security baseline is locked by a running process for 120 seconds (%s). Nothing changed." % (e.holder or "?"), 1)
+
+
+def request_name(br):
+    return br[len("factory/"):] if br.startswith("factory/") else (br or "-")
+
+
+def update_baseline(home, fn):
+    """Read the baseline of the home under a lock, call fn(rows, ignored); fn returns the new (rows, ignored) or None.
+    The file is written only when fn returns a value. A write error is not fatal (the gate must not fail for it)."""
+    path = os.path.join(home, BASELINE)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with factory_lock.safe_open_write(path + ".lock", "a", root=home) as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            rows, ign = parse_baseline(path), parse_ignored(path)
+            res = fn(rows, ign)
+            if res is not None:
+                write_baseline(path, res[0], res[1])
+            return True
+    except OSError:
+        return False
+
+
+def migrate_baseline(home):
+    """Version 4.5, t236u: the first 4.5 build wrote only semgrep ignore rows (section "Ignored semgrep ERROR findings",
+    7 columns). Write them in the section "Ignored security findings" (8 columns, with the tool), once."""
+    path = os.path.join(home, BASELINE)
+    if IGN_MARK_OLD not in read(path):
+        return 0
+    n = []
+
+    def fn(rows, ign):
+        n.append(len(ign))
+        return rows, ign
+    update_baseline(home, fn)
+    if n:
+        log(home, "MIGRATE %d ignored finding row(s) to the section %s" % (n[0], IGN_MARK[3:]))
+    return n[0] if n else 0
+
+
+def request_merged(home, main, req):
+    """True when the request is merged into the main branch, or has no branch any more (version 4.5, t236u)."""
+    if not req or req == "-":
+        return True
+    sha = ""
+    for l in read(os.path.join(home, ".factory", "requests", req)).splitlines():
+        if l.startswith("shipped="):
+            sha = l.split("=", 1)[1].split()[0] if l.split("=", 1)[1].split() else ""
+    if sha and git(["merge-base", "--is-ancestor", sha, main], home)[0] == 0:
+        return True
+    exists = False
+    for b in ("factory/" + req, req):
+        if b == main:
+            continue
+        if git(["rev-parse", "--verify", "--quiet", "refs/heads/%s^{commit}" % b], home)[0] == 0:
+            exists = True
+            if git(["merge-base", "--is-ancestor", "refs/heads/" + b, main], home)[0] == 0:
+                return True
+    return not exists
+
+
+def git_user(cwd):
+    try:
+        return factory_lock.git_user_name(cwd=cwd, required=True)
+    except RuntimeError as e:
+        die(str(e), 1)
+
+
+def log(home, text):
+    p = os.path.join(home, LOGFILE)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with factory_lock.safe_open_write(p, "a", root=home) as f:
+        f.write("%s %s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), text))
+
+
+
+INSTALL_HINTS = {
+    "gitleaks": "brew install gitleaks",
+    "osv-scanner": "brew install osv-scanner",
+    "grype": "brew install grype",
+    "semgrep": "brew install semgrep",
+    "bandit": "uv tool install bandit",
+    "hadolint": "brew install hadolint",
+    "kube-linter": "brew install kube-linter",
+    "trivy": "brew install trivy",
+    "clamscan": "brew install clamav (macOS) or sudo apt-get install clamav (Linux)",
+    "syft": "brew install syft",
+    "zap-baseline.py": "brew install --cask zap (macOS) or install OWASP ZAP locally",
+    "trufflehog": "brew install trufflehog",
+}
+
+BINARY_ARCHIVE_EXTS = (
+    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".jar", ".war", ".ear", ".whl", ".egg", ".gem", ".nupkg",
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".dmg", ".pkg", ".deb", ".rpm", ".msi", ".apk", ".pdf",
+)
+
+OPT_TIMEOUT_CLAMAV = 60
+OPT_TIMEOUT_LONG = 120
+GRYPE_MAX_AGE_DAYS = 5
+
+
+def _is_truthy(val):
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _assert_no_symlink_in_repo(root, path):
+    """Fail closed if any ancestor or leaf inside root is a symlink or escapes root."""
+    root_abs = os.path.abspath(root)
+    root_real = os.path.realpath(root_abs)
+    target_abs = os.path.abspath(path if os.path.isabs(path) else os.path.join(root_abs, path))
+    rel = os.path.relpath(target_abs, root_abs)
+    if rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+        raise ValueError("path escapes repository root: %s" % path)
+    cur = root_abs
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise ValueError("refusing symlink path component: %s" % cur)
+    parent = os.path.dirname(target_abs)
+    if os.path.exists(parent):
+        parent_real = os.path.realpath(parent)
+        if parent_real != root_real and not parent_real.startswith(root_real + os.sep):
+            raise ValueError("resolved directory escapes repository root: %s" % path)
+    if os.path.exists(target_abs):
+        target_real = os.path.realpath(target_abs)
+        if target_real != root_real and not target_real.startswith(root_real + os.sep):
+            raise ValueError("resolved path escapes repository root: %s" % path)
+    return target_abs
+
+
+def _write_private(path, text, root="."):
+    target_abs = _assert_no_symlink_in_repo(root, path)
+    os.makedirs(os.path.dirname(target_abs) or ".", exist_ok=True)
+    _assert_no_symlink_in_repo(root, target_abs)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(target_abs, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def security_config(root="."):
+    """Read optional user-controlled .factory/security.txt plus FACTORY_* env overrides."""
+    cfg = {}
+    root_real = os.path.realpath(root)
+    fdir = os.path.join(root_real, ".factory")
+    if os.path.islink(fdir):
+        raise ValueError(".factory must not be a symlink")
+    cfg_path = os.path.join(fdir, "security.txt")
+    if os.path.islink(cfg_path):
+        raise ValueError(".factory/security.txt must not be a symlink")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    cfg[k.strip().lower()] = v.strip()
+        except OSError as e:
+            raise ValueError("cannot read .factory/security.txt: %s" % e)
+    env_map = {
+        "FACTORY_SECURITY_OFFLINE": "offline",
+        "FACTORY_SEMGREP_RULES": "semgrep_rules",
+        "FACTORY_SEMGREP_LOCAL_ONLY": "semgrep_local_only",
+        "FACTORY_GRYPE_DB_DIR": "grype_db_dir",
+        "FACTORY_GRYPE_STALE_POLICY": "grype_stale_policy",
+        "FACTORY_CLAMAV": "clamav",
+        "FACTORY_CLAMAV_ALL": "clamav_all",
+        "FACTORY_CLAMAV_DB": "clamav_db",
+        "FACTORY_SYFT": "syft",
+        "FACTORY_SYFT_FORMAT": "syft_format",
+        "FACTORY_ZAP_URL": "zap_url",
+        "FACTORY_TRUFFLEHOG": "trufflehog",
+    }
+    for env_k, cfg_k in env_map.items():
+        if env_k in os.environ and os.environ[env_k].strip() != "":
+            cfg[cfg_k] = os.environ[env_k].strip()
+    return cfg
+
+
+def is_offline(cfg=None):
+    if cfg is None:
+        cfg = security_config(".")
+    return _is_truthy(cfg.get("offline"))
+
+
+def run_env(argv, cwd=None, env=None, timeout=TIMEOUT):
+    """(rc, stdout, stderr) with custom env and timeout."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %d s" % timeout
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def _grype_db_dir(cfg):
+    if cfg.get("grype_db_dir"):
+        return os.path.expanduser(cfg["grype_db_dir"])
+    if os.environ.get("GRYPE_DB_CACHE_DIR"):
+        return os.path.expanduser(os.environ["GRYPE_DB_CACHE_DIR"])
+    xdg = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(xdg, "grype", "db")
+
+
+def _find_grype_db(db_dir):
+    """Return (found_bool, age_days_or_None) for a local Grype database."""
+    if not db_dir or not os.path.isdir(db_dir):
+        return False, None
+    newest_mtime = None
+    meta_built = None
+    for dirpath, _dirnames, filenames in os.walk(db_dir):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            if fn in ("vulnerability.db", "metadata.json"):
+                try:
+                    mt = os.path.getmtime(full)
+                    if newest_mtime is None or mt > newest_mtime:
+                        newest_mtime = mt
+                except OSError:
+                    pass
+                if fn == "metadata.json":
+                    try:
+                        data = json.loads(read(full) or "{}")
+                        b = data.get("built")
+                        if b:
+                            dt = datetime.datetime.fromisoformat(b.replace("Z", "+00:00"))
+                            meta_built = dt
+                    except (ValueError, OSError):
+                        pass
+    if newest_mtime is None:
+        return False, None
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if meta_built is not None:
+        if meta_built.tzinfo is None:
+            meta_built = meta_built.replace(tzinfo=datetime.timezone.utc)
+        age_days = (now - meta_built).total_seconds() / 86400.0
+    else:
+        age_days = (time.time() - newest_mtime) / 86400.0
+    return True, max(0.0, age_days)
+
+
+URL_SHELL_META = set("$\x60;|&'\"<>\\")
+
+
+def validate_loopback_url(url):
+    """Strictly allow only http/https loopback URLs (localhost, 127.0.0.0/8, ::1)."""
+    if not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return False, "URL contains whitespace or control characters"
+    if "@" in url:
+        return False, "URL must not contain '@' or credentials"
+    if any(c in URL_SHELL_META for c in url):
+        return False, "URL contains disallowed shell metacharacters"
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as e:
+        return False, "invalid URL: %s" % e
+    if parsed.scheme not in ("http", "https"):
+        return False, "URL scheme must be http or https"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "URL must not include credentials"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "URL port is invalid"
+    if port is not None and not (1 <= port <= 65535):
+        return False, "URL port must be between 1 and 65535"
+    host = parsed.hostname
+    if not host:
+        return False, "URL must include a loopback host"
+    low = host.lower().rstrip(".")
+    if low == "localhost":
+        return True, None
+    try:
+        ip = ipaddress.ip_address(host)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            return False, "IPv4-mapped IPv6 addresses are not allowed"
+        if ip.is_loopback:
+            return True, None
+        return False, "host %s is not a loopback address" % host
+    except ValueError:
+        return False, "host %s is not a loopback address (only localhost, 127.0.0.1, or ::1 allowed)" % host
+
+
+def _is_binary_or_archive(path):
+    low = path.lower()
+    if low.endswith(BINARY_ARCHIVE_EXTS):
+        return True
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(4096)
+        return b"\x00" in chunk
+    except OSError:
+        return False
+
+
+def _find_clamav_db(cfg):
+    candidates = []
+    if cfg.get("clamav_db"):
+        candidates.append(os.path.expanduser(cfg["clamav_db"]))
+    candidates.extend(["/var/lib/clamav", "/opt/homebrew/var/lib/clamav", "/usr/local/var/lib/clamav"])
+    for d in candidates:
+        if os.path.isdir(d):
+            try:
+                entries = os.listdir(d)
+                if any(e.endswith((".cvd", ".cld", ".cud")) for e in entries):
+                    return d
+            except OSError:
+                pass
+    return None
+
+
+def run_clamav_opt(cfg, mb=None, cwd="."):
+    """Opt-in ClamAV scan of changed binaries and archives (or all changed files if clamav_all=1)."""
+    ch = changed_lines(mb) if mb else None
+    files = sorted(p for p in (ch if ch is not None else tracked()) if os.path.isfile(os.path.join(cwd, p)) and not p.startswith(".factory/") and not os.path.islink(os.path.join(cwd, p)))
+    if _is_truthy(cfg.get("clamav_all")):
+        targets = files
+    else:
+        targets = [p for p in files if _is_binary_or_archive(os.path.join(cwd, p))]
+    if not targets:
+        return 0, "PASS clamav: 0 binary or archive files changed; skipped\n"
+    if shutil.which("clamscan") is None:
+        return 5, "WARN clamav: clamscan is not installed (install: %s); skipped\n" % INSTALL_HINTS["clamscan"]
+    db_dir = _find_clamav_db(cfg)
+    if not db_dir:
+        return 5, "WARN clamav: signature database not found (set clamav_db or update local ClamAV signatures); skipped\n"
+    argv = ["clamscan", "--database=" + db_dir, "--infected", "--no-summary", "--"] + [safe_target(t) for t in targets]
+    rc, out, err = run_env(argv, cwd=cwd, env=dict(os.environ), timeout=OPT_TIMEOUT_CLAMAV)
+    if rc == 0:
+        return 0, "PASS clamav: %d file(s) scanned, 0 detections\n" % len(targets)
+    if rc == 1:
+        hits = [l.strip() for l in (out or "").splitlines() if "FOUND" in l][:5]
+        return 1, "FAIL clamav: malware detected in %d file(s): %s\n" % (len(hits) or 1, "; ".join(hits) or "see clamscan output")
+    return 5, "WARN clamav: scan did not complete (exit %d: %s); skipped\n" % (rc, ((err or out).strip().splitlines() or [""])[-1][:160])
+
+
+def run_syft_opt(cfg, cwd="."):
+    """Opt-in local Syft SBOM generation (offline-safe, telemetry off)."""
+    fmt = cfg.get("syft_format") or "cyclonedx-json"
+    if fmt not in ("cyclonedx-json", "spdx-json", "syft-json"):
+        return 2, "ERROR syft: unsupported format %s (use cyclonedx-json, spdx-json, or syft-json)\n" % fmt
+    out_path = os.path.join(cwd, ".factory", "checks", "sbom.%s.json" % fmt)
+    try:
+        _assert_no_symlink_in_repo(cwd, out_path)
+    except ValueError as e:
+        return 2, "ERROR syft: %s\n" % e
+    if shutil.which("syft") is None:
+        return 5, "WARN syft: syft is not installed (install: %s); skipped\n" % INSTALL_HINTS["syft"]
+    env = dict(os.environ)
+    env["SYFT_CHECK_FOR_APP_UPDATE"] = "false"
+    env["SYFT_ENRICH"] = ""
+    argv = ["syft", "dir:.", "-o", fmt]
+    rc, out, err = run_env(argv, cwd=cwd, env=env, timeout=OPT_TIMEOUT_LONG)
+    if rc != 0:
+        return 5, "WARN syft: SBOM generation did not complete (exit %d: %s); skipped\n" % (rc, ((err or out).strip().splitlines() or [""])[-1][:160])
+    try:
+        _write_private(out_path, out, root=cwd)
+    except (OSError, ValueError) as e:
+        return 2, "ERROR syft: could not write SBOM (%s)\n" % e
+    return 0, "PASS syft: local SBOM written to .factory/checks/sbom.%s.json\n" % fmt
+
+
+def run_zap_opt(url, cwd="."):
+    """Opt-in passive OWASP ZAP baseline scan against a validated loopback URL only."""
+    ok, why = validate_loopback_url(url)
+    if not ok:
+        return 2, "ERROR zap: %s\n" % why
+    summary_path = os.path.join(cwd, ".factory", "checks", "security-zap.json")
+    try:
+        _assert_no_symlink_in_repo(cwd, summary_path)
+    except ValueError as e:
+        return 2, "ERROR zap: %s\n" % e
+    if shutil.which("zap-baseline.py") is None:
+        return 5, "WARN zap: zap-baseline.py is not installed (install: %s); skipped\n" % INSTALL_HINTS["zap-baseline.py"]
+    argv = ["zap-baseline.py", "-t", url, "-z", "-silent", "-I"]
+    rc, out, err = run_env(argv, cwd=cwd, env=dict(os.environ), timeout=OPT_TIMEOUT_LONG)
+    if rc == 124:
+        return 5, "WARN zap: passive baseline timed out after %d s; skipped\n" % OPT_TIMEOUT_LONG
+    if rc not in (0, 1, 2):
+        return 5, "WARN zap: passive baseline did not complete (exit %d: %s); skipped\n" % (rc, ((err or out).strip().splitlines() or [""])[-1][:160])
+    alerts = [l.strip() for l in (out or "").splitlines() if re.match(r"^(WARN|FAIL)-", l.strip())]
+    try:
+        _write_private(summary_path, json.dumps({"tool": "zap", "target": url, "exit_code": rc, "alert_count": len(alerts), "alerts": alerts[:20]}, indent=1, sort_keys=True), root=cwd)
+    except (OSError, ValueError) as e:
+        return 2, "ERROR zap: could not write report (%s)\n" % e
+    if alerts or rc in (1, 2):
+        return 5, "WARN zap: passive baseline found %d alert(s) on %s (see .factory/checks/security-zap.json)\n" % (len(alerts), url)
+    return 0, "PASS zap: passive baseline clean on %s\n" % url
+
+
+def run_trufflehog_opt(mb=None, cwd="."):
+    """Opt-in manual TruffleHog deep secret scan (no live verification, no update, redacted output)."""
+    out_path = os.path.join(cwd, ".factory", "checks", "security-trufflehog.json")
+    try:
+        _assert_no_symlink_in_repo(cwd, out_path)
+    except ValueError as e:
+        return 2, "ERROR trufflehog: %s\n" % e
+    if shutil.which("trufflehog") is None:
+        return 5, "WARN trufflehog: trufflehog is not installed (install: %s); skipped\n" % INSTALL_HINTS["trufflehog"]
+    argv = ["trufflehog", "git", "file://.", "--no-verification", "--no-update", "--json", "--fail"]
+    if mb:
+        argv += ["--since-commit", mb]
+    rc, out, err = run_env(argv, cwd=cwd, env=dict(os.environ), timeout=OPT_TIMEOUT_LONG)
+    if rc not in (0, 183):
+        return 5, "WARN trufflehog: scan did not complete (exit %d: %s); skipped\n" % (rc, ((err or out).strip().splitlines() or [""])[-1][:160])
+    # Load gitleaks findings for deduplication by (file, line).
+    gl_locs = set()
+    gl_path = os.path.join(cwd, ".factory", "checks", "security-gitleaks.json")
+    if os.path.isfile(gl_path) and not os.path.islink(gl_path):
+        try:
+            gl_data = json.loads(read(gl_path) or "{}")
+            for f in gl_data.get("findings") or []:
+                gl_locs.add((f.get("file", ""), int(f.get("line") or 0)))
+        except ValueError:
+            pass
+    records = []
+    seen_fp = set()
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        det = d.get("DetectorName") or "unknown"
+        meta = ((d.get("SourceMetadata") or {}).get("Data") or {}).get("Git") or {}
+        f_path = meta.get("file") or ""
+        ln = int(meta.get("line") or 0)
+        if (f_path, ln) in gl_locs:
+            continue
+        raw_val = d.get("Raw") or ""
+        fp = fingerprint("trufflehog", det, f_path, str(ln), raw_val)
+        if fp in seen_fp:
+            continue
+        seen_fp.add(fp)
+        records.append({"tool": "trufflehog", "rule": det, "file": f_path, "line": ln, "fp": fp})
+    try:
+        _write_private(out_path, json.dumps({"tool": "trufflehog", "count": len(records), "findings": records}, indent=1, sort_keys=True), root=cwd)
+    except (OSError, ValueError) as e:
+        return 2, "ERROR trufflehog: could not write report (%s)\n" % e
+    if records:
+        return 5, "WARN trufflehog: %d additional secret candidate(s) (see .factory/checks/security-trufflehog.json)\n" % len(records)
+    return 0, "PASS trufflehog: 0 additional secret candidates\n"
+
+
+def cmd_threat_lite(rest):
+    base_ref = None
+    if rest:
+        if len(rest) == 2 and rest[0] == "--base":
+            base_ref = rest[1]
+        elif len(rest) == 1 and rest[0].startswith("--base="):
+            base_ref = rest[0].split("=", 1)[1]
+        else:
+            die("--threat-lite accepts only optional --base <ref>")
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import factory_threat_lite
+    rc, text, _ = factory_threat_lite.assess(".", base_ref=base_ref)
+    sys.stdout.write(text)
+    return rc
+
+
+def cmd_final(rest):
+    """End-of-request final security check: threat-lite + any user-enabled opt-in extras."""
+    base_ref = None
+    if rest:
+        if len(rest) == 2 and rest[0] == "--base":
+            base_ref = rest[1]
+        elif len(rest) == 1 and rest[0].startswith("--base="):
+            base_ref = rest[0].split("=", 1)[1]
+        else:
+            die("--final accepts only optional --base <ref>")
+    try:
+        cfg = security_config(".")
+    except ValueError as e:
+        sys.stderr.write("ERROR factory-security: %s\n" % e)
+        return 2
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import factory_threat_lite
+    rc_all = 0
+    def merge_rc(cur, nxt):
+        if nxt == 2 or cur == 2:
+            return 2
+        if nxt == 1 or cur == 1:
+            return 1
+        if nxt == 5 or cur == 5:
+            return 5
+        return 0
+    rc_tl, txt_tl, _ = factory_threat_lite.assess(".", base_ref=base_ref)
+    sys.stdout.write(txt_tl)
+    rc_all = merge_rc(rc_all, rc_tl)
+    mb = base_ref or base_commit()
+    if _is_truthy(cfg.get("clamav")):
+        rc_c, txt_c = run_clamav_opt(cfg, mb=mb, cwd=".")
+        sys.stdout.write(txt_c)
+        rc_all = merge_rc(rc_all, rc_c)
+    if _is_truthy(cfg.get("syft")):
+        rc_s, txt_s = run_syft_opt(cfg, cwd=".")
+        sys.stdout.write(txt_s)
+        rc_all = merge_rc(rc_all, rc_s)
+    if cfg.get("zap_url"):
+        rc_z, txt_z = run_zap_opt(cfg["zap_url"], cwd=".")
+        sys.stdout.write(txt_z)
+        rc_all = merge_rc(rc_all, rc_z)
+    if _is_truthy(cfg.get("trufflehog")):
+        rc_t, txt_t = run_trufflehog_opt(mb=mb, cwd=".")
+        sys.stdout.write(txt_t)
+        rc_all = merge_rc(rc_all, rc_t)
+    return rc_all
+
+# ---- the tools ----
+def net_blocked(tool, rc, text):
+    if rc == 0 or not NET_RE.search(text or ""):
+        return None
+    hosts = []
+    for h in re.findall(r"https?://([A-Za-z0-9.-]+)", text) + re.findall(r"host='([A-Za-z0-9.-]+)'", text):
+        if h not in hosts and h not in ("127.0.0.1", "localhost") and "." in h:
+            hosts.append(h)
+    for h in NET_HOSTS.get(tool, []):
+        if h not in hosts:
+            hosts.append(h)
+    return hosts
+
+
+def safe_target(path):
+    """Prefix relative paths with ./ so filenames starting with '-' are never parsed as flags."""
+    if not path or path == "." or path.startswith(("/", "./", "../")):
+        return path
+    return "./" + path
+
+
+def semgrep_config(root=".", offline=None, cfg=None):
+    """Return (configs_list, uses_network). In offline mode, use local rules only (never registry)."""
+    if cfg is None:
+        cfg = security_config(root)
+    if offline is None:
+        offline = is_offline(cfg)
+    local_only = offline or _is_truthy(cfg.get("semgrep_local_only"))
+    locals_found = []
+    for c in SEMGREP_LOCAL:
+        if os.path.exists(os.path.join(root, c)):
+            locals_found.append(os.path.join(root, c) if root != "." else c)
+            break
+    user_rules = cfg.get("semgrep_rules")
+    if user_rules:
+        exp = os.path.expanduser(user_rules)
+        if os.path.exists(exp) and exp not in locals_found:
+            locals_found.append(exp)
+    if local_only:
+        return locals_found, False
+    return [SEMGREP_REGISTRY] + locals_found, True
+
+
+def run_gitleaks(targets, mb, cwd="."):
+    """[(finding dict)], error or None. targets: files to scan in the work tree; mb: scan the commits mb..HEAD."""
+    found, errs = [], []
+    calls = []
+    if mb and git(["rev-list", "--count", "%s..HEAD" % mb], cwd)[1] not in ("", "0"):
+        calls.append(["gitleaks", "git", "--log-opts=%s..HEAD" % mb, "--report-format", "json", "--report-path", "-",
+                      "--no-banner", "--log-level", "error", "--exit-code", "0", "."])
+    for t in targets:
+        calls.append(["gitleaks", "dir", safe_target(t), "--report-format", "json", "--report-path", "-", "--no-banner",
+                      "--log-level", "error", "--exit-code", "0"])
+    for argv in calls:
+        rc, out, err = run(argv, cwd)
+        if rc != 0:
+            errs.append("%s: exit %d: %s" % (" ".join(argv[:2]), rc, (err or out).strip().splitlines()[-1:] or ""))
+            continue
+        try:
+            data = json.loads(out or "[]")
+        except ValueError:
+            errs.append("%s: the report is not JSON" % " ".join(argv[:2]))
+            continue
+        for d in data or []:
+            secret = d.get("Secret") or d.get("Match") or ""
+            f = d.get("File", "")
+            found.append({"fp": fingerprint("gitleaks", d.get("RuleID", ""), f, secret), "tool": "gitleaks",
+                          "owasp": "A07", "file": f, "line": int(d.get("StartLine") or 0), "rule": d.get("RuleID", ""),
+                          "severity": "HIGH", "message": "secret (%s)%s" % (d.get("RuleID", ""),
+                          " in commit %s" % d["Commit"][:12] if d.get("Commit") else ""),
+                          "blocking": True, "history": bool(d.get("Commit"))})
+    return found, ("; ".join(errs) if errs else None)
+
+
+def semgrep_owasp(meta):
+    items = meta.get("owasp") or []
+    if isinstance(items, str):
+        items = [items]
+    out = []
+    for it in items:
+        m = re.match(r"^\s*(A\d\d):2025", str(it))
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    if not out:
+        for it in items:
+            m = re.match(r"^\s*(A\d\d):2021", str(it))
+            if m and OWASP_2021.get(m.group(1)) and OWASP_2021[m.group(1)] not in out:
+                out.append(OWASP_2021[m.group(1)])
+    if not out:
+        for c in meta.get("cwe") or []:
+            m = re.search(r"CWE-(\d+)", str(c))
+            if m and int(m.group(1)) in CWE_OWASP and CWE_OWASP[int(m.group(1))] not in out:
+                out.append(CWE_OWASP[int(m.group(1))])
+    return ",".join(out) or "-"
+
+
+def run_semgrep(targets, cwd=".", config=None):
+    scfg = security_config(cwd)
+    offline = is_offline(scfg)
+    cfg, net = config if config else semgrep_config(cwd, offline=offline, cfg=scfg)
+    cfgs = list(cfg) if isinstance(cfg, (list, tuple)) else ([cfg] if cfg else [])
+    if not cfgs:
+        return None, ("WARN", "offline mode: no local Semgrep rules found; skipped")
+    argv = ["semgrep", "scan"]
+    for c in cfgs:
+        argv += ["--config", c]
+    argv += ["--metrics=off", "--disable-version-check", "--json", "--"] + [safe_target(t) for t in targets]
+    env = dict(os.environ)
+    env["SEMGREP_SEND_METRICS"] = "off"
+    rc, out, err = run_env(argv, cwd=cwd, env=env, timeout=TIMEOUT)
+    if rc != 0:
+        hosts = net_blocked("semgrep", rc, err + out) if net else None
+        if hosts is not None:
+            return None, ("NET", hosts, " ".join(argv[:7]) + " <the changed files>")
+        return None, "semgrep exit %d: %s" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None, "semgrep: the report is not JSON"
+    found = []
+    for r in data.get("results", []):
+        path = os.path.normpath(r.get("path", "")) if r.get("path") else ""
+        s, e = int(r.get("start", {}).get("line") or 0), int(r.get("end", {}).get("line") or 0)
+        sev = (r.get("extra", {}).get("severity") or "").upper()
+        meta = r.get("extra", {}).get("metadata") or {}
+        found.append({"fp": fingerprint("semgrep", r.get("check_id", ""), path, lines_of(os.path.join(cwd, path), s, e)),
+                      "tool": "semgrep", "owasp": semgrep_owasp(meta), "file": path, "line": s,
+                      "rule": r.get("check_id", ""), "severity": sev,
+                      "message": redact(norm(r.get("extra", {}).get("message", "")))[:160],
+                      "blocking": sev in SEMGREP_BLOCKING, "lines": list(range(s, max(e, s) + 1))})
+    return found, None
+
+
+def run_bandit(targets, cwd="."):
+    argv = ["bandit", "-f", "json", "-q"]
+    if re.search(r"(?m)^\[tool\.bandit", read(os.path.join(cwd, "pyproject.toml"))):
+        argv += ["-c", "pyproject.toml"]
+    argv += ["--"] + [safe_target(t) for t in targets]
+    rc, out, err = run(argv, cwd)
+    if rc not in (0, 1):
+        return None, "bandit exit %d: %s" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None, "bandit: the report is not JSON"
+    found = []
+    for r in data.get("results", []):
+        path = os.path.normpath(r.get("filename", ""))
+        rng = r.get("line_range") or [r.get("line_number") or 0]
+        s, e = int(rng[0] or 0), int(rng[-1] or 0)
+        cwe = (r.get("issue_cwe") or {}).get("id")
+        sev, conf = (r.get("issue_severity") or "").upper(), (r.get("issue_confidence") or "").upper()
+        found.append({"fp": fingerprint("bandit", r.get("test_id", ""), path, lines_of(os.path.join(cwd, path), s, e)),
+                      "tool": "bandit", "owasp": CWE_OWASP.get(cwe, "-") if cwe else "-", "file": path,
+                      "line": int(r.get("line_number") or s), "rule": "%s %s" % (r.get("test_id", ""), r.get("test_name", "")),
+                      "severity": sev, "message": ("hard-coded password text (the value is not shown)" if r.get("test_id") in ("B105", "B106", "B107")
+                                                   else redact(norm(r.get("issue_text", ""))))[:160],
+                      "blocking": sev in ("MEDIUM", "HIGH") and conf in ("MEDIUM", "HIGH"), "lines": list(range(s, max(e, s) + 1))})
+    return found, None
+
+
+def run_hadolint(targets, cwd="."):
+    """Version 4.5: hadolint findings (the repo config .hadolint.yaml applies). Levels error, warning and info block
+    (the old gate failed on them); style does not."""
+    rc, out, err = run(["hadolint", "--format", "json", "--no-fail"] + targets, cwd)
+    if rc == 127:
+        return None, "hadolint cannot start: %s" % err.strip()[:200]
+    try:
+        data = json.loads(out or "[]")
+    except ValueError:
+        return None, "hadolint: the report is not JSON (exit %d: %s)" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    found = []
+    for r in data if isinstance(data, list) else []:
+        path = os.path.normpath(r.get("file", ""))
+        ln = int(r.get("line") or 0)
+        lvl = (r.get("level") or "").lower()
+        found.append({"fp": fingerprint("hadolint", r.get("code", ""), path, lines_of(os.path.join(cwd, path), ln, ln)),
+                      "tool": "hadolint", "owasp": "A02", "file": path, "line": ln, "rule": r.get("code", ""),
+                      "severity": lvl.upper(), "message": redact(norm(r.get("message", "")))[:160],
+                      "blocking": lvl in ("error", "warning", "info"), "lines": [ln]})
+    return found, None
+
+
+def run_kube_linter(targets, cwd="."):
+    """Version 4.5: kube-linter findings. An object has no line: the fingerprint uses the object."""
+    rc, out, err = run(["kube-linter", "lint", "--format", "json"] + targets, cwd)
+    if rc == 127:
+        return None, "kube-linter cannot start: %s" % err.strip()[:200]
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None, "kube-linter: the report is not JSON (exit %d: %s)" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    if rc not in (0, 1) and not data.get("Reports"):
+        return None, "kube-linter exit %d: %s" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    found = []
+    for r in data.get("Reports") or []:
+        obj = r.get("Object") or {}
+        raw = (obj.get("Metadata") or {}).get("FilePath") or ""
+        # kube-linter 0.8 prints an absolute path: the fingerprint and the file use the path in the repo.
+        if os.path.isabs(raw):
+            raw = os.path.relpath(os.path.realpath(raw), os.path.realpath(cwd))
+        path = os.path.normpath(raw)
+        k8s = obj.get("K8sObject") or {}
+        kind = (k8s.get("GroupVersionKind") or {}).get("Kind", "")
+        ns, name = k8s.get("Namespace", "") or "", k8s.get("Name", "") or ""
+        scope = next((t.rstrip("/") for t in targets if path == os.path.normpath(t) or path.startswith(os.path.normpath(t) + "/")), path)
+        found.append({"fp": fingerprint("kube-linter", r.get("Check", ""), path, kind, ns, name),
+                      "tool": "kube-linter", "owasp": "A02", "file": path, "line": 0, "rule": r.get("Check", ""),
+                      "severity": "ERROR", "message": redact(norm("%s/%s: %s" % (kind, name, (r.get("Diagnostic") or {}).get("Message", ""))))[:160],
+                      "blocking": True, "lines": [], "whole": scope})
+    return found, None
+
+
+def run_trivy(targets, cwd="."):
+    """Version 4.5: trivy config, HIGH and CRITICAL misconfigurations."""
+    if is_offline(security_config(cwd)):
+        return None, ("WARN", "offline mode: trivy config may require network check data; skipped")
+    found = []
+    for t in targets or ["."]:
+        rc, out, err = run(["trivy", "config", "--quiet", "--format", "json", "--severity", "HIGH,CRITICAL", "--", safe_target(t)], cwd)
+        hosts = net_blocked("trivy", rc, (err or "") + (out or ""))
+        if hosts:
+            return None, ("NET", hosts, "trivy config %s" % t)
+        if rc == 127:
+            return None, "trivy cannot start: %s" % err.strip()[:200]
+        try:
+            data = json.loads(out or "{}")
+        except ValueError:
+            return None, "trivy: the report is not JSON (exit %d: %s)" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+        for res in data.get("Results") or []:
+            tgt = res.get("Target", "")
+            path = os.path.normpath(tgt if t in (".", "") or tgt.startswith(t) else os.path.join(t, tgt))
+            for m in res.get("Misconfigurations") or []:
+                if (m.get("Status") or "FAIL") != "FAIL":
+                    continue
+                cm = m.get("CauseMetadata") or {}
+                s0, e0 = int(cm.get("StartLine") or 0), int(cm.get("EndLine") or 0)
+                found.append({"fp": fingerprint("trivy", m.get("ID", ""), path, lines_of(os.path.join(cwd, path), s0, e0) if s0 else ""),
+                              "tool": "trivy", "owasp": "A02", "file": path, "line": s0, "rule": "%s %s" % (m.get("ID", ""), m.get("Title", "")),
+                              "severity": (m.get("Severity") or "").upper(), "message": redact(norm(m.get("Message", "")))[:160],
+                              "blocking": True, "lines": list(range(s0, max(e0, s0) + 1)) if s0 else [], "whole": None if s0 else path})
+    return found, None
+
+
+def run_osv(cwd=".", outfile=None):
+    if is_offline(security_config(cwd)):
+        return None, ("WARN", "offline mode: osv-scanner requires network (api.osv.dev); skipped")
+    fd, tmp = tempfile.mkstemp(prefix="factory-osv-", suffix=".json")
+    os.close(fd)
+    argv = ["osv-scanner", "scan", "source", "-r", "--format", "json", "--output-file", tmp, "."]
+    try:
+        rc, out, err = run(argv, cwd)
+        data_text = read(tmp)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    shown = "osv-scanner scan source -r --format json ."
+    if rc == 128:
+        return [], None
+    if rc not in (0, 1):
+        hosts = net_blocked("osv-scanner", rc, err + out)
+        if hosts is not None:
+            return None, ("NET", hosts, shown)
+        return None, "osv-scanner exit %d: %s" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    try:
+        data = json.loads(data_text or "{}")
+    except ValueError:
+        return None, "osv-scanner: the report is not JSON"
+    found = []
+    root = os.path.realpath(cwd)
+    for res in data.get("results") or []:
+        src = (res.get("source") or {}).get("path", "")
+        rel = os.path.relpath(src, root) if src.startswith("/") else src
+        if rel.startswith(".."):
+            rel = src.lstrip("/")
+        for p in res.get("packages") or []:
+            pk = p.get("package") or {}
+            sev = {}
+            for g in p.get("groups") or []:
+                for i in g.get("ids") or []:
+                    sev[i] = g.get("max_severity") or ""
+            for v in p.get("vulnerabilities") or []:
+                vid = v.get("id", "")
+                try:
+                    score = float(sev.get(vid) or 0)
+                except ValueError:
+                    score = 0.0
+                sev_label = "CRITICAL" if score >= 9.0 else ("HIGH" if score >= 7.0 else ("MEDIUM" if score >= 4.0 else ("LOW" if score else "UNKNOWN")))
+                found.append({"fp": fingerprint("osv-scanner", pk.get("ecosystem", ""), pk.get("name", ""), pk.get("version", ""), vid),
+                              "tool": "osv-scanner", "owasp": "A03", "file": rel, "line": 0,
+                              "rule": "%s %s %s" % (vid, pk.get("name", ""), pk.get("version", "")),
+                              "severity": sev_label,
+                              "message": norm(v.get("summary") or "")[:160], "blocking": score >= 7.0, "pkg": pk.get("name", "")})
+    return found, None
+
+
+def run_grype(cwd="."):
+    scfg = security_config(cwd)
+    offline = is_offline(scfg)
+    argv = ["grype", "dir:.", "-o", "json"]
+    env = dict(os.environ)
+    env["GRYPE_CHECK_FOR_APP_UPDATE"] = "false"
+    stale_note = None
+    if offline:
+        env["GRYPE_DB_AUTO_UPDATE"] = "false"
+        env["GRYPE_EXTERNAL_SOURCES_ENABLE"] = "false"
+        db_dir = _grype_db_dir(scfg)
+        if scfg.get("grype_db_dir"):
+            env["GRYPE_DB_CACHE_DIR"] = db_dir
+        has_db, age_days = _find_grype_db(db_dir)
+        if not has_db:
+            return None, ("WARN", "offline mode: local Grype database not found in %s; import with 'grype db import <file>'" % db_dir)
+        if age_days is not None and age_days > GRYPE_MAX_AGE_DAYS:
+            if (scfg.get("grype_stale_policy") or "warn").lower() == "skip":
+                return None, ("WARN", "offline mode: Grype database older than %d days; skipped" % GRYPE_MAX_AGE_DAYS)
+            env["GRYPE_DB_VALIDATE_AGE"] = "false"
+            stale_note = "database older than %d days" % GRYPE_MAX_AGE_DAYS
+    rc, out, err = run_env(argv, cwd=cwd, env=env, timeout=TIMEOUT)
+    shown = "grype dir:. -o json"
+    if rc != 0:
+        hosts = net_blocked("grype", rc, err + out)
+        if hosts is not None:
+            return None, ("NET", hosts, shown)
+        if offline:
+            return None, ("WARN", "offline mode: grype database or scan error (exit %d: %s); skipped" % (rc, ((err or out).strip().splitlines() or [""])[-1][:160]))
+        return None, "grype exit %d: %s" % (rc, ((err or out).strip().splitlines() or [""])[-1][:200])
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        return None, "grype: the report is not JSON"
+    found = []
+    for m in data.get("matches") or []:
+        v, a = m.get("vulnerability") or {}, m.get("artifact") or {}
+        locs = [l.get("path", "") for l in a.get("locations") or []]
+        rel = (locs[0] if locs else "").lstrip("/")
+        sev = (v.get("severity") or "Unknown").upper()
+        found.append({"fp": fingerprint("grype", a.get("type", ""), a.get("name", ""), a.get("version", ""), v.get("id", "")),
+                      "tool": "grype", "owasp": "A03", "file": rel, "line": 0,
+                      "rule": "%s %s %s" % (v.get("id", ""), a.get("name", ""), a.get("version", "")),
+                      "severity": sev,
+                      "message": norm(v.get("description") or "")[:160], "blocking": sev in ("CRITICAL", "HIGH"), "pkg": a.get("name", "")})
+    return found, (("NOTE", stale_note) if stale_note else None)
+
+
+def applies(tool, files):
+    if tool == "gitleaks":
+        return True, "every git repository"
+    if tool in ("osv-scanner", "grype"):
+        hit = [f for f in files if is_dep_file(f)]
+        return bool(hit), ("dependency files, for example %s" % hit[0]) if hit else "no dependency file"
+    if tool == "semgrep":
+        hit = [f for f in files if f.endswith(SAST_EXT)]
+        return bool(hit), ("source files, for example %s" % hit[0]) if hit else "no source file of a supported language"
+    if tool == "bandit":
+        hit = [f for f in files if f.endswith(".py")]
+        return bool(hit), ("Python files, for example %s" % hit[0]) if hit else "no Python file"
+    return False, "unknown tool"
+
+
+def scan(tool, given=None):
+    """Return (rc, text). The first line of text: 'security TOOL: STATUS summary'.
+    given: the paths of factory-gate for an infrastructure tool (hadolint, kube-linter, trivy)."""
+    logdir = os.path.join(".factory", "checks")
+    os.makedirs(logdir, exist_ok=True)
+    _, sha = git(["rev-parse", "HEAD"])
+    mb = base_commit()
+    ch = changed_lines(mb) if mb else None
+    files = tracked()
+    present = lambda p: os.path.isfile(p) and not p.startswith(".factory/")
+    if ch is not None:
+        targets = sorted(p for p in ch if present(p))
+    else:
+        targets = sorted(p for p in files if present(p))
+    err = None
+    try:
+        scfg = security_config(".")
+    except ValueError as e:
+        return 2, "security %s: FAIL %s\n" % (tool, e)
+    if is_offline(scfg) and tool in ("osv-scanner", "trivy"):
+        line = "security %s: WARN offline mode: %s requires network; skipped" % (tool, tool)
+        write_result(logdir, tool, sha, [], line)
+        return 5, line + "\n"
+    if shutil.which(tool) is None:
+        hint = INSTALL_HINTS.get(tool)
+        if hint:
+            return 5, "security %s: WARN %s is not installed (install: %s). Skipped.\n" % (tool, tool, hint)
+        return 5, "security %s: WARN %s is not installed. Skipped.\n" % (tool, tool)
+    if tool == "hadolint":
+        t = given or sorted(p for p in files if re.search(r"(^|/)(Dockerfile|Containerfile)[^/]*$|\.dockerfile$", p))
+        targets = t
+        found, err = run_hadolint(t) if t else ([], None)
+    elif tool == "kube-linter":
+        targets = given or ["."]
+        found, err = run_kube_linter(targets)
+    elif tool == "trivy":
+        targets = given or ["."]
+        found, err = run_trivy(targets)
+    elif tool == "gitleaks":
+        found, err = run_gitleaks(targets if ch is not None else ["."], mb)
+    elif tool == "semgrep":
+        t = [p for p in targets if p.endswith(SAST_EXT)]
+        found, err = run_semgrep(t) if t else ([], None)
+    elif tool == "bandit":
+        t = [p for p in targets if p.endswith(".py")]
+        found, err = run_bandit(t) if t else ([], None)
+    elif tool in ("osv-scanner", "grype"):
+        dep_changed = ch is None or any(is_dep_file(p) for p in ch) or os.environ.get("FACTORY_SECURITY_DEPS") == "1"
+        if not dep_changed:
+            return 0, "security %s: OK no dependency file changed in this request (no scan)\n" % tool
+        found, err = run_osv() if tool == "osv-scanner" else run_grype()
+    else:
+        return 2, "security %s: FAIL unknown tool\n" % tool
+    warn_note = None
+    if isinstance(err, tuple) and err and err[0] == "NOTE":
+        warn_note = err[1]
+        err = None
+    if isinstance(err, tuple) and err and err[0] == "WARN":
+        line = "security %s: WARN %s" % (tool, err[1])
+        write_result(logdir, tool, sha, [], line)
+        return 5, line + "\n"
+    if isinstance(err, tuple) and err and err[0] == "NET":
+        hosts, cmd = err[1], err[2]
+        line = ("security %s: WARN NETWORK BLOCKED: the network call to %s was blocked or refused. The user must approve "
+                "network access to %s for this command: \"%s\". The check did not run; the gate does not fail for it."
+                % (tool, ", ".join(hosts), ", ".join(hosts), cmd))
+        write_result(logdir, tool, sha, [], line)
+        return 5, line + "\n"
+    if err:
+        st = "FAIL"
+        line = "security %s: %s the tool did not finish: %s" % (tool, st, err)
+        write_result(logdir, tool, sha, [], line)
+        return 1, line + "\n"
+    home = home_dir()
+    known = set(r["fp"] for r in parse_baseline(os.path.join(home, BASELINE)))
+    ignored = dict((r["fp"], r) for r in parse_ignored(os.path.join(home, BASELINE)) if r["tool"] == tool)
+    dep_text = added_dep_text(ch) if (ch is not None and tool in ("osv-scanner", "grype")) else ""
+    seen, new, pre, old, ign = set(), [], [], [], []
+    for f in found:
+        if f["fp"] in seen:
+            continue
+        seen.add(f["fp"])
+        if f["fp"] in ignored:
+            # Version 4.5 (Dec 15, 2026, t229u and t236u): the user ignored this finding (any tool). A WARN, never a FAIL.
+            f["class"] = "IGN"
+            f["blocking"] = False
+            ign.append(f)
+            continue
+        if f["fp"] in known:
+            f["class"] = "OLD"
+            old.append(f)
+            continue
+        if ch is None:
+            is_new = False
+        elif f.get("whole"):
+            # Version 4.5: a finding with no line (kube-linter object, trivy file): NEW when this request changes the
+            # file, or a file in the chart folder that was scanned.
+            w = f["whole"].rstrip("/")
+            is_new = any(p == w or p.startswith(w + "/") or p == f["file"] for p in ch)
+        elif tool in ("osv-scanner", "grype"):
+            # A dependency finding is NEW when an added line of a changed dependency file names its package
+            # (a new package or a new version); else it was there before this request (PRE). NEW HIGH/CRITICAL is a FAIL; lower or PRE is a WARN.
+            is_new = dep_named(f.get("pkg") or "", dep_text)
+        elif f.get("history"):
+            is_new = True
+        else:
+            added = ch.get(f["file"], set())
+            is_new = added is None or bool(set(f.get("lines") or [f["line"]]) & added)
+        f["class"] = "NEW" if is_new else "PRE"
+        (new if is_new else pre).append(f)
+    block = [f for f in new if f["blocking"]]
+    if block:
+        st, rc = "FAIL", 1
+    elif new or pre or ign or warn_note:
+        st, rc = "WARN", 5
+    else:
+        st, rc = "OK", 0
+    parts = []
+    if new:
+        parts.append("%d new%s" % (len(new), " (%d block)" % len(block) if block else ""))
+    if tool in ("osv-scanner", "grype") and new:
+        parts.append("%d high/critical" % sum(1 for f in new if f["severity"] in ("HIGH", "CRITICAL")))
+    if pre:
+        parts.append("%d not from this request" % len(pre))
+    if old:
+        parts.append("%d old (baseline)" % len(old))
+    if ign:
+        parts.append("%d ignored by the user (resolve %s)" % (len(ign), "it" if len(ign) == 1 else "them"))
+    first = (new + pre)[:1]
+    if first:
+        f = first[0]
+        parts.append("first: %s %s:%s %s [%s]" % (f["class"], f["file"], f["line"], f["rule"], f["owasp"]))
+    # Version 4.5 (t236u): an ignored finding that this scan no longer finds, in a file of this scan, in the request that
+    # ignored it, is fixed: its row goes away (a later request or --prune handles a fix that is merged later).
+    _, br0 = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    fixed = []
+    if ch is not None and br0.startswith("factory/"):
+        if tool in INFRA:
+            tg = [os.path.normpath(x).rstrip("/") for x in targets]
+            scanned = set(p for p in files if any(x == "." or p == x or p.startswith(x + "/") for x in tg))
+        else:
+            scanned = set(targets) if tool != "gitleaks" else set(targets) | set(f["file"] for f in found)
+        for r in ignored.values():
+            if r["fp"] not in seen and r["req"] == request_name(br0) and (
+                    tool in ("osv-scanner", "grype") or r["file"] in scanned):
+                fixed.append(r)
+    if fixed:
+        gone = set(r["fp"] for r in fixed)
+        if update_baseline(home, lambda rows, ig: (rows, [r for r in ig if r["fp"] not in gone])):
+            for r in fixed:
+                log(home, "FIXED %s %s %s %s: gone in request %s (scan)" % (r["fp"], tool, r["file"], r["rule"], r["req"]))
+            parts.append("%d ignored finding(s) fixed (the row is removed)" % len(fixed))
+        else:
+            fixed = []
+    if warn_note:
+        parts.append("WARN " + warn_note)
+    line = "security %s: %s %s" % (tool, st, "; ".join(parts) if parts else "no finding")
+    write_result(logdir, tool, sha, new + pre + old + ign, line)
+    body = [line]
+    for f in new + pre + old + ign:
+        body.append("%s %s %s:%s %s %s [%s] %s" % (f["class"], f["fp"], f["file"], f["line"], f["severity"], f["rule"], f["owasp"], f["message"]))
+    for r in fixed:
+        body.append("INFO ignored %s finding %s is fixed: the scan no longer finds it, so its row is removed." % (tool, r["fp"]))
+    for f in ign:
+        r = ignored[f["fp"]]
+        body.append("WARN ignored %s finding %s: the user ignored it on %s (request %s; reason: %s). Resolve it: fix the code in a request, "
+                    "then factory-security --prune removes the row when the fix is merged; or the user closes it (factory-security --close %s --reason TEXT)."
+                    % (tool, f["fp"], r["date"], r["req"], r["reason"], f["fp"]))
+    if pre and tool in ("osv-scanner", "grype"):
+        body.append("PRE dependency findings were there before this request: record them with one factory-issue add for "
+                    "the dependency file (out of scope). The user can accept them into the baseline: factory-security "
+                    "--accept FP... or --accept --all (their own terminal).")
+    elif pre and tool in INFRA:
+        body.append("PRE findings are not from this request (a WARN, version 4.5): record each one with factory-issue add "
+                    "(out of scope). The user can accept it into the baseline (factory-security --accept FP) or ignore it "
+                    "(factory-security --ignore FP --reason TEXT), in their own terminal.")
+    elif pre:
+        body.append("PRE findings are not from this request: record each one with factory-issue add (out of scope). "
+                    "The user can accept it into the baseline: factory-security --accept FP (their own terminal).")
+    return rc, "\n".join(body) + "\n"
+
+
+def write_result(logdir, tool, sha, findings, line):
+    keep = ("fp", "tool", "owasp", "file", "line", "rule", "severity", "message", "class", "blocking")
+    data = {"tool": tool, "sha": sha, "status": line, "findings": [dict((k, f.get(k)) for k in keep) for f in findings]}
+    with factory_lock.safe_open_write(os.path.join(logdir, "security-%s.json" % tool), "w", root=factory_lock.write_root(logdir)) as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+
+
+def candidates():
+    out = []
+    home = home_dir()
+    known = set(r["fp"] for r in parse_baseline(os.path.join(home, BASELINE)))
+    for t in ALL_TOOLS:
+        try:
+            data = json.loads(read(os.path.join(".factory", "checks", "security-%s.json" % t)) or "{}")
+        except ValueError:
+            continue
+        for f in data.get("findings", []):
+            if f.get("class") in ("NEW", "PRE") and f["fp"] not in known and f["fp"] not in [x["fp"] for x in out]:
+                f["sha"] = data.get("sha", "")
+                out.append(f)
+    return out
+
+
+def user_terminal(what):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("%s needs the user's own terminal. No agent %s." % (what, {"accept": "accepts a finding", "ignore": "ignores a finding"}.get(what, "closes a finding")), 1)
+
+
+def cmd_accept(args):
+    allc = candidates()
+    if args == ["--all"]:
+        pick = allc
+    else:
+        if not args or any(not re.match(r"^[0-9a-f]{16}$", a) for a in args):
+            die("usage: factory-security --accept FP... | --accept --all")
+        pick = [c for c in allc if c["fp"] in args]
+        miss = [a for a in args if a not in [c["fp"] for c in pick]]
+        if miss:
+            die("not a candidate of the last scans: %s (run factory-security --candidates)" % ", ".join(miss), 1)
+    user_terminal("accept")
+    if not pick:
+        print("factory-security: no candidate to accept.")
+        return 0
+    for c in pick:
+        print("%s %s %s:%s %s [%s] %s" % (c["fp"], c["tool"], c["file"], c["line"], c["rule"], c["owasp"], c["message"]))
+    sys.stdout.write('Type "accept %d" to add these findings to the baseline: ' % len(pick))
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "accept %d" % len(pick):
+        die("not confirmed. Nothing changed.", 1)
+    home = home_dir()
+    actor = git_user(home)
+    path = os.path.join(home, BASELINE)
+    lk = baseline_lock(path)
+    rows = parse_baseline(path)
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    today = datetime.date.today().isoformat()
+    for c in pick:
+        rows.append({"fp": c["fp"], "tool": c["tool"], "owasp": c["owasp"], "file": c["file"], "rule": c["rule"],
+                     "first": "%s (%s, %s)" % (today, (c.get("sha") or "")[:12], br or "-"),
+                     "status": "open: accepted by %s %s" % (actor, today)})
+        log(home, "ACCEPT %s %s %s %s (%s)" % (c["fp"], c["tool"], c["file"], c["rule"], actor))
+    write_baseline(path, rows)
+    lk.release()
+    print("factory-security: %d finding(s) added to %s by the user and logged." % (len(pick), path))
+    return 0
+
+
+def cmd_ignore(args):
+    """Version 4.5 (Dec 15, 2026, t229u and t236u): only the user ignores a finding of the last scan, from any tool."""
+    if len(args) != 3 or args[1] != "--reason" or not re.match(r"^[0-9a-f]{16}$", args[0]) or not args[2].strip():
+        die("usage: factory-security --ignore FP --reason TEXT")
+    fp = args[0]
+    pick = [c for c in candidates() if c["fp"] == fp]
+    if not pick:
+        die("%s is not an open finding of the last scan (run factory-security --candidates). Only a finding of the last scan "
+            "(tool gitleaks, osv-scanner, grype, semgrep, bandit, hadolint, kube-linter or trivy) can be ignored." % fp, 1)
+    c = pick[0]
+    user_terminal("ignore")
+    print("%s %s %s:%s %s [%s] %s" % (c["fp"], c["tool"], c["file"], c["line"], c["rule"], c["owasp"], c["message"]))
+    sys.stdout.write('Type "ignore %s" to ignore this %s finding (the gate then shows a WARN): ' % (fp, c["tool"]))
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "ignore %s" % fp:
+        die("not confirmed. Nothing changed.", 1)
+    home = home_dir()
+    actor = git_user(home)
+    path = os.path.join(home, BASELINE)
+    lk = baseline_lock(path)
+    rows, ign = parse_baseline(path), parse_ignored(path)
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    req = request_name(br)
+    reason = redact(norm(args[2]))[:300]
+    ign.append({"fp": fp, "tool": c["tool"], "rule": c["rule"], "file": c["file"], "line": str(c["line"]) if c.get("line") else "",
+                "date": datetime.date.today().isoformat(), "req": req, "reason": reason, "status": "open"})
+    write_baseline(path, rows, ign)
+    lk.release()
+    log(home, "IGNORE %s %s %s:%s %s request %s (%s): %s" % (fp, c["tool"], c["file"], c["line"], c["rule"], req, actor, reason))
+    print("factory-security: %s ignored by the user and logged in %s. The gate shows it as a WARN. Suggestion: resolve it in a "
+          "later request (fix the code, then factory-security --prune), or close it (factory-security --close %s --reason TEXT)." % (fp, path, fp))
+    return 0
+
+
+def cmd_list_ignored(args):
+    """The ignored findings (all tools) that are still open, and the suggestion to resolve them."""
+    brief = args == ["--brief"]
+    if args not in ([], ["--brief"]):
+        die("usage: factory-security --list-ignored [--brief]")
+    home = home_dir()
+    migrate_baseline(home)
+    rows = parse_ignored(os.path.join(home, BASELINE))
+    if not rows:
+        if not brief:
+            print("factory-security: no ignored security finding.")
+        return 0
+    print("factory: %d ignored security finding(s) are still open (the user ignored them or allowed a lint suppression; the gate shows a WARN). "
+          "Suggestion: resolve %s in a request. Fix the code, then factory-security --prune removes the row when the fix is merged, "
+          "or the user closes it (factory-security --close FP --reason TEXT)." % (len(rows), "it" if len(rows) == 1 else "each one"))
+    for r in rows:
+        print("  IGNORED %s %s %s%s %s (ignored %s in request %s; reason: %s)" % (
+            r["fp"], r["tool"], r["file"], (":" + r["line"]) if r.get("line") else "", r["rule"], r["date"], r["req"], r["reason"]))
+    return 0
+
+
+LINT_SUPP = re.compile(r"#!?\[allow\(|eslint-disable|@ts-(?:ignore|nocheck|expect-error)|noqa|type: ?ignore|pyright: ?ignore|"
+                       r"@Suppress(?:Warnings)?\(|hadolint ignore|NOSONAR|kube-linter\.io/ignore|"
+                       r"biome-ignore|//\s*nolint|complexipy: ?ignore|NOPMD|CHECKSTYLE:OFF|@SuppressFBWarnings")
+
+
+def cmd_sync_suppressions(args):
+    """INTERNAL. Standard input: lines FILE<TAB>TEXT of the lint suppressions that the user allowed ("Suppress: allowed FILE").
+    Same record pattern as an ignored finding (tool suppression). Never fails the gate."""
+    if args:
+        die("usage: factory-security --sync-suppressions (lines FILE<TAB>TEXT on standard input)")
+    present = {}
+    for l in sys.stdin.read().splitlines():
+        f, _, text = l.partition("\t")
+        if f and text.strip():
+            present[fingerprint("suppression", f, norm(text))] = (f, norm(text))
+    home = home_dir()
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    req = request_name(br)
+    today = datetime.date.today().isoformat()
+    added, removed = [], []
+
+    def fn(rows, ign):
+        have = set(r["fp"] for r in ign)
+        for fp, (f, text) in sorted(present.items()):
+            if fp in have:
+                continue
+            n = ""
+            for i, ln in enumerate(read(f).splitlines(), 1):
+                if norm(ln) == text:
+                    n = str(i)
+                    break
+            m = LINT_SUPP.search(text)
+            ign.append({"fp": fp, "tool": "suppression", "rule": m.group(0) if m else "lint suppression", "file": f, "line": n,
+                        "date": today, "req": req, "reason": redact("Suppress: allowed %s in an approved task of the request (the user agreed)" % f),
+                        "status": "open"})
+            added.append((fp, f))
+        gone = [r for r in ign if r["tool"] == "suppression" and r["req"] == req and r["fp"] not in present]
+        removed.extend(gone)
+        if not added and not gone:
+            return None
+        return rows, [r for r in ign if r not in gone]
+    update_baseline(home, fn)
+    for fp, f in added:
+        log(home, "ALLOWED %s suppression %s request %s (Suppress: allowed)" % (fp, f, req))
+    for r in removed:
+        log(home, "FIXED %s suppression %s %s: no longer in request %s (gate)" % (r["fp"], r["file"], r["rule"], req))
+    return 0
+
+
+def cmd_close(args):
+    if len(args) != 3 or args[1] != "--reason" or not args[2].strip():
+        die("usage: factory-security --close FP --reason TEXT")
+    fp = args[0]
+    home = home_dir()
+    path = os.path.join(home, BASELINE)
+    rows, ign = parse_baseline(path), parse_ignored(path)
+    if fp not in [r["fp"] for r in rows] + [r["fp"] for r in ign]:
+        die("%s is not in the baseline (and not an ignored finding)." % fp, 1)
+    user_terminal("close")
+    sys.stdout.write('Type "close %s" to remove it from the baseline: ' % fp)
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "close %s" % fp:
+        die("not confirmed. Nothing changed.", 1)
+    actor = git_user(home)
+    lk = baseline_lock(path)
+    rows, ign = parse_baseline(path), parse_ignored(path)
+    write_baseline(path, [r for r in rows if r["fp"] != fp], [r for r in ign if r["fp"] != fp])
+    lk.release()
+    log(home, "CLOSE %s (%s): %s" % (fp, actor, norm(args[2])[:300]))
+    print("factory-security: %s closed by the user and logged." % fp)
+    return 0
+
+
+def main_branch(home):
+    for b in ("main", "master"):
+        if git(["rev-parse", "--verify", "--quiet", "refs/heads/%s^{commit}" % b], home)[0] == 0:
+            return b
+    rc, out = git(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], home)
+    return out if rc == 0 and out else None
+
+
+def export(home, ref, paths, dst):
+    for p in paths:
+        rc = factory_git.run_git(["cat-file", "-e", "--end-of-options", "%s:%s" % (ref, p)], cwd=home, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc != 0:
+            continue
+        blob = factory_git.run_git(["show", "--end-of-options", "%s:%s" % (ref, p)], cwd=home, text=False, stderr=subprocess.DEVNULL).stdout
+        os.makedirs(os.path.dirname(os.path.join(dst, p)) or dst, exist_ok=True)
+        with factory_lock.safe_open_write(os.path.join(dst, p), "wb", root=dst) as f:
+            f.write(blob)
+
+
+def cmd_prune(args):
+    dry = "--dry-run" in args
+    home = home_dir()
+    path = os.path.join(home, BASELINE)
+    migrate_baseline(home)
+    rows = parse_baseline(path)
+    ign = parse_ignored(path)
+    # Version 4.5 (t236u): an ignored finding of any tool (or an allowed suppression) is resolved when the finding is gone on the
+    # main branch and its request is merged (same rule as a baseline row; an unmerged request keeps the row).
+    rows = rows + [{"fp": i["fp"], "tool": i["tool"], "owasp": "-", "file": i["file"], "rule": i["rule"], "first": i["date"],
+                    "status": "ignored", "_ign": i} for i in ign]
+    if not rows:
+        print("factory-security: the baseline is empty.")
+        return 0
+    br = main_branch(home)
+    if not br:
+        die("no main branch (main, master or origin/HEAD) to check against.", 1)
+    _, sha = git(["rev-parse", br], home)
+    rc, files = git(["ls-tree", "-r", "--name-only", br], home)
+    files = files.splitlines() if rc == 0 else []
+    keep, gone = [], []
+    tmp = tempfile.mkdtemp(prefix="factory-prune-")
+    try:
+        by_tool = {}
+        for r in rows:
+            by_tool.setdefault(r["tool"], []).append(r)
+        for tool, rs in sorted(by_tool.items()):
+            d = os.path.join(tmp, tool)
+            os.makedirs(d)
+            if tool in ("osv-scanner", "grype"):
+                export(home, br, [f for f in files if is_dep_file(f)], d)
+            elif tool == "suppression":
+                export(home, br, sorted(set(r["file"] for r in rs if r["file"] in files)), d)
+            elif tool == "kube-linter":
+                # Version 4.5: a chart needs its whole folder (templates, values).
+                dirs = sorted(set(os.path.dirname(r["file"]) for r in rs))
+                export(home, br, [f for f in files if any(x == "" or f.startswith(x + "/") for x in dirs)], d)
+            else:
+                export(home, br, sorted(set(r["file"] for r in rs if r["file"] in files)), d)
+            if tool in ("semgrep",):
+                # t236u: the rules of the main branch, in the export folder, with a relative path: semgrep puts the folder of
+                # an absolute config path in the rule id, and the rule id is part of the fingerprint (so an absolute path
+                # made every row look fixed).
+                export(home, br, [f for f in files if any(f == c or f.startswith(c + "/") for c in SEMGREP_LOCAL)], d)
+                cfg, net = semgrep_config(d)
+                if not net:
+                    cfg = os.path.relpath(cfg, d)
+                present = sorted(set(r["file"] for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_semgrep(present, d, (cfg, net)) if present else ([], None)
+            elif tool == "bandit":
+                present = sorted(set(r["file"] for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_bandit(present, d) if present else ([], None)
+            elif tool == "gitleaks":
+                present = sorted(set(r["file"] for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_gitleaks(present, None, d) if present else ([], None)
+            elif tool == "suppression":
+                found, err = [], None
+                for r in rs:
+                    for ln in read(os.path.join(d, r["file"])).splitlines():
+                        if ln.strip():
+                            found.append({"fp": fingerprint("suppression", r["file"], norm(ln))})
+            elif tool == "hadolint":
+                present = sorted(set(r["file"] for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_hadolint(present, d) if present else ([], None)
+            elif tool == "kube-linter":
+                present = sorted(set(os.path.dirname(r["file"]) or "." for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_kube_linter(present, d) if present else ([], None)
+            elif tool == "trivy":
+                present = sorted(set(r["file"] for r in rs if os.path.isfile(os.path.join(d, r["file"]))))
+                found, err = run_trivy(["."], d) if present else ([], None)
+            elif tool == "osv-scanner":
+                found, err = run_osv(d)
+            elif tool == "grype":
+                found, err = run_grype(d)
+            else:
+                found, err = None, "unknown tool"
+            if tool != "suppression" and shutil.which(tool) is None:
+                found, err = None, "%s is not installed" % tool
+            if err:
+                msg = ("NETWORK BLOCKED: the network call to %s was blocked or refused; the user must approve it for: %s"
+                       % (", ".join(err[1]), err[2])) if isinstance(err, tuple) else err
+                print("WARN %s: %s. Its %d row(s) stay." % (tool, msg, len(rs)))
+                keep += rs
+                continue
+            fps = set(f["fp"] for f in found)
+            for r in rs:
+                if r["fp"] not in fps and "_ign" in r and not request_merged(home, br, r["_ign"]["req"]):
+                    print("WARN %s %s: gone on %s, but its request %s is not merged yet. The row stays." % (r["fp"], r["tool"], br, r["_ign"]["req"]))
+                    keep.append(r)
+                    continue
+                (keep if r["fp"] in fps else gone).append(r)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for r in gone:
+        print("%s %s %s %s: the finding is gone on %s at %s (the fix is merged)" % (
+            "WOULD REMOVE" if dry else "REMOVED", r["fp"], r["tool"], r["file"], br, sha[:12]))
+    if not dry and gone:
+        # Version 4.5 (t264u): read the baseline again under the lock and remove only the rows that are gone, so a row
+        # that another request or the user wrote during the scan stays.
+        g_rows = {r["fp"] for r in gone if "_ign" not in r}
+        g_ign = {r["fp"] for r in gone if "_ign" in r}
+        lk = baseline_lock(path)
+        write_baseline(path, [r for r in parse_baseline(path) if r["fp"] not in g_rows],
+                       [r for r in parse_ignored(path) if r["fp"] not in g_ign])
+        lk.release()
+        for r in gone:
+            log(home, "FIXED %s %s %s %s: gone on %s at %s (prune)" % (r["fp"], r["tool"], r["file"], r["rule"], br, sha[:12]))
+    print("factory-security: prune %s: %d removed, %d stay" % ("dry run" if dry else "done", 0 if dry else len(gone), len(rows) - (0 if dry else len(gone))))
+    return 0
+
+
+def llm_scan(root="."):
+    hits = []
+    names = set(LLM_SDKS)
+    for f in tracked() if root == "." else []:
+        b = os.path.basename(f)
+        if not (fnmatch.fnmatchcase(b, "requirements*.txt") or b in ("pyproject.toml", "setup.cfg", "setup.py",
+                "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "Cargo.toml", "go.mod")):
+            continue
+        text = read(f)
+        if b == "package.json":
+            try:
+                pj = json.loads(text or "{}")
+            except ValueError:
+                pj = {}
+            deps = set()
+            for k in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                deps.update((pj.get(k) or {}).keys())
+            for d in sorted(deps & names):
+                hits.append((f, d))
+            continue
+        for n in sorted(names):
+            if n == "ai" or n == "genai":
+                continue   # too short to find in free text; package.json above handles "ai"
+            if re.search(r"(?<![A-Za-z0-9_.@/-])%s(?![A-Za-z0-9_-])" % re.escape(n), text, re.I):
+                hits.append((f, n))
+    return hits
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    rc, top = git(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        die("not in a git work tree.")
+    os.chdir(top)
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "--scan" and len(rest) == 1 and rest[0] in TOOLS:
+        rc, text = scan(rest[0])
+        sys.stdout.write(text)
+        return rc
+    if cmd == "--scan" and rest and rest[0] in INFRA:
+        bad = [p for p in rest[1:] if p.startswith("-") or os.path.isabs(p) or ".." in p.split("/") or not os.path.exists(p)]
+        if bad:
+            die("--scan %s: each path must be a relative path in this repo that exists (%s)" % (rest[0], bad[0]))
+        rc, text = scan(rest[0], [os.path.normpath(p) for p in rest[1:]])
+        sys.stdout.write(text)
+        return rc
+    if cmd == "--final":
+        return cmd_final(rest)
+    if cmd == "--threat-lite":
+        return cmd_threat_lite(rest)
+    if cmd == "--sbom" and not rest:
+        try:
+            cfg = security_config(".")
+        except ValueError as e:
+            die(str(e), 2)
+        rc_s, txt_s = run_syft_opt(cfg, cwd=".")
+        sys.stdout.write(txt_s)
+        return rc_s
+    if cmd == "--zap" and len(rest) == 1:
+        rc_z, txt_z = run_zap_opt(rest[0], cwd=".")
+        sys.stdout.write(txt_z)
+        return rc_z
+    if cmd == "--trufflehog" and not rest:
+        rc_t, txt_t = run_trufflehog_opt(mb=base_commit(), cwd=".")
+        sys.stdout.write(txt_t)
+        return rc_t
+    if cmd == "--scan" and len(rest) == 1 and rest[0] == "clamav":
+        try:
+            cfg = security_config(".")
+        except ValueError as e:
+            die(str(e), 2)
+        rc_c, txt_c = run_clamav_opt(cfg, mb=base_commit(), cwd=".")
+        sys.stdout.write(txt_c)
+        return rc_c
+    if cmd == "--scan" and len(rest) == 1 and rest[0] == "syft":
+        try:
+            cfg = security_config(".")
+        except ValueError as e:
+            die(str(e), 2)
+        rc_s, txt_s = run_syft_opt(cfg, cwd=".")
+        sys.stdout.write(txt_s)
+        return rc_s
+    if cmd == "--scan" and len(rest) == 1 and rest[0] == "trufflehog":
+        rc_t, txt_t = run_trufflehog_opt(mb=base_commit(), cwd=".")
+        sys.stdout.write(txt_t)
+        return rc_t
+    if cmd == "--scan" and len(rest) == 1 and rest[0] == "zap":
+        try:
+            cfg = security_config(".")
+        except ValueError as e:
+            die(str(e), 2)
+        if not cfg.get("zap_url"):
+            die("--scan zap requires zap_url in .factory/security.txt or FACTORY_ZAP_URL", 2)
+        rc_z, txt_z = run_zap_opt(cfg["zap_url"], cwd=".")
+        sys.stdout.write(txt_z)
+        return rc_z
+    if cmd == "--plan" and not rest:
+        files = tracked()
+        for t in TOOLS:
+            ok, why = applies(t, files)
+            print("%s %s: %s" % ("PLAN" if ok else "SKIP", t, why))
+        return 0
+    if cmd == "--llm-scan" and not rest:
+        hits = llm_scan()
+        for f, d in hits:
+            print("llm: %s names %s" % (f, d))
+        print("llm: %s" % ("yes (%d dependency file line(s))" % len(hits) if hits else "no"))
+        return 0
+    if cmd == "--where" and not rest:
+        print(os.path.join(home_dir(), BASELINE))
+        return 0
+    if cmd == "--list" and not rest:
+        rows = parse_baseline(os.path.join(home_dir(), BASELINE))
+        for r in rows:
+            print("%s %s %s %s [%s] %s %s" % (r["fp"], r["tool"], r["file"], r["rule"], r["owasp"], r["first"], r["status"]))
+        print("factory-security: %d unresolved finding(s) in the baseline" % len(rows))
+        return 0
+    if cmd == "--candidates" and not rest:
+        c = candidates()
+        for f in c:
+            print("%s %s %s %s:%s %s [%s] %s" % (f["fp"], f["class"], f["tool"], f["file"], f["line"], f["rule"], f["owasp"], f["message"]))
+        print("factory-security: %d candidate(s); only the user accepts one (factory-security --accept FP) or ignores one "
+              "(factory-security --ignore FP --reason TEXT), in their own terminal" % len(c))
+        return 0
+    if cmd == "--accept":
+        return cmd_accept(rest)
+    if cmd == "--close":
+        return cmd_close(rest)
+    if cmd == "--ignore":
+        return cmd_ignore(rest)
+    if cmd == "--list-ignored":
+        return cmd_list_ignored(rest)
+    if cmd == "--sync-suppressions":
+        return cmd_sync_suppressions(rest)
+    if cmd == "--prune" and rest in ([], ["--dry-run"]):
+        return cmd_prune(rest)
+    die("unknown or incomplete command (see --help)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

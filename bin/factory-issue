@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-issue: out-of-scope issues (version 4.3).
+
+Dec 12, 2026: "The factory should not allow scope creep." An agent that finds something
+outside its task file (a bug, a refactor, a missing test, an idea, a defect that is not this
+request) records it here and does not act on it. One file for each issue in .factory/issues/ of
+the worktree on the main branch (main, else master, else the default branch of the remote, else
+the request target; last the factory.main checkout). .factory is not tracked by git, so nothing is
+committed or pushed. No git worktree, switch or checkout: the folder is found with wt list.
+
+  factory-issue add --by AGENT --req REQ --task T --title TEXT --where FILE:LINE
+                    --evidence TEXT --why TEXT --severity low|medium|high --action TEXT
+                    [--introduced-by REQ|unknown] [--rule-idea TEXT]
+        Version 4.4 (defects found after merge): --introduced-by names the earlier request whose
+        merged code has the defect (git log or git blame shows its factory/REQ commit). The file
+        gets "Introduced by:" and the decision log of the home gets one "issues" row for each new
+        issue, so the record stays after sweep or close deletes the file.
+        Write ISSUE-n.md. The same issue again (same place and same title or evidence): no
+        new file; the existing file gets an "Also found" line. Exit 0 written or duplicate,
+        1 refused (a token-like text, a missing field), 2 usage.
+  factory-issue list [--rule-ideas]   One line for each issue (or open rule ideas with --rule-ideas).
+  factory-issue show ISSUE-n          Print the issue file.
+  factory-issue where                 Print the issues folder and its branch.
+  factory-issue link ISSUE-n REQ      The request REQ fixes the issue ("Fixed by request: REQ").
+  factory-issue sweep                 Delete each issue whose linked request is merged into the
+                                      main branch (the shipped commit of the request is in the
+                                      local main branch or its remote branch). Each delete is a
+                                      factory-log row. A squash merge is not found: the user closes it.
+  factory-issue close ISSUE-n --reason TEXT
+                                      the user only, in their own terminal: they type "close ISSUE-n".
+                                      Each close is a factory-log row. The agents are denied it.
+Agents never delete an issue file in another way.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-issue: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import json, os, re, subprocess, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock  # noqa: E402  (version 4.5, t264u: flock and safe writes)
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+SEV = ("low", "medium", "high")
+FIELDS = ("by", "req", "task", "title", "where", "evidence", "why", "severity", "action")
+OPTIONAL = ("introduced-by", "rule-idea")
+SECRET = factory_constants.SECRET_TOKEN_RE
+MAIN_NAMES = ("main", "master")
+
+
+def _git_run(args, cwd=None):
+    try:
+        p = factory_git.run_git(args, cwd=cwd, stderr=subprocess.DEVNULL, timeout=60)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def run(cmd, cwd=None):
+    try:
+        if cmd and cmd[0] == "git":
+            p = factory_git.run_git(cmd[1:], cwd=cwd, stderr=subprocess.DEVNULL, timeout=60)
+        else:
+            p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def die(msg, rc=1):
+    sys.stderr.write("factory-issue: %s\n" % msg)
+    sys.exit(rc)
+
+
+def top():
+    rc, out = _git_run(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        die("not in a git work tree.", 2)
+    return out.strip()
+
+
+def worktrees(here):
+    rc, out = run(["wt", "-C", here, "list", "--format=json"])
+    if rc != 0:
+        return {}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {}
+    items = data.get("items", []) if isinstance(data, dict) else data
+    res = {}
+    for i in items:
+        b = i.get("branch")
+        p = (i.get("worktree") or {}).get("path") or i.get("path")
+        if b and p:
+            res[b] = p
+    return res
+
+
+def default_branch(here):
+    rc, out = _git_run(["-C", here, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    return out.strip().split("/", 1)[-1] if rc == 0 and out.strip() else ""
+
+
+def home_of(here):
+    """The home of this worktree (a request worktree names it in .factory/HOME or REQUEST)."""
+    for f, key in ((".factory/HOME", None), (".factory/REQUEST", "home=")):
+        p = os.path.join(here, f)
+        if os.path.isfile(p):
+            for l in open(p):
+                l = l.strip()
+                if key is None and l:
+                    return l
+                if key and l.startswith(key):
+                    return l[len(key):]
+    return here
+
+
+def issues_dir(here):
+    """(folder, branch, how). The worktree of the main branch; see the docstring for the order."""
+    wts = worktrees(here)
+    names = list(MAIN_NAMES)
+    d = default_branch(here)
+    if d and d not in names:
+        names.append(d)
+    req = os.path.join(here, ".factory", "REQUEST")
+    if os.path.isfile(req):
+        for l in open(req):
+            if l.startswith("target="):
+                t = l.strip()[len("target="):]
+                if t and t not in names:
+                    names.append(t)
+    for n in names:
+        if n in wts and os.path.isdir(wts[n]):
+            return os.path.join(wts[n], ".factory", "issues"), n, "the worktree of branch %s" % n
+    rc, out = _git_run(["-C", here, "config", "--get", "factory.main"])
+    m = out.strip()
+    if rc == 0 and m and os.path.isdir(m):
+        rc, b = _git_run(["-C", m, "symbolic-ref", "--quiet", "--short", "HEAD"])
+        return os.path.join(m, ".factory", "issues"), b.strip() or "?", "factory.main (no worktree is on main or master)"
+    die("no worktree on main or master and no factory.main. The user decides where the main checkout is.")
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", (t or "").strip().lower()).strip(" .;:")
+
+
+def parse(path):
+    d = {"file": path, "id": os.path.basename(path)[:-3]}
+    for l in open(path):
+        m = factory_constants.HEADER_KV_RE.match( l.rstrip("\n"))
+        if m:
+            d.setdefault(m.group(1).lower(), m.group(2))
+    return d
+
+
+def all_issues(folder):
+    if not os.path.isdir(folder):
+        return []
+    fs = [f for f in os.listdir(folder) if re.match(r"^ISSUE-\d+\.md$", f)]
+    return [parse(os.path.join(folder, f)) for f in sorted(fs, key=lambda f: int(re.findall(r"\d+", f)[0]))]
+
+
+def next_id(folder):
+    p = os.path.join(folder, ".next")
+    n = 1
+    try:
+        n = int(open(p).read().strip())
+    except (OSError, ValueError):
+        pass
+    for i in all_issues(folder):
+        n = max(n, int(i["id"].split("-")[1]) + 1)
+    factory_lock.atomic_write(p, "%d\n" % (n + 1), root=factory_lock.write_root(folder))
+    return n
+
+
+def folder_lock(folder, what):
+    """Version 4.5 (Dec 16, 2026, t264u): every change of the issues folder runs under one flock (.lock in the folder).
+    Before, two adds at the same time could get the same ISSUE-n, and os.replace then dropped one issue."""
+    try:
+        return factory_lock.FileLock(os.path.join(folder, ".lock"), timeout=60, what=what).acquire()
+    except factory_lock.LockTimeout as e:
+        die("the issues folder is locked by a running process for 60 seconds (%s). Nothing changed. Try again." % (e.holder or "?"))
+
+
+def clean(v):
+    v = re.sub(r"[\r\n\t]+", " ", v or "").strip()
+    if SECRET.search(v):
+        die("a field looks like a token or a key. Write no secret in an issue.")
+    return v[:600]
+
+
+def git_user(cwd):
+    try:
+        return factory_lock.git_user_name(cwd=cwd, required=True)
+    except RuntimeError as e:
+        die(str(e), 1)
+
+
+def flog(home, req, decision, why, evidence, result):
+    kit = os.path.dirname(os.path.realpath(__file__))
+    rc, _ = run([os.path.join(kit, "factory-log"), req, "other", decision, why, evidence, result], cwd=home)
+    return rc == 0
+
+
+def cmd_add(argv, here):
+    vals = {}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if not a.startswith("--") or a[2:] not in FIELDS + OPTIONAL or i + 1 >= len(argv):
+            die("usage: factory-issue add --by AGENT --req REQ --task T --title TEXT --where FILE:LINE --evidence TEXT --why TEXT --severity low|medium|high --action TEXT [--introduced-by REQ|unknown] [--rule-idea TEXT]", 2)
+        k = a[2:]
+        v = clean(argv[i + 1])
+        if k == "rule-idea":
+            if not v:
+                die("--rule-idea must not be empty", 2)
+            v = v[:240]
+        vals[k] = v
+        i += 2
+    miss = [f for f in FIELDS if not vals.get(f)]
+    if miss:
+        die("missing field(s): %s" % ", ".join(miss))
+    if vals["severity"] not in SEV:
+        die("severity is low, medium or high")
+    intro = vals.get("introduced-by") or "unknown"
+    if intro != "unknown" and not factory_constants.REQUEST_ID_RE.match( intro):
+        die("--introduced-by is a request name (a-z, 0-9, -) or unknown", 2)
+    folder, branch, how = issues_dir(here)
+    os.makedirs(folder, exist_ok=True)
+    now = time.strftime("%Y-%m-%d %H:%M %Z")
+    lk = folder_lock(folder, "factory-issue add (request %s)" % vals["req"])
+    try:
+        return add_locked(folder, branch, here, vals, intro, now)
+    finally:
+        lk.release()
+
+
+def add_locked(folder, branch, here, vals, intro, now):
+    for old in all_issues(folder):
+        same_where = norm(old.get("where")) == norm(vals["where"])
+        if same_where and (norm(old.get("title")) == norm(vals["title"]) or norm(old.get("evidence")) == norm(vals["evidence"])) \
+                or norm(old.get("title")) == norm(vals["title"]) and norm(old.get("evidence")) == norm(vals["evidence"]):
+            with factory_lock.safe_open_write(old["file"], "a", root=factory_lock.write_root(old["file"])) as f:
+                f.write("Also found: %s by %s, request %s, task %s\n" % (now, vals["by"], vals["req"], vals["task"]))
+                if vals.get("rule-idea") and not old.get("rule idea"):
+                    f.write("Rule idea: %s\n" % vals["rule-idea"])
+            print("factory-issue: DUPLICATE of %s (%s). No new file; an \"Also found\" line was added." % (old["id"], old.get("title", "")))
+            return 0
+    while True:
+        n = next_id(folder)
+        iid = "ISSUE-%d" % n
+        if not os.path.exists(os.path.join(folder, iid + ".md")):
+            break
+    rule_line = ("Rule idea: %s\n" % vals["rule-idea"]) if vals.get("rule-idea") else ""
+    body = ("# %s: %s\n" % (iid, vals["title"]) +
+            "ID: %s\nDate: %s\nFound by: %s, request %s, task %s\nTitle: %s\nWhere: %s\nEvidence: %s\n"
+            "Why out of scope: %s\nSeverity: %s\nSuggested action: %s\nIntroduced by: %s\n%sFixed by request: none\n" % (
+                iid, now, vals["by"], vals["req"], vals["task"], vals["title"], vals["where"], vals["evidence"],
+                vals["why"], vals["severity"], vals["action"], intro, rule_line))
+    factory_lock.create_new(os.path.join(folder, iid + ".md"), body, root=factory_lock.write_root(folder))  # O_EXCL: never replaces another issue
+    print("factory-issue: wrote %s in %s (branch %s). Not acted on: it is out of scope." % (iid, folder, branch))
+    # Version 4.4 (defects found after merge): one decision row that stays after the file is deleted.
+    if not flog(home_of(here), "issues", "add %s (severity %s, introduced by %s%s)" % (iid, vals["severity"], intro, ", rule_idea=yes" if vals.get("rule-idea") else ""),
+                vals["title"][:200], "%s; found by %s in request %s" % (vals["where"][:120], vals["by"], vals["req"]), "issue file written"):
+        sys.stderr.write("factory-issue: WARN: factory-log did not write the row for %s (the issue file is written).\n" % iid)
+    return 0
+
+
+def find(folder, iid):
+    if not re.match(r"^ISSUE-\d+$", iid or ""):
+        die("an issue ID is ISSUE-<number>", 2)
+    p = os.path.join(folder, iid + ".md")
+    if not os.path.isfile(p):
+        die("%s not found in %s" % (iid, folder))
+    return p
+
+
+def merged(home, req, branch):
+    """True when the shipped commit of REQ is in the local main branch or its remote branch."""
+    rf = os.path.join(home, ".factory", "requests", req)
+    sha = ""
+    if os.path.isfile(rf):
+        for l in open(rf):
+            if l.startswith("shipped="):
+                sha = l.split("=", 1)[1].split()[0]
+    if not sha:
+        return False, "request %s was not shipped" % req
+    refs = ["refs/heads/%s" % branch]
+    rc, out = _git_run(["-C", home, "for-each-ref", "--format=%(refname)", "refs/remotes/*/%s" % branch])
+    refs += [r for r in out.split() if r]
+    for r in refs:
+        rc, _ = _git_run(["-C", home, "merge-base", "--is-ancestor", sha, r])
+        if rc == 0:
+            return True, "%s is in %s" % (sha[:12], r)
+    return False, "%s is not in %s (not merged yet, or a squash merge: the user closes it)" % (sha[:12], branch)
+
+
+
+def _run_git_clean(args, cwd):
+    p = factory_git.run_git(args, cwd=cwd, text=True, errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def _introduced_by_merge(sha, merge_sha, cwd):
+    """Return True iff sha is in merge_sha^1..merge_sha^2 (introduced by the merged side)."""
+    rc2, p2, _ = _run_git_clean(["rev-parse", "--verify", merge_sha + "^2"], cwd)
+    rc1, p1, _ = _run_git_clean(["rev-parse", "--verify", merge_sha + "^1"], cwd)
+    if rc1 != 0 or rc2 != 0:
+        return False
+    in_p2, _, _ = _run_git_clean(["merge-base", "--is-ancestor", sha, p2.strip()], cwd)
+    if in_p2 != 0:
+        return False
+    in_p1, _, _ = _run_git_clean(["merge-base", "--is-ancestor", sha, p1.strip()], cwd)
+    return in_p1 != 0
+
+
+def cmd_origin(argv, here):
+    """factory-issue origin <file:line> (or <file> <line>): print merged factory/<REQ> only when git evidence is certain, else unknown."""
+    if len(argv) == 1 and ":" in argv[0]:
+        rel, lstr = argv[0].rsplit(":", 1)
+    elif len(argv) == 2:
+        rel, lstr = argv[0], argv[1]
+    else:
+        die("usage: factory-issue origin <file:line>", 2)
+    if (
+        not rel
+        or rel.startswith("/")
+        or rel.startswith("-")
+        or ".." in rel.split("/")
+        or any(ord(c) < 32 or ord(c) == 127 for c in rel)
+    ):
+        die("refused invalid file path %r" % rel, 2)
+    if not re.match(r"^[1-9][0-9]*$", lstr):
+        die("line number must be a positive integer", 2)
+    line_no = int(lstr)
+    real_here = os.path.realpath(here)
+    cur = real_here
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            die("refused symlink", 1)
+    if os.path.islink(os.path.join(real_here, ".git")):
+        die("refused symlink", 1)
+    rc, bout, _ = _run_git_clean(["blame", "--no-textconv", "-p", "-L", "%d,%d" % (line_no, line_no), "HEAD", "--", rel], here)
+    if rc != 0 or not bout.strip():
+        print("unknown")
+        return 0
+    first = bout.splitlines()[0].split()
+    if not first or not re.match(r"^[0-9a-f]{40}$", first[0]) or first[0] == "0" * 40:
+        print("unknown")
+        return 0
+    sha = first[0]
+    rc, subj, _ = _run_git_clean(["show", "--no-ext-diff", "--no-textconv", "-s", "--format=%s", sha], here)
+    if rc != 0:
+        print("unknown")
+        return 0
+    subj = subj.strip()
+    # Must be a task commit (<T>: ...); squash merges lose the task subject and must return unknown.
+    if not re.match(r"^[A-Za-z]+-\d+:", subj):
+        print("unknown")
+        return 0
+    # PO-4: Check first-parent merge commits (oldest first) for the merge that introduced sha on its second-parent side.
+    rc, mout, _ = _run_git_clean(["log", "--first-parent", "--merges", "--reverse", "--format=%H\t%s", "HEAD"], here)
+    if rc == 0:
+        for mline in mout.splitlines():
+            parts = mline.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            msha, msubj = parts[0].strip(), parts[1]
+            if _introduced_by_merge(sha, msha, here):
+                m = re.search(r"factory/([a-z0-9][a-z0-9-]{0,39})\b", msubj)
+                if m:
+                    print(m.group(1))
+                    return 0
+    # Fallback: check .factory/requests/* shipped=<sha>, requiring sha to be introduced by that request's merge (not an older ancestor).
+    home = home_of(here)
+    fdir = os.path.join(os.path.realpath(home), ".factory")
+    rdir = os.path.join(fdir, "requests")
+    if not os.path.islink(fdir) and not os.path.islink(rdir) and os.path.isdir(rdir):
+        matches = []
+        for fn in sorted(os.listdir(rdir)):
+            if not factory_constants.REQUEST_ID_RE.match( fn):
+                continue
+            rp = os.path.join(rdir, fn)
+            if not os.path.isfile(rp) or os.path.islink(rp):
+                continue
+            for rline in open(rp, errors="replace"):
+                if rline.startswith("shipped="):
+                    ship_tok = rline.split("=", 1)[1].split()[0]
+                    if not re.match(r"^[0-9a-f]{7,40}$", ship_tok):
+                        continue
+                    rc_v, full_ship, _ = _run_git_clean(["rev-parse", "--verify", ship_tok + "^{commit}"], here)
+                    if rc_v != 0:
+                        continue
+                    full_ship = full_ship.strip()
+                    if _introduced_by_merge(sha, full_ship, here) or full_ship == sha:
+                        matches.append(fn)
+                        break
+        if len(matches) == 1:
+            print(matches[0])
+            return 0
+    print("unknown")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    here = top()
+    home = home_of(here)
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "add":
+        return cmd_add(rest, here)
+    if cmd == "origin":
+        return cmd_origin(rest, here)
+    folder, branch, how = issues_dir(here)
+    if cmd == "where":
+        print("issues: %s (branch %s; %s)" % (folder, branch, how))
+        return 0
+    if cmd == "list":
+        if rest and rest != ["--rule-ideas"]:
+            die("usage: factory-issue list [--rule-ideas]", 2)
+        iss = all_issues(folder)
+        if rest == ["--rule-ideas"]:
+            rule_iss = [i for i in iss if i.get("rule idea")]
+            for i in rule_iss:
+                print("%s  %-6s  introduced-by:%s  %s (%s)  rule-idea: %s" % (
+                    i["id"], i.get("severity", "?"), i.get("introduced by", "unknown") or "unknown",
+                    i.get("title", ""), i.get("where", ""), i.get("rule idea", "")
+                ))
+            print("factory-issue: %d open rule idea(s) in %s (branch %s)" % (len(rule_iss), folder, branch))
+            return 0
+        for i in iss:
+            tag = "  [rule-idea]" if i.get("rule idea") else ""
+            print("%s  %-6s  %s  (%s)  fixed by: %s%s" % (i["id"], i.get("severity", "?"), i.get("title", ""), i.get("where", ""), i.get("fixed by request", "none"), tag))
+        print("factory-issue: %d issue(s) in %s (branch %s)" % (len(iss), folder, branch))
+        return 0
+    if cmd == "show" and len(rest) == 1:
+        sys.stdout.write(open(find(folder, rest[0])).read())
+        return 0
+    if cmd == "link" and len(rest) == 2:
+        p = find(folder, rest[0])
+        if not factory_constants.REQUEST_ID_RE.match( rest[1]):
+            die("bad request name", 2)
+        lk = folder_lock(folder, "factory-issue link")
+        try:
+            t = open(p).read()
+            t = re.sub(r"(?m)^Fixed by request: .*$", "Fixed by request: %s" % rest[1], t)
+            factory_lock.atomic_write(p, t, root=factory_lock.write_root(p))
+        finally:
+            lk.release()
+        print("factory-issue: %s is fixed by request %s. It is deleted when %s is merged into %s (factory-issue sweep)." % (rest[0], rest[1], rest[1], branch))
+        return 0
+    if cmd == "sweep" and not rest:
+        n = 0
+        for i in all_issues(folder):
+            req = i.get("fixed by request", "none")
+            if req in ("", "none"):
+                continue
+            ok, why = merged(home, req, branch)
+            if not ok:
+                print("KEEP %s: %s" % (i["id"], why))
+                continue
+            if not flog(home, req, "delete %s (resolved)" % i["id"], "request %s is merged into %s" % (req, branch), why, "issue file deleted"):
+                print("KEEP %s: factory-log did not write the row, so the file stays." % i["id"])
+                continue
+            lk = folder_lock(folder, "factory-issue sweep")
+            try:
+                os.remove(i["file"])
+            finally:
+                lk.release()
+            n += 1
+            print("DELETED %s: request %s is merged into %s (%s); logged." % (i["id"], req, branch, why))
+        print("factory-issue: sweep done, %d deleted" % n)
+        return 0
+    if cmd == "close" and len(rest) == 3 and rest[1] == "--reason":
+        p = find(folder, rest[0])
+        reason = clean(rest[2])
+        if not reason:
+            die("give a reason")
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            die("close needs the user's own terminal. No agent closes an issue.")
+        sys.stdout.write('Type "close %s" to delete it: ' % rest[0])
+        sys.stdout.flush()
+        ans = sys.stdin.readline().strip()
+        if ans != "close %s" % rest[0]:
+            die("not confirmed. Nothing changed.")
+        actor = git_user(home)
+        if not flog(home, "issues", "close %s (%s)" % (rest[0], actor), reason, "%s typed close %s" % (actor, rest[0]), "issue file deleted"):
+            die("factory-log did not write the row. Nothing changed.")
+        lk = folder_lock(folder, "factory-issue close")
+        try:
+            os.remove(p)
+        finally:
+            lk.release()
+        print("factory-issue: %s closed by the user and logged." % rest[0])
+        return 0
+    die("unknown or incomplete command (see --help)", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

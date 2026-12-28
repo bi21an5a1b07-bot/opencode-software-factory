@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-verifier-commit: clean acceptance-test staging and commit helper (version 4.6).
+
+Usage:
+  factory-verifier-commit <task-id> [--fix]
+  factory-verifier-commit --check
+  factory-verifier-commit --help
+
+Stages and commits ONLY validated acceptance test files with "Factory-Role: verifier"
+and verifies that the worktree is completely clean afterward. Fails closed if any
+staged, unstaged, or untracked file is outside the acceptance-test allowlist, hits a
+protected or denied path, or traverses a symlink.
+"""
+import sys as _sys
+
+if _sys.version_info < (3, 14):  # the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run(
+            [_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+            stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+        ).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write(
+        "factory-verifier-commit: Python 3.14 or newer is necessary; this is Python %d.%d. "
+        "Install it yourself: brew install python@3.14 (or: uv python install 3.14).\n"
+        % _sys.version_info[:2]
+    )
+    _sys.exit(2)
+
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+TASK_ID_RE = factory_constants.SAFE_SHORT_IDENT_RE
+
+# Explicit deny rules checked BEFORE the acceptance-test allowlist.
+DENY_COMPONENT_PREFIXES = (".factory", ".opencode", ".git", "business-rules")
+
+DENY_PATH_PATTERNS = (
+    re.compile(r"(^|/)\.gitlab-ci\.ya?ml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.gitlab/", re.IGNORECASE),
+    re.compile(r"(^|/)\.github/(workflows|actions)/", re.IGNORECASE),
+    re.compile(r"(^|/)Jenkinsfile", re.IGNORECASE),
+    re.compile(r"(^|/)azure-pipelines[^/]*\.ya?ml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.circleci/", re.IGNORECASE),
+    re.compile(r"(^|/)\.buildkite/", re.IGNORECASE),
+    re.compile(r"(^|/)\.travis\.yml$", re.IGNORECASE),
+    re.compile(r"(^|/)bitbucket-pipelines\.yml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.drone\.yml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.woodpecker", re.IGNORECASE),
+    re.compile(r"(^|/)\.cirrus\.yml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.(gitleaksignore|gitleaks\.toml|semgrepignore|semgrep\.yml|grype\.ya?ml|bandit)$", re.IGNORECASE),
+    re.compile(r"(^|/)osv-scanner\.toml$", re.IGNORECASE),
+    re.compile(r"(^|/)\.env($|\.)", re.IGNORECASE),
+    # VCC-2: git control files (any case) are never acceptance tests.
+    re.compile(r"(^|/)\.git(attributes|modules)$", re.IGNORECASE),
+)
+
+# Acceptance-test allowlist aligned with standards/langs/*.md and factory-integrity.
+ALLOW_PATTERNS = (
+    # Folder-based acceptance test locations (Python, JS/TS, Rust, Go, Java/Kotlin Maven & Gradle)
+    re.compile(r"(^|/)acceptance(Test)?/"),
+    # Go package-local acceptance test files
+    re.compile(r"(^|/)([A-Za-z0-9._-]+_)?acceptance_test\.go$"),
+    # Java / Kotlin acceptance test classes
+    re.compile(r"(^|/)[A-Za-z0-9_$-]*Acceptance(Test|Tests|IT)\.(java|kt)$"),
+    # Python acceptance test modules
+    re.compile(r"(^|/)(test_acceptance(_[A-Za-z0-9_]+)?|([A-Za-z0-9_]+_)?acceptance_test)\.py$"),
+    # JS / TS acceptance test files
+    re.compile(r"(^|/)([A-Za-z0-9._-]+\.)?acceptance\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$"),
+    # Rust integration acceptance test files under tests/
+    re.compile(r"(^|/)tests/([A-Za-z0-9_-]*_)?acceptance(_[A-Za-z0-9_-]+)?\.rs$"),
+)
+
+
+
+
+
+def die(msg, rc=1):
+    sys.stderr.write("factory-verifier-commit: %s\n" % msg)
+    sys.exit(rc)
+
+
+def git(args, cwd, check=True):
+    p = factory_git.run_git(args, cwd=cwd, text=True)
+    if check and p.returncode != 0:
+        err = (p.stderr or p.stdout or "").strip()
+        die("git %s failed: %s" % (" ".join(args), err), rc=1)
+    return p
+
+
+def parse_porcelain_z(raw):
+    """Parse git status --porcelain=v1 -z -uall output into unique repo-relative paths."""
+    paths = []
+    seen = set()
+    tokens = raw.split("\0")
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        i += 1
+        if not tok:
+            continue
+        if len(tok) < 4 or tok[2] != " ":
+            die("unexpected git status entry: %r" % (tok,))
+        xy = tok[:2]
+        path = tok[3:]
+        if path not in seen:
+            seen.add(path)
+            paths.append(path)
+        if "R" in xy or "C" in xy:
+            if i >= n or not tokens[i]:
+                die("malformed rename/copy entry in git status")
+            orig = tokens[i]
+            i += 1
+            if orig not in seen:
+                seen.add(orig)
+                paths.append(orig)
+    return paths
+
+
+def check_path_safety(repo_root, rel_path):
+    """Verify no traversal, no symlink in any component, and realpath stays inside repo_root."""
+    if not rel_path or rel_path.startswith("/") or "\\" in rel_path or "\n" in rel_path or "\r" in rel_path:
+        return "unsafe path syntax"
+    parts = rel_path.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            return "invalid path component"
+        # VCC-5: Windows drops a trailing space or dot, so such a name can alias a denied name.
+        if part[-1].isspace() or part.endswith("."):
+            return "path component ends with whitespace or a dot"
+    cur = repo_root
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return "symlink in path"
+    full = os.path.join(repo_root, *parts)
+    if os.path.lexists(full):
+        real_full = os.path.realpath(full)
+        if not real_full.startswith(repo_root + os.sep):
+            return "path escapes repository root"
+    else:
+        parent = os.path.dirname(full)
+        real_parent = os.path.realpath(parent)
+        if real_parent != repo_root and not real_parent.startswith(repo_root + os.sep):
+            return "parent escapes repository root"
+    return None
+
+
+def normalize_component(part):
+    """VCC-5 defense in depth: drop trailing whitespace (including NBSP) and dots, then case-fold."""
+    prev = None
+    s = part
+    while s != prev:
+        prev = s
+        s = s.rstrip().rstrip(".")
+    return s.lower()
+
+
+def is_denied(rel_path):
+    # VCC-1: compare path components case-insensitively (macOS and Windows fold case).
+    # VCC-5: match on normalized components.
+    parts = [normalize_component(x) for x in rel_path.split("/")]
+    norm_path = "/".join(parts)
+    for part in parts:
+        # VCC-4: every .git* name (.git, .gitignore, .gitattributes, .gitmodules, .github, .gitlab...) is denied.
+        if part.startswith(".git"):
+            return "denied path component (%s)" % part
+        for pref in DENY_COMPONENT_PREFIXES:
+            if part == pref or part.startswith(pref + ".") or part.startswith(pref + "-"):
+                return "denied path component (%s)" % part
+            if pref in (".factory", ".opencode", "business-rules") and part.startswith(pref):
+                return "denied path component (%s)" % part
+    for rx in DENY_PATH_PATTERNS:
+        if rx.search(norm_path):
+            return "denied protected/config path"
+    return None
+
+
+def tool_cache_reason(rel_path):
+    """Version 4.6 (tool caches): deny tool cache and dependency paths from the shared list."""
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import factory_tool_cache
+    except ImportError:
+        die("cannot load the tool cache list (bin/factory_tool_cache.py is missing)")
+    if factory_tool_cache.is_tool_cache(rel_path):
+        return "tool cache or dependency path"
+    return None
+
+
+def is_allowed_acceptance(rel_path):
+    for rx in ALLOW_PATTERNS:
+        if rx.search(rel_path):
+            return True
+    return False
+
+
+def check_protected_paths(repo_root, paths):
+    """Invoke sibling bin/factory-protected --match if present; fail closed on any match."""
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    prot = os.path.join(script_dir, "factory-protected")
+    if not os.path.isfile(prot):
+        return {}
+    p = subprocess.run(
+        [prot, "--match"],
+        cwd=repo_root,
+        env=factory_git.clean_git_env(),
+        input="\n".join(paths) + "\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    matched = {}
+    for line in (p.stdout or "").splitlines():
+        s = line.strip()
+        if s:
+            matched[s] = "protected path (factory-protected)"
+    if p.returncode not in (0, 1):
+        die("factory-protected --match failed (exit %d): %s" % (p.returncode, (p.stderr or "").strip()))
+    if p.returncode == 1 and not matched:
+        for path in paths:
+            matched[path] = "protected path (factory-protected)"
+    # Defense-in-depth: also honor local .factory/protected-paths.txt (non-symlink) even if factory.main is unset.
+    local_pp = os.path.join(repo_root, ".factory", "protected-paths.txt")
+    if os.path.isfile(local_pp) and not os.path.islink(local_pp) and not os.path.islink(os.path.join(repo_root, ".factory")):
+        for raw_line in open(local_pp, "r", encoding="utf-8", errors="replace"):
+            pat = raw_line.split("#", 1)[0].strip()
+            if not pat:
+                continue
+            for path in paths:
+                if path in matched:
+                    continue
+                if pat.endswith("/") and path.startswith(pat):
+                    matched[path] = "protected path (.factory/protected-paths.txt)"
+                elif "*" in pat and fnmatch.fnmatch(path, pat):
+                    matched[path] = "protected path (.factory/protected-paths.txt)"
+                elif path == pat:
+                    matched[path] = "protected path (.factory/protected-paths.txt)"
+    return matched
+
+
+def history_git(repo_root, args):
+    p = factory_git.run_git(["--no-replace-objects"] + args, cwd=repo_root, text=False)
+    if p.returncode != 0:
+        raise RuntimeError("git %s failed" % args[0])
+    return p.stdout
+
+
+def valid_test_paths(repo_root, paths, extra_roots=()):
+    """Return the subset of paths that factory-verifier-commit accepts as acceptance tests."""
+    repo_root = os.path.realpath(repo_root)
+    candidates = []
+    for path in sorted(set(paths)):
+        if check_path_safety(repo_root, path) is not None:
+            continue
+        if is_denied(path) or tool_cache_reason(path) or not is_allowed_acceptance(path):
+            continue
+        # factory-protected trims its output; reject names that it cannot report exactly.
+        if path != path.strip() or any(ord(c) < 32 for c in path):
+            continue
+        candidates.append(path)
+    if not candidates:
+        return set()
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    if not os.path.isfile(os.path.join(script_dir, "factory-protected")):
+        return set()
+    protected = set()
+    for root in [repo_root] + [os.path.realpath(r) for r in extra_roots]:
+        protected.update(check_protected_paths(root, candidates))
+    return set(candidates) - protected
+
+
+def validated_verifier_commits(repo_root, start, head="HEAD", extra_roots=()):
+    """Return commits with one exact verifier trailer that change only allowed acceptance tests.
+
+    Any error returns no commits, so callers count and review every change.
+    """
+    try:
+        base = history_git(repo_root, ["rev-parse", "--verify", "--end-of-options", start + "^{commit}"]).decode().strip()
+        tip = history_git(repo_root, ["rev-parse", "--verify", "--end-of-options", head + "^{commit}"]).decode().strip()
+        raw = history_git(repo_root, [
+            "log", "--reverse", "-z",
+            "--format=%H%x00%P%x00%(trailers:key=Factory-Role,valueonly=true)%x00%(trailers:key=Factory-Role)",
+            base + ".." + tip, "--",
+        ])
+        fields = raw.split(b"\0")
+        if fields and fields[-1] == b"":
+            fields.pop()
+        if len(fields) % 4:
+            return []
+        candidates = {}
+        for i in range(0, len(fields), 4):
+            sha, parents, values, trailers = [x.decode("utf-8", "surrogateescape") for x in fields[i:i + 4]]
+            if values != "verifier\n" or trailers != "Factory-Role: verifier\n":
+                continue
+            parent_list = parents.split()
+            if len(parent_list) != 1:
+                continue
+            diff = history_git(repo_root, [
+                "diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-commit-id",
+                "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                parent_list[0], sha, "--",
+            ])
+            tokens = diff.split(b"\0")
+            if tokens and tokens[-1] == b"":
+                tokens.pop()
+            if not tokens or len(tokens) % 2:
+                continue
+            paths = []
+            safe = True
+            for j in range(0, len(tokens), 2):
+                meta = tokens[j].decode("ascii", "replace").split()
+                path = tokens[j + 1].decode("utf-8", "surrogateescape")
+                if len(meta) != 5 or not meta[0].startswith(":"):
+                    safe = False
+                    break
+                modes = (meta[0][1:], meta[1])
+                if any(m not in ("000000", "100644", "100755") for m in modes):
+                    safe = False
+                    break
+                paths.append(path)
+            if safe:
+                candidates[sha] = paths
+        if not candidates:
+            return []
+        allowed = valid_test_paths(repo_root, [p for ps in candidates.values() for p in ps], extra_roots)
+        return [sha for sha, paths in candidates.items() if all(p in allowed for p in paths)]
+    except (OSError, RuntimeError, ValueError, UnicodeError, SystemExit):
+        return []
+
+
+def usage():
+    print("Usage:")
+    print("  factory-verifier-commit <task-id> [--fix]")
+    print("  factory-verifier-commit --check")
+    print("  factory-verifier-commit --help")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        usage()
+        return 0 if argv else 2
+
+    check_only = False
+    fix_mode = False
+    task_id = None
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--check":
+            check_only = True
+        elif arg == "--fix":
+            fix_mode = True
+        elif arg.startswith("-"):
+            die("unknown option: %s" % arg, rc=2)
+        elif task_id is None:
+            task_id = arg
+        else:
+            die("unexpected extra argument: %s" % arg, rc=2)
+        i += 1
+
+    if check_only and (task_id is not None or fix_mode):
+        die("--check takes no task id or --fix flag", rc=2)
+    if not check_only:
+        if task_id is None:
+            die("missing <task-id>", rc=2)
+        if not TASK_ID_RE.match(task_id):
+            die("invalid task id: %r" % (task_id,), rc=2)
+
+    p_top = git(["rev-parse", "--show-toplevel"], cwd=os.getcwd(), check=False)
+    if p_top.returncode != 0:
+        die("not in a git worktree")
+    repo_root = os.path.realpath(p_top.stdout.strip())
+
+    p_st = git(["status", "--porcelain=v1", "-z", "-uall"], cwd=repo_root)
+    dirty_paths = parse_porcelain_z(p_st.stdout)
+
+    if check_only:
+        if dirty_paths:
+            sys.stderr.write(
+                "factory-verifier-commit: dirty worktree (%d file(s)): %s\n"
+                % (len(dirty_paths), ", ".join(dirty_paths))
+            )
+            return 1
+        sha = git(["rev-parse", "--short", "HEAD"], cwd=repo_root).stdout.strip()
+        print("factory-verifier-commit: clean at %s" % sha)
+        return 0
+
+    if not dirty_paths:
+        sha = git(["rev-parse", "--short", "HEAD"], cwd=repo_root).stdout.strip()
+        print("factory-verifier-commit: clean (nothing to commit) at %s" % sha)
+        return 0
+
+    rejected = []
+    prot_hits = check_protected_paths(repo_root, dirty_paths)
+    for rel_path in dirty_paths:
+        reason = check_path_safety(repo_root, rel_path)
+        if reason is None:
+            reason = is_denied(rel_path)
+        if reason is None:
+            reason = tool_cache_reason(rel_path)
+        if reason is None and rel_path in prot_hits:
+            reason = prot_hits[rel_path]
+        if reason is None and not is_allowed_acceptance(rel_path):
+            reason = "not an allowed acceptance test path"
+        if reason is not None:
+            rejected.append((rel_path, reason))
+
+    if rejected:
+        # TCG-5: leave nothing staged: unstage every path that was staged before (for example by git add -f).
+        staged_now = set(
+            x for x in git(["diff", "--cached", "--name-only", "--no-renames", "-z"], cwd=repo_root).stdout.split("\0") if x
+        )
+        to_unstage = sorted(staged_now)
+        if to_unstage:
+            if git(["rev-parse", "-q", "--verify", "HEAD^{commit}"], cwd=repo_root, check=False).returncode == 0:
+                git(["reset", "-q", "--"] + to_unstage, cwd=repo_root, check=False)
+            else:
+                git(["rm", "-q", "--cached", "--"] + to_unstage, cwd=repo_root, check=False)
+        sys.stderr.write("factory-verifier-commit: refused to stage/commit disallowed path(s):\n")
+        for rp, rsn in rejected:
+            sys.stderr.write("  %s: %s\n" % (rp, rsn))
+        return 1
+
+    git(["add", "-A", "--"] + dirty_paths, cwd=repo_root)
+
+    staged = [
+        line for line in git(["diff", "--cached", "--name-only"], cwd=repo_root).stdout.splitlines()
+        if line.strip()
+    ]
+    if not staged:
+        p_after = git(["status", "--porcelain=v1", "-z", "-uall"], cwd=repo_root)
+        rem = parse_porcelain_z(p_after.stdout)
+        if rem:
+            die("nothing staged but worktree is still dirty: %s" % ", ".join(rem))
+        sha = git(["rev-parse", "--short", "HEAD"], cwd=repo_root).stdout.strip()
+        print("factory-verifier-commit: clean (nothing to commit) at %s" % sha)
+        return 0
+
+    subject = "%s: fix acceptance tests" % task_id if fix_mode else "%s: acceptance tests" % task_id
+    git(["commit", "-m", subject, "-m", "Factory-Role: verifier"], cwd=repo_root)
+
+    p_final = git(["status", "--porcelain=v1", "-z", "-uall"], cwd=repo_root)
+    rem = parse_porcelain_z(p_final.stdout)
+    if rem:
+        die("worktree is still dirty after commit: %s" % ", ".join(rem))
+
+    sha = git(["rev-parse", "--short", "HEAD"], cwd=repo_root).stdout.strip()
+    print("factory-verifier-commit: committed %d acceptance test file(s) at %s" % (len(staged), sha))
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "--list-validated":
+        _repo = os.path.realpath(os.getcwd())
+        _extra = sys.argv[4:]
+        print(", ".join(validated_verifier_commits(_repo, sys.argv[2], sys.argv[3], _extra)) or "none")
+        sys.exit(0)
+    sys.exit(main(sys.argv[1:]))

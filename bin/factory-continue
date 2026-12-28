@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-continue: a new request on an existing factory branch (version 4.6).
+
+Scenario: all tasks of a request on a factory branch (factory/REQ) are complete, and the branch was
+pushed (factory-ship). The user tests that branch, finds a bug or wants follow-up work, and starts a
+new feature or bug-fix request on the SAME unmerged branch, without a merge into main or master first.
+This is allowed and it is not scope creep.
+
+The branch keeps its name factory/REQ, so the request name of the new cycle stays REQ. All factory
+commands find the request of a branch by the branch name (factory/REQ -> requests/REQ). The new cycle keeps the spec ID SPEC-REQ and the task IDs
+T-REQ-<n>, and the task numbers continue after the prior cycles (next_task in the status).
+
+  factory-continue --status [REQ|factory/REQ]
+        Read-only. One "continue:" line for each factory branch (or for REQ). States:
+          READY       the prior cycle is complete and pushed: a new request can start on this branch.
+          ACTIVE      the current cycle is in progress.
+          NOT_PUSHED  the prior cycle is complete, but HEAD is not on the remote branch.
+          BEHIND_REMOTE  the local branch is behind the remote branch: update it first.
+          MERGED      the branch is merged into the main branch: start a new branch from main.
+          BUSY        a subagent lock or uncommitted changes: finish or commit them first.
+          NO_REQUEST  the branch has no request file.
+  factory-continue --check REQ [--label NAME]
+        Read-only. Prints the plan of the new cycle, or the refusal. Exit 0 when READY, else 1.
+  factory-continue REQ [--label NAME]
+        Starts the new cycle on factory/REQ when the state is READY:
+          1. copies the prior cycle state into <home>/.factory/history/REQ/cycle-<n>/ (request file,
+             approved tasks, specs, task drafts, runs log, understanding, handoffs, review files,
+             docs drafts, gate and checks results). Nothing is deleted from git: all commits stay.
+          2. records request_base=<HEAD> (the base commit of the new request) and cycle=<n+1> in the
+             request file. The old per-cycle keys (review rounds, counters, ship record) are archived.
+          3. moves the prior cycle task and spec files of REQ out of the live folders, and resets the
+             gate results, so factory-gate full runs again for the new request.
+        --label NAME records the name that the user gave the new work (cycle_label=NAME).
+  factory-continue --base
+        Prints the base commit of the current request: request_base when the branch continues, else
+        the merge base of .factory/BASE and HEAD. Read-only.
+
+Run it in the home (the folder where the user started OpenCode). Python 3.14 or newer, standard
+library only. It installs nothing, never pushes, never merges, and never uses "git worktree"
+(worktrees are found with wt list).
+Exit: 0 OK, 1 refused, 2 usage.
+"""
+import os as _os, sys as _sys, os, sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):
+    import shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-continue: Python 3.14 or newer is necessary. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n")
+    sys.exit(2)
+
+import json
+import re
+import shutil
+import subprocess
+import time
+import factory_constants  # noqa: E402
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+KIT_BIN = _kb
+REQ_RE = factory_constants.REQUEST_ID_RE
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$")
+# Keys of the request file that belong to one cycle. They go to the archive; the identity keys stay.
+CYCLE_KEY_RE = re.compile(r"^(review=|scores_|seen_|fix_|build_|rework_|escalate_|resolve_|split_|splitpart_|"
+                          r"sizeok_|taskstart_|runstart=|verifier_shas=|ship_path=|mr=|spec=|accept_|reverify|"
+                          r"machine|cycle_started=|cycle_label=)")
+KEEP_DIRS_HOME = ("requests", "history")
+
+
+def run(args, cwd=None, env=None):
+    try:
+        p = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def git(args, cwd):
+    p = factory_git.run_git(args, cwd=cwd)
+    return p.returncode, p.stdout, p.stderr
+
+
+def gout(args, cwd):
+    rc, out, _ = git(args, cwd)
+    return out if rc == 0 else ""
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def rq(text, key):
+    m = re.search(r"(?m)^%s=(.*)$" % re.escape(key), text)
+    return m.group(1).strip() if m else ""
+
+
+def die(msg, code=1):
+    sys.stderr.write("factory-continue: %s\n" % msg)
+    sys.exit(code)
+
+
+def usage():
+    die("usage: factory-continue --status [REQ|factory/REQ] | factory-continue --check REQ [--label NAME] | "
+        "factory-continue REQ [--label NAME] | factory-continue --base", 2)
+
+
+def toplevel(cwd):
+    return gout(["rev-parse", "--show-toplevel"], cwd)
+
+
+def home_of(top):
+    """The home of this folder: the folder itself, or the home of a request worktree."""
+    if os.path.isfile(os.path.join(top, ".factory", "REQUEST")):
+        h = read(os.path.join(top, ".factory", "HOME")).strip()
+        if h and os.path.isdir(os.path.join(h, ".factory")):
+            return os.path.realpath(h)
+    return os.path.realpath(top)
+
+
+def wt_items(home):
+    if not shutil.which("wt"):
+        die("wt (Worktrunk) is not installed. Install it yourself: brew install worktrunk")
+    rc, out, err = run(["wt", "-C", home, "list", "--format=json"])
+    if rc != 0:
+        die("wt list failed: %s" % (err or out))
+    try:
+        data = json.loads(out)
+    except ValueError:
+        die("wt list gave no JSON.")
+    items = []
+    for it in data.get("items", []):
+        b = it.get("branch")
+        p = (it.get("worktree") or {}).get("path")
+        if b and p:
+            items.append((b, p))
+    return items
+
+
+def wt_path(home, branch):
+    for b, p in wt_items(home):
+        if b == branch and os.path.isdir(p):
+            return os.path.realpath(p)
+    return ""
+
+
+def next_task_number(home, req):
+    """The next free task number of REQ: one more than the highest T-REQ-<n> in the live folders and the archive."""
+    hi = 0
+    pat = re.compile(r"^T-%s-(\d+)\.md$" % re.escape(req))
+    roots = [os.path.join(home, ".factory", d) for d in ("approved", "tasks")]
+    hist = os.path.join(home, ".factory", "history", req)
+    if os.path.isdir(hist):
+        for dp, _, fns in os.walk(hist):
+            roots.append(dp)
+    for d in roots:
+        if not os.path.isdir(d):
+            continue
+        for n in os.listdir(d):
+            m = pat.match(n)
+            if m:
+                hi = max(hi, int(m.group(1)))
+    return hi + 1
+
+
+def cycle_of(text):
+    c = rq(text, "cycle")
+    return int(c) if c.isdigit() and int(c) >= 1 else 1
+
+
+def approvals(wt, reqfile_text, req):
+    """Task IDs with an APPROVE note on a commit of this cycle (request_base or base_sha .. HEAD)."""
+    rb = rq(reqfile_text, "request_base") or rq(reqfile_text, "base_sha")
+    if rb and git(["merge-base", "--is-ancestor", rb, "HEAD"], wt)[0] == 0:
+        revs = gout(["rev-list", "HEAD", "^" + rb], wt).split()
+    else:
+        revs = gout(["rev-list", "--max-count=2000", "HEAD"], wt).split()
+    notes = {}
+    for line in gout(["notes", "--ref=factory", "list"], wt).splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            notes[parts[1]] = parts[0]
+    done = set()
+    for c in revs:
+        blob = notes.get(c)
+        if not blob:
+            continue
+        note = gout(["cat-file", "-p", blob], wt)
+        if not re.search(r"(?m)^Verdict: APPROVE", note):
+            continue
+        m = re.search(r"Task:\s*([A-Za-z0-9_-]+)", note)
+        if not m:
+            continue
+        tk = m.group(1)
+        if not (task_of(tk, req) or not re.match(r"^T-.*-[0-9]+$", tk)):
+            continue
+        m = re.search(r"(?m)^SHA:\s*([0-9a-f]+)", note)
+        if m and not c.startswith(m.group(1)):
+            continue
+        if re.search(r"(?m)^verify=1$", reqfile_text):
+            prc = run([os.path.join(KIT_BIN, "factory-python"), os.path.join(KIT_BIN, "factory-state"), "proof", c],
+                      cwd=wt)[0]
+            if prc == 1:
+                continue
+        done.add(tk)
+    return done
+
+
+def approved_tasks(home, req):
+    ad = os.path.join(home, ".factory", "approved")
+    ids = []
+    if os.path.isdir(ad):
+        for n in sorted(os.listdir(ad)):
+            if not n.endswith(".md") or n.startswith("BRC-"):
+                continue
+            tid = n[:-3]
+            if task_of(tid, req):
+                ids.append(tid)
+                continue
+            spec = factory_constants.SPEC_FIELD_RE.search( read(os.path.join(ad, n)))
+            if spec and spec.group(1) == "SPEC-%s" % req and not re.match(r"^T-[a-z0-9-]+-[0-9]+$", tid):
+                ids.append(tid)
+    return ids
+
+
+def draft_tasks(home, req):
+    td = os.path.join(home, ".factory", "tasks")
+    out = []
+    if os.path.isdir(td):
+        for n in sorted(os.listdir(td)):
+            if n.endswith(".md") and task_of(n[:-3], req):
+                out.append(n[:-3])
+    return out
+
+
+def remote_state(wt, reqfile_text, branch):
+    """(code, detail). code: PUSHED (the remote branch is HEAD), BEHIND (local HEAD is behind the remote
+    branch: the remote has commits that the local branch does not have), or NOT_PUSHED."""
+    remote = rq(reqfile_text, "remote")
+    if not remote:
+        return "NOT_PUSHED", "the request file has no remote"
+    rc, out, _ = git(["ls-remote", remote, "refs/heads/" + branch], wt)
+    if rc != 0:
+        ref = "refs/remotes/%s/%s" % (remote, branch)
+        r = gout(["rev-parse", "-q", "--verify", ref], wt)
+        if not r:
+            return "NOT_PUSHED", "the remote %s is not reachable and %s is not known" % (remote, ref)
+    else:
+        r = out.split()[0] if out.split() else ""
+        if not r:
+            return "NOT_PUSHED", "%s has no branch %s" % (remote, branch)
+    head = gout(["rev-parse", "HEAD"], wt)
+    if r == head:
+        return "PUSHED", "HEAD is on %s/%s" % (remote, branch)
+    if git(["cat-file", "-e", r + "^{commit}"], wt)[0] == 0 and \
+            git(["merge-base", "--is-ancestor", head, r], wt)[0] == 0:
+        return "BEHIND", "local HEAD %s is behind %s/%s (%s)" % (head[:12], remote, branch, r[:12])
+    return "NOT_PUSHED", "HEAD %s is not on %s/%s (%s)" % (head[:12], remote, branch, r[:12])
+
+
+def cherry_all_in(cwd, base, head):
+    """True when git cherry finds at least one commit and every patch of HEAD is already in BASE."""
+    rc, out, _ = git(["cherry", base, head], cwd)
+    lines = [l for l in out.splitlines() if l.strip()] if rc == 0 else []
+    return bool(lines) and all(l.startswith("-") for l in lines)
+
+
+def merged_into(cwd, head, base):
+    """True when the commits of HEAD are in BASE: a merge commit, a rebase or cherry-pick merge, or a squash merge."""
+    if git(["merge-base", "--is-ancestor", head, base], cwd)[0] == 0:
+        return True
+    # Rebase or cherry-pick merge: each commit of the branch has an equivalent patch in BASE.
+    if cherry_all_in(cwd, base, head):
+        return True
+    # Squash merge: the whole branch diff as one commit. If BASE has that patch, the branch is merged.
+    mb = gout(["merge-base", base, head], cwd)
+    if not mb:
+        return False
+    tree = gout(["rev-parse", head + "^{tree}"], cwd)
+    if not tree:
+        return False
+    if mb == head:
+        return False
+    if tree == gout(["rev-parse", mb + "^{tree}"], cwd):
+        return False
+    env = dict(os.environ, GIT_AUTHOR_NAME="factory", GIT_AUTHOR_EMAIL="factory@local",
+               GIT_COMMITTER_NAME="factory", GIT_COMMITTER_EMAIL="factory@local")
+    rc, squash, _ = ((lambda p: (p.returncode, p.stdout, p.stderr))(factory_git.run_git(["commit-tree", tree, "-p", mb, "-m", "_"], cwd=cwd, extra_env={k: v for k, v in env.items() if k.startswith("GIT_AUTHOR_") or k.startswith("GIT_COMMITTER_")})))
+    if rc != 0 or not squash:
+        return False
+    return cherry_all_in(cwd, base, squash)
+
+
+def merged_state(home, wt, reqfile_text):
+    head = gout(["rev-parse", "HEAD"], wt)
+    base_sha = rq(reqfile_text, "base_sha")
+    if head and head == base_sha:
+        return False
+    names = []
+    d = gout(["config", "--get", "factory.defaultBranch"], home)
+    if d:
+        names.append(d)
+    up = rq(reqfile_text, "upstream")
+    if up:
+        names.append(up)
+    seen = set()
+    for n in names:
+        b = gout(["rev-parse", "-q", "--verify", n + "^{commit}"], home)
+        if b and b not in seen:
+            seen.add(b)
+            if merged_into(home, head, b):
+                return True
+    return False
+
+
+def state_of(home, req):
+    """dict with state, reason and facts for the branch factory/REQ."""
+    branch = "factory/" + req
+    rf = os.path.join(home, ".factory", "requests", req)
+    st = {"request": req, "branch": branch, "state": "", "reason": "", "cycle": 1, "head": "", "worktree": "",
+          "request_base": "", "open": [], "label": "",
+          "next_task": 1}
+    if not os.path.isfile(rf):
+        if git(["show-ref", "--verify", "--quiet", "refs/heads/" + branch], home)[0] == 0:
+            st.update(state="NO_REQUEST", reason="branch %s has no request file" % branch)
+        else:
+            st.update(state="NO_REQUEST", reason="no request %s and no branch %s" % (req, branch))
+        return st
+    text = read(rf)
+    st["cycle"] = cycle_of(text)
+    st["request_base"] = rq(text, "request_base")
+    st["label"] = rq(text, "cycle_label")
+    st["next_task"] = next_task_number(home, req)
+    wt = wt_path(home, branch)
+    if not wt:
+        st.update(state="NO_REQUEST", reason="%s has no worktree (wt list)" % branch)
+        return st
+    st["worktree"] = wt
+    cur = gout(["symbolic-ref", "--quiet", "--short", "HEAD"], wt)
+    st["head"] = gout(["rev-parse", "HEAD"], wt)
+    if cur != branch:
+        st.update(state="BUSY", reason="%s is on '%s', not %s" % (wt, cur, branch))
+        return st
+    if merged_state(home, wt, text):
+        st.update(state="MERGED", reason="%s is merged into the main branch. Start a new request from the main branch "
+                                        "(factory-run --start)." % branch)
+        return st
+    lock = os.path.join(home, ".factory", "locks", req)
+    if os.path.isfile(lock) or os.path.isfile(os.path.join(wt, ".factory", "ACTIVE")):
+        st.update(state="BUSY", reason="a subagent works in %s. Wait, then run factory-run --release %s." % (wt, req))
+        return st
+    dirty = gout(["status", "--porcelain"], wt)
+    if dirty or os.path.exists(os.path.join(wt, ".git")) and gout(["rev-parse", "-q", "--verify", "MERGE_HEAD"], wt):
+        st.update(state="BUSY", reason="%s has changes that are not committed, or a merge in progress. Commit or "
+                                      "resolve them first. Nothing is changed." % wt)
+        return st
+    ids = approved_tasks(home, req)
+    drafts = [t for t in draft_tasks(home, req) if t not in ids]
+    done = approvals(wt, text, req)
+    open_ids = [t for t in ids if t not in done]
+    st["open"] = open_ids + drafts
+    started = bool(ids or drafts or rq(text, "spec"))
+    if open_ids or drafts:
+        st.update(state="ACTIVE", reason="the current cycle %d has tasks that are not done: %s"
+                  % (st["cycle"], " ".join(st["open"])))
+        return st
+    if not started:
+        if st["cycle"] > 1:
+            st.update(state="ACTIVE", reason="cycle %d started at %s and has no approved task yet"
+                      % (st["cycle"], st["request_base"][:12]))
+            return st
+        st.update(state="ACTIVE", reason="request %s has no approved task yet" % req)
+        return st
+    pushed, detail = remote_state(wt, text, branch)
+    if pushed == "BEHIND":
+        st.update(state="BEHIND_REMOTE", reason="all tasks are done, but %s. Update the local branch first "
+                  "(fetch and fast-forward factory/%s to the remote branch). Nothing is changed." % (detail, req))
+        return st
+    if pushed != "PUSHED":
+        st.update(state="NOT_PUSHED", reason="all tasks are done, but %s. Ship it first (factory-ship %s), or push it."
+                  % (detail, req))
+        return st
+    st.update(state="READY", reason="cycle %d is complete and pushed (%s). A new request can start on %s at %s."
+              % (st["cycle"], detail, branch, st["head"][:12]))
+    return st
+
+
+def print_state(st):
+    print("continue: %s state %s cycle %d head %s" % (st["branch"], st["state"], st["cycle"], st["head"][:12] or "-"))
+    print("continue: %s" % st["reason"])
+    if st["state"] == "READY":
+        print("continue: new request on %s: request name %s, spec SPEC-%s, task IDs T-%s-%d and up (next_task %d)"
+              % (st["branch"], st["request"], st["request"], st["request"], st["next_task"], st["next_task"]))
+        print("continue: start it with: factory-continue %s [--label NAME]" % st["request"])
+        print("continue: a new request on this unmerged factory branch is allowed and is not scope creep.")
+    elif st["request_base"]:
+        print("continue: request base of cycle %d: %s (spec SPEC-%s, next task ID T-%s-%d)"
+              % (st["cycle"], st["request_base"][:12], st["request"], st["request"], st["next_task"]))
+
+
+def next_free_dir(path):
+    if not os.path.exists(path):
+        return path
+    i = 2
+    while os.path.exists("%s.%d" % (path, i)):
+        i += 1
+    return "%s.%d" % (path, i)
+
+
+def copy_into(src, dst):
+    if os.path.isdir(src) and not os.path.islink(src):
+        shutil.copytree(src, dst, symlinks=True)
+    elif os.path.lexists(src):
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def task_of(tid, req):
+    """True when tid is a task ID of REQ: exactly T-<req>-<digits>. T-feat-x-1 is not a task of feat."""
+    return re.match(r"^T-%s-[0-9]+$" % re.escape(req), tid) is not None
+
+
+# Suffixes that the factory writes after "<request>-" (docs, review files, raw reviewer files).
+REQ_SUFFIX_RE = r"(understanding|summary|candidates|mr|(kept|dropped|score)-[0-9]+|" \
+    r"(rules-a|rules-b|bugs|history|score)-[0-9]+)"
+
+
+def belongs(name, req, folder=""):
+    """True when the file or folder NAME in FOLDER belongs to request REQ. Exact names only, so that a
+    request feat-x (or feat-x-understanding.md) never belongs to the request feat."""
+    stem = name[:-3] if name.endswith(".md") else name
+    q = re.escape(req)
+    if folder == "specs":
+        return name.endswith(".md") and stem == "SPEC-" + req
+    if folder == "handoff":
+        return task_of(stem, req)
+    if folder == "runs":
+        return name.endswith(".md") and stem == req
+    if folder in ("docs", "review"):
+        return stem == req or re.match(r"^%s-%s$" % (q, REQ_SUFFIX_RE), stem) is not None
+    return stem == req or stem == "SPEC-" + req or task_of(stem, req) or \
+        re.match(r"^%s-%s$" % (q, REQ_SUFFIX_RE), stem) is not None
+
+
+def do_continue(home, req, label, check_only):
+    st = state_of(home, req)
+    if st["state"] != "READY":
+        print_state(st)
+        die("REFUSED: %s is %s. Nothing changed." % (st["branch"], st["state"]))
+    rc, out, err = run([os.path.join(KIT_BIN, "factory-python"), os.path.join(KIT_BIN, "factory-parallel"), "check", req,
+                        "--home", home, "--caller", str(os.getppid())])
+    if rc != 0:
+        die("REFUSED: %s" % (err or out))
+    fd = os.path.join(home, ".factory")
+    rf = os.path.join(fd, "requests", req)
+    text = read(rf)
+    cyc = st["cycle"]
+    wt = st["worktree"]
+    head = st["head"]
+    arch = next_free_dir(os.path.join(fd, "history", req, "cycle-%d" % cyc))
+    newcyc = cyc + 1
+    print("continue: plan: archive cycle %d of %s to %s" % (cyc, st["branch"], os.path.relpath(arch, home)))
+    print("continue: plan: request base of cycle %d: %s" % (newcyc, head))
+    nt = next_task_number(home, req)
+    print("continue: plan: spec SPEC-%s, first task ID T-%s-%d (the task numbers continue after the prior cycles)"
+          % (req, req, nt))
+    if check_only:
+        print("continue: --check: nothing changed.")
+        return 0
+    # 1. Archive the prior cycle (copies; the live files move or reset below).
+    os.makedirs(arch)
+    copy_into(rf, os.path.join(arch, "request"))
+    for d in ("approved", "specs", "tasks", "runs", "docs", "review", "handoff"):
+        src = os.path.join(fd, d)
+        if not os.path.isdir(src):
+            continue
+        names = [n for n in sorted(os.listdir(src)) if belongs(n, req, d)]
+        if d == "approved":
+            ids = set(approved_tasks(home, req))
+            names = [n for n in sorted(os.listdir(src)) if n.endswith(".md") and n[:-3] in ids]
+        if names:
+            os.makedirs(os.path.join(arch, "home", d))
+            for n in names:
+                copy_into(os.path.join(src, n), os.path.join(arch, "home", d, n))
+    for n in ("runs.md",):
+        if os.path.isfile(os.path.join(fd, n)):
+            os.makedirs(os.path.join(arch, "home"), exist_ok=True)
+            copy_into(os.path.join(fd, n), os.path.join(arch, "home", n))
+    wfd = os.path.join(wt, ".factory")
+    for d in ("gate", "checks", "handoff", "review", "load"):
+        if os.path.isdir(os.path.join(wfd, d)):
+            os.makedirs(os.path.join(arch, "worktree"), exist_ok=True)
+            copy_into(os.path.join(wfd, d), os.path.join(arch, "worktree", d))
+    for n in ("REQUEST", "TASK", "TASK_START", "UNDERSTANDING.md"):
+        if os.path.isfile(os.path.join(wfd, n)):
+            os.makedirs(os.path.join(arch, "worktree"), exist_ok=True)
+            copy_into(os.path.join(wfd, n), os.path.join(arch, "worktree", n))
+    with factory_lock.safe_open_write(os.path.join(arch, "CYCLE"), "w", encoding="utf-8", root=home) as f:
+        f.write("request=%s\nbranch=%s\ncycle=%d\nhead=%s\narchived=%s\n" % (
+            req, st["branch"], cyc, head, time.strftime("%Y-%m-%d %H:%M %Z")))
+    # 2. Move the prior cycle files of this request out of the live folders (they are in the archive).
+    moved = 0
+    ids = set(approved_tasks(home, req))
+    for d in ("approved", "specs", "tasks", "docs", "handoff"):
+        src = os.path.join(fd, d)
+        if not os.path.isdir(src):
+            continue
+        for n in sorted(os.listdir(src)):
+            if d == "approved":
+                hit = n.endswith(".md") and n[:-3] in ids
+            elif d == "tasks":
+                hit = n.endswith(".md") and (n[:-3] in ids or task_of(n[:-3], req))
+            else:
+                hit = belongs(n, req, d)
+            if hit:
+                os.remove(os.path.join(src, n)) if os.path.isfile(os.path.join(src, n)) else shutil.rmtree(os.path.join(src, n))
+                moved += 1
+    # 3. The new request file: identity keys stay, cycle keys go, request_base and cycle are new.
+    keep = [l for l in text.splitlines() if l.strip() and not CYCLE_KEY_RE.match(l) and
+            not re.match(r"^(cycle|request_base|continued_from)=", l)]
+    keep += ["cycle=%d" % newcyc, "request_base=%s" % head, "continued_from=cycle-%d" % cyc,
+             "cycle_started=%s" % time.strftime("%Y-%m-%d %H:%M %Z")]
+    if label:
+        keep.append("cycle_label=%s" % label)
+    tmp = rf + ".continue.%d" % os.getpid()
+    with factory_lock.safe_open_write(tmp, "w", encoding="utf-8", root=home) as f:
+        f.write("\n".join(keep) + "\n")
+    os.replace(tmp, rf)
+    # 4. Reset the cycle outputs in the worktree: gate results, task markers, handoffs, copies.
+    for d in ("gate", "checks", "handoff", "load"):
+        p = os.path.join(wfd, d)
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+    for n in ("TASK", "TASK_START", "UNDERSTANDING.md"):
+        p = os.path.join(wfd, n)
+        if os.path.lexists(p):
+            os.remove(p)
+    env = dict(os.environ, FACTORY_HOME=home, FACTORY_REQ=req)
+    run([os.path.join(KIT_BIN, "factory-init"), wt], env=env)
+    # factory-log row (the decision log). A failure of the log does not undo the cycle.
+    run([os.path.join(KIT_BIN, "factory-log"), req, "other",
+         "continue: new request cycle %d on factory/%s at %s" % (newcyc, req, head[:12]),
+         "the prior cycle %d is complete and pushed; its state is in .factory/history/%s/" % (cyc, req),
+         "request_base=%s cycle=%d" % (head[:12], newcyc),
+         "the new request works on the same unmerged branch; this is not scope creep"], cwd=home)
+    print("factory-continue: new request cycle %d started on factory/%s at %s (request base)." % (newcyc, req, head[:12]))
+    print("factory-continue: cycle %d is archived in %s (%d live file(s) of the prior cycle moved there)."
+          % (cyc, os.path.relpath(arch, home), moved))
+    print("factory-continue: the prior gate full pass does not count for the new request: factory-gate full runs again "
+          "after the new tasks.")
+    print("factory-continue: spec SPEC-%s, first task ID T-%s-%d (request name %s)." % (req, req, nt, req))
+    print("factory-continue: all commits of factory/%s stay. Scope checks compare with the request base %s, so the "
+          "prior commits are not scope creep." % (req, head[:12]))
+    print("factory-continue: do not run factory-run --start %s for this cycle: the branch and its worktree exist." % req)
+    return 0
+
+
+def scope_base():
+    top = toplevel(os.getcwd())
+    if not top:
+        die("not in a git work tree.")
+    br = gout(["symbolic-ref", "--quiet", "--short", "HEAD"], top)
+    rb = ""
+    if br.startswith("factory/"):
+        home = home_of(top)
+        rb = rq(read(os.path.join(home, ".factory", "requests", br[len("factory/"):])), "request_base")
+    if rb and git(["merge-base", "--is-ancestor", rb, "HEAD"], top)[0] == 0:
+        print(rb)
+        return 0
+    if rb:
+        sys.stderr.write("factory-continue: WARN: request_base %s is not an ancestor of HEAD (a rebase or a reset?). "
+                         "The base branch is used instead.\n" % rb[:12])
+    base = read(os.path.join(top, ".factory", "BASE")).strip() or gout(["config", "--get", "factory.defaultBranch"], top)
+    mb = gout(["merge-base", base, "HEAD"], top) if base else ""
+    if not mb:
+        die("no base commit.")
+    print(mb)
+    return 0
+
+
+def main(argv):
+    status = check = base = False
+    label = ""
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--status":
+            status = True
+        elif a == "--check":
+            check = True
+        elif a == "--base":
+            base = True
+        elif a == "--label":
+            i += 1
+            label = argv[i] if i < len(argv) else ""
+            if not LABEL_RE.match(label):
+                die("--label needs a name (letters, digits, . _ -; 60 characters or fewer).", 2)
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        elif a.startswith("-"):
+            usage()
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) > 1:
+        usage()
+    if base:
+        if pos or status or check or label:
+            usage()
+        return scope_base()
+    top = toplevel(os.getcwd())
+    if not top:
+        die("not in a git work tree.")
+    if not gout(["config", "--get", "factory.main"], top):
+        die("the factory is not on for this repo. Run factory-init in the main worktree.")
+    home = home_of(top)
+    req = pos[0] if pos else ""
+    if req.startswith("factory/"):
+        req = req[len("factory/"):]
+    if req and req in ("main", "master", gout(["config", "--get", "factory.defaultBranch"], home)):
+        die("REFUSED: %s is the main branch. A new request on the main branch starts a new branch: factory-run --start."
+            % req)
+    if req and not REQ_RE.match(req):
+        die("bad request name '%s' (a-z, 0-9, -; 40 characters or fewer)." % req, 2)
+    if status:
+        if label or check:
+            usage()
+        reqs = [req] if req else sorted(
+            n for n in (os.listdir(os.path.join(home, ".factory", "requests"))
+                        if os.path.isdir(os.path.join(home, ".factory", "requests")) else [])
+            if REQ_RE.match(n) and os.path.isfile(os.path.join(home, ".factory", "requests", n)))
+        if not reqs:
+            print("continue: no factory request in %s." % home)
+            return 0
+        for r in reqs:
+            print_state(state_of(home, r))
+        return 0
+    if not req:
+        usage()
+    return do_continue(home, req, label, check)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

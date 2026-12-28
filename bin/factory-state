@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-state: the code state and the result records of the checks (version 4.5).
+
+Dec 15, 2026 (t238u, t240u): no verification action runs more than once on the same code state. A check that
+passed on a code state is not run again on that same state: the helper prints "reused PASS from <time>, state <hash>"
+and prints the WARN lines of the first run again. Any change of an input gives a new state, and the check runs again.
+A FAIL is never reused. Python 3.14 or newer, standard library only. It installs nothing and changes no repo file.
+
+The state (the fingerprint) is strict and covers the whole work tree (decision 1):
+  tree     the git tree of the work tree: tracked, staged, unstaged and untracked files that git does not ignore
+           (a temporary index; the real index does not change). In the pre-commit hook also the index tree, when it
+           is not the same as the work tree.
+  factory  every input file of .factory/ (outputs such as gate/, checks/, verify/, load/ and the handoff files are not
+           inputs), and the trusted keys of the request file and the security baseline in the home.
+  ignored  path, size and time of each file that git ignores, except dependency and cache folders
+           (node_modules, .venv, venv, target, build, dist, caches of the tools).
+  tools    path, size and time of each known tool (ruff, mypy, pytest, node, cargo, semgrep and more), and the list of
+           the installed Python and node packages.
+  env      the FACTORY_* variables that change a result, and the system name.
+  kit      the hash of the kit helpers.
+  hist     (kind hist only) HEAD, .factory/BASE, .factory/TASK_START, the merge base, a merge in progress, the branch.
+
+The records: the home .factory/verify/<request>.tsv (a request worktree; the pointer in the git common folder), else
+.factory/verify/local.tsv. Each line is chained with HMAC-SHA256 and a random key (.factory/verify/<name>.key). A
+broken chain is not used: the helper says so and the checks run again. Only the kit helpers write records; the
+agents are denied "factory-state record", "commit", "key" and the folder .factory/verify/.
+
+Reuse needs: the same check ID, the same state, the same parameters, a valid chain, the last record of that check
+and state is a PASS, and the age is 8 hours or less (2 hours for osv-scanner and grype; decision 2). Never reused:
+a FAIL, a result with a NETWORK BLOCKED, a missing tool or an ASK USER line, a random property seed, and every
+run with FACTORY_FRESH=1. FACTORY_VERIFY_TTL can only make the age limit shorter.
+
+Usage (in the repo or a worktree of it):
+  factory-state fp [--kind tree|hist] [--json]    print the state hash (and its parts with --json)
+  factory-state save FILE                          write the states of both kinds to FILE (the helpers use it)
+  factory-state check ID [--kind K] [--param P] [--fp-file FILE]
+                                                   exit 0 and print the reuse lines, or exit 1 (run the check)
+  factory-state commit FILE PENDING                INTERNAL (the helpers): record the results in PENDING when the
+                                                   state is still the state in FILE (else nothing is recorded)
+  factory-state proof SHA                          the proof of a task APPROVE. Exit 0: a factory-gate fast (or full)
+                                                   PASS and a factory-checks PASS exist for SHA on a clean tree; exit 1:
+                                                   not proven; exit 3: a request from before this version (only a WARN)
+  factory-state proof --final SHA                  the proof of the final gate of a request (all tasks are done). Exit 0:
+                                                   a factory-gate full PASS and a factory-checks PASS exist for SHA on a
+                                                   clean tree; exit 1 and exit 3 as above
+  factory-state report [--task T]                  fresh runs, reused results and states of each check
+  factory-state tree                               print the tree id of the work tree
+Exit: 0 OK or reuse, 1 no reuse or not proven, 2 usage, 3 old request.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-state: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n" % _sys.version_info[:2])
+    _sys.exit(2)
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "4.5"
+TTL_MAX = 8 * 3600
+TTL_SHORT = {"security.osv-scanner": 2 * 3600, "security.grype": 2 * 3600}
+NO_REUSE_RE = re.compile(r"NETWORK BLOCKED|is not installed|not installed\b|ASK (?:USER|B[R]IAN)|ui: MISSING|required tool", re.I)
+# Outputs of the factory in .factory/: not inputs of a check (a check writes them, or an agent writes them after a check).
+FACTORY_OUT = {"gate", "checks", "verify", "load", "events", "review", "handoff", "issues", "feedback", "stories", "docs",
+               "wayfinder", "questionnaires", "locks", "decisions", "later.db", "later.db-journal", "ACTIVE", "runs.md",
+               "security-findings.log", "config-fixes.tsv", "config-fixes.tsv.tmp", "spin", "walkthrough-cache", "__pycache__",
+               "claims", "runs", "backup", "layout"}  # version 4.5 (t264u): parallel requests (home only)
+# Ignored folders that are dependencies or caches. Their content is covered by the lock files (in the tree) and by the
+# package lists of "tools". Everything else that git ignores is in the state.
+IGNORED_SKIP = {"node_modules", ".venv", "venv", "target", "build", "dist", ".gradle", ".tox", "__pycache__",
+                ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".cache", ".next", ".nuxt", ".turbo",
+                ".parcel-cache", ".factory", ".git", ".idea", ".vscode", ".DS_Store", ".coverage", "coverage", "htmlcov",
+                ".nyc_output", ".pyright", ".eslintcache", ".complexipy_cache", ".stryker-tmp", "mutants.out", ".mutmut-cache"}
+TOOLS = ("python3", "python", "uv", "poetry", "pip", "ruff", "mypy", "pyright", "pytest", "black", "vulture", "deadcode",
+         "lint-imports", "bandit", "mutmut", "node", "npm", "npx", "pnpm", "yarn", "bun", "eslint", "tsc", "prettier",
+         "biome", "knip", "depcruise", "vitest", "jest", "stryker", "cargo", "rustc", "cargo-nextest", "cargo-deny",
+         "cargo-mutants", "go", "gofmt", "golangci-lint", "staticcheck", "go-arch-lint", "java", "gradle", "mvn",
+         "helm", "kubeconform", "kube-linter", "conftest", "hadolint", "trivy", "semgrep", "gitleaks", "grype",
+         "osv-scanner", "bombadil", "just", "git", "oasdiff", "buf", "graphql-inspector", "squawk", "atlas", "k6",
+         "locust", "vegeta", "make", "cmake")
+ENV_SKIP = {"FACTORY_FRESH", "FACTORY_GATE_VERBOSE", "FACTORY_GATE_TAIL", "FACTORY_VERIFY_TTL", "FACTORY_HOOK",
+            "FACTORY_STATE_FILE", "FACTORY_HOME", "FACTORY_REQ", "FACTORY_TASK", "FACTORY_TASK_BASE", "FACTORY_KIT",
+            "FACTORY_INTEGRITY_CHILD", "FACTORY_GATE_PENDING", "FACTORY_GATE_FULL_BY_USER", "FACTORY_PROOF",
+            # version 4.5 (t264u): the lock markers and waits of parallel requests change no result
+            "FACTORY_LOCKED_SYNC", "FACTORY_LOCKED_SHIP", "FACTORY_LOAD_LOCK_WAIT"}
+KIT_BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, KIT_BIN)
+import factory_lock  # noqa: E402  (version 4.5, t264u: the shared lock helper of the kit)
+import factory_diff_classify  # noqa: E402  (version 4.7: diff-aware smart gate classifier)
+import factory_git  # noqa: E402
+FIELDS = ("v", "epoch", "time", "req", "task", "role", "id", "kind", "fp", "head", "clean", "params", "status", "warns", "log")
+
+
+def git(args, cwd=None, env=None):
+    p = factory_git.run_git(args, cwd=cwd, base_env=env, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def read(path, mode="r"):
+    try:
+        with open(path, mode) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def sha(data):
+    if isinstance(data, str):
+        data = data.encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def top():
+    rc, t = git(["rev-parse", "--show-toplevel"])
+    return t if rc == 0 and t else None
+
+
+def work_tree_id():
+    """The tree of the work tree (tracked, staged, unstaged, untracked and not ignored), with a temporary index."""
+    _, idx = git(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+    d = tempfile.mkdtemp(prefix="factory-state-")
+    try:
+        tmp = os.path.join(d, "index")
+        if idx and os.path.isfile(idx):
+            shutil.copyfile(idx, tmp)
+        env = dict(os.environ, GIT_INDEX_FILE=tmp)
+        rc, _ = git(["add", "-A", "."], env=env)
+        if rc != 0:
+            return None
+        rc, t = git(["write-tree"], env=env)
+        return t if rc == 0 else None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def home_and_req():
+    """(home, request) for a request worktree (the trusted pointer in the git common folder), else (None, None)."""
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if not br.startswith("factory/"):
+        return None, None
+    req = br[len("factory/"):]
+    _, cdir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    ptr = os.path.join(cdir, "factory-homes", req) if cdir else ""
+    # CIC-10: a symlinked factory-homes folder or pointer is never read.
+    if ptr and (os.path.islink(os.path.join(cdir, "factory-homes")) or os.path.islink(ptr)):
+        ptr = ""
+    h = (read(ptr) or "").strip().split("\n")[0].strip() if ptr and os.path.isfile(ptr) else ""
+    if h and os.path.isdir(os.path.join(h, ".factory")):
+        return h, req
+    return None, None
+
+
+def stat_id(path):
+    try:
+        st = os.stat(path)
+        return "%s:%d:%d" % (os.path.realpath(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return "-"
+
+
+def tool_ids(root):
+    out = []
+    # Git puts its own folder (GIT_EXEC_PATH) first in PATH when it runs a hook. It is not a tool of the project, so it
+    # is not part of the state (else the pre-commit hook never reuses a result).
+    gx = os.environ.get("GIT_EXEC_PATH", "")
+    path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                           if not gx or os.path.realpath(d or ".") != os.path.realpath(gx))
+    for n in TOOLS:
+        c = []
+        for d in (".venv/bin", "venv/bin", "node_modules/.bin"):
+            p = os.path.join(root, d, n)
+            if os.path.exists(p):
+                c.append(stat_id(p))
+        w = shutil.which(n, path=path)
+        if w:
+            c.append(stat_id(w))
+        if c:
+            out.append("%s=%s" % (n, ",".join(c)))
+    for w in ("gradlew", "mvnw"):
+        p = os.path.join(root, w)
+        if os.path.exists(p):
+            out.append("%s=%s" % (w, stat_id(p)))
+    return out
+
+
+def package_lists(root):
+    """The names (with versions) of the installed Python packages of the project venv and of python3, and the node lock."""
+    names = []
+    dirs = []
+    for v in (".venv", "venv"):
+        for lib in ("lib", "Lib"):
+            base = os.path.join(root, v, lib)
+            if os.path.isdir(base):
+                for e in sorted(os.listdir(base)):
+                    sp = os.path.join(base, e, "site-packages")
+                    dirs.append(sp if os.path.isdir(sp) else os.path.join(base, "site-packages"))
+    py = shutil.which("python3")
+    if py:
+        p = subprocess.run([py, "-c", "import site,sys; print('\\n'.join(site.getsitepackages() + [site.getusersitepackages()]))"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+        dirs += [l for l in p.stdout.splitlines() if l.strip()]
+    for d in sorted(set(dirs)):
+        try:
+            names += sorted("%s/%s" % (d, e) for e in os.listdir(d) if e.endswith((".dist-info", ".egg-info", ".egg-link", ".pth")))
+        except OSError:
+            pass
+    nl = os.path.join(root, "node_modules", ".package-lock.json")
+    names.append("node:" + (sha(read(nl, "rb") or b"") if os.path.isfile(nl) else "-"))
+    return sha("\n".join(names))
+
+
+def ignored_listing(root):
+    rc, out = git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], cwd=root)
+    rows, n = [], 0
+    for e in (out.split("\0") if out else []):
+        if not e:
+            continue
+        parts = e.rstrip("/").split("/")
+        if any(p in IGNORED_SKIP for p in parts):
+            continue
+        p = os.path.join(root, e)
+        if e.endswith("/") and os.path.isdir(p):
+            for dp, dn, fn in os.walk(p):
+                dn[:] = sorted(x for x in dn if x not in IGNORED_SKIP)
+                for f in sorted(fn):
+                    if f in IGNORED_SKIP:
+                        continue
+                    n += 1
+                    if n > 20000:
+                        rows.append("capped")
+                        return sha("\n".join(rows))
+                    fp = os.path.join(dp, f)
+                    rows.append("%s:%s" % (os.path.relpath(fp, root), stat_id(fp).split(":", 1)[-1]))
+        else:
+            n += 1
+            rows.append("%s:%s" % (e, stat_id(p).split(":", 1)[-1]))
+    return sha("\n".join(sorted(rows)))
+
+
+def factory_inputs(root):
+    base = os.path.join(root, ".factory")
+    rows = []
+    if os.path.isdir(base):
+        for dp, dn, fn in os.walk(base):
+            rel = os.path.relpath(dp, base)
+            if rel != "." and rel.split(os.sep)[0] in FACTORY_OUT:
+                dn[:] = []
+                continue
+            dn[:] = sorted(x for x in dn if not (rel == "." and x in FACTORY_OUT))
+            for f in sorted(fn):
+                if rel == "." and f in FACTORY_OUT:
+                    continue
+                if f.endswith((".log", ".tmp", ".lock")):
+                    continue
+                rows.append("%s:%s" % (os.path.join(rel, f), sha(read(os.path.join(dp, f), "rb") or b"")))
+    home, req = home_and_req()
+    if home:
+        rq = read(os.path.join(home, ".factory", "requests", req)) or ""
+        keep = [l for l in rq.splitlines() if re.match(r"^(accept_|sizeok_|verifier_shas=|upstream=|split_|allow)", l)]
+        rows.append("request:" + sha("\n".join(sorted(keep))))
+        for f in ("security-findings.md", "required-tools.txt", "protected-paths.txt", "load.txt", "bombadil.txt"):
+            rows.append("home:%s:%s" % (f, sha(read(os.path.join(home, ".factory", f), "rb") or b"")))
+        ad = os.path.join(home, ".factory", "approved")
+        if os.path.isdir(ad) and not os.path.islink(ad) and not os.path.islink(os.path.join(home, ".factory")):
+            for f in sorted(os.listdir(ad)):
+                if f.startswith("CIC-") and f.endswith((".json", ".md", ".request")) and not os.path.islink(os.path.join(ad, f)):
+                    rows.append("home:approved/%s:%s" % (f, sha(read(os.path.join(ad, f), "rb") or b"")))
+    return sha("\n".join(rows))
+
+
+def kit_hash():
+    rows = []
+    for d in (KIT_BIN, os.path.join(os.path.dirname(KIT_BIN), "hooks")):
+        if os.path.isdir(d):
+            for f in sorted(os.listdir(d)):
+                p = os.path.join(d, f)
+                if os.path.isfile(p) and not f.endswith(".pyc"):
+                    rows.append("%s:%s" % (f, sha(read(p, "rb") or b"")))
+    return sha("\n".join(rows))
+
+
+def env_part():
+    v = sorted("%s=%s" % (k, os.environ[k]) for k in os.environ if k.startswith("FACTORY_") and k not in ENV_SKIP)
+    return sha("\n".join(v + ["os=%s %s" % (platform.system(), platform.machine())]))
+
+
+def states():
+    """Both kinds: {'tree': {...}, 'hist': {...}}, each with 'hash' and 'parts', plus 'head' and 'clean'."""
+    root = top()
+    if not root:
+        return None
+    os.chdir(root)
+    wt = work_tree_id() or "-"
+    parts = {"tree": wt}
+    if os.environ.get("FACTORY_HOOK") == "pre-commit":
+        rc, it = git(["write-tree"])
+        if rc == 0 and it != wt:
+            parts["index"] = it
+    parts["factory"] = factory_inputs(root)
+    parts["ignored"] = ignored_listing(root)
+    parts["tools"] = sha("\n".join(tool_ids(root)))
+    parts["packages"] = package_lists(root)
+    parts["env"] = env_part()
+    parts["kit"] = kit_hash()
+    _, head = git(["rev-parse", "-q", "--verify", "HEAD"])
+    _, htree = git(["rev-parse", "-q", "--verify", "HEAD^{tree}"])
+    clean = "1" if (head and htree == wt and "index" not in parts) else "0"
+    hist = dict(parts)
+    base = (read(os.path.join(root, ".factory", "BASE")) or "").strip()
+    _, bsha = git(["rev-parse", "-q", "--verify", (base or "HEAD") + "^{commit}"])
+    ts = (read(os.path.join(root, ".factory", "TASK_START")) or "").strip()
+    _, mb = git(["merge-base", base, "HEAD"]) if base else (1, "")
+    _, mh = git(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+    _, br = git(["rev-parse", "--abbrev-ref", "HEAD"])
+    hist.update({"head": head or "-", "base": bsha or "-", "task_start": ts or "-", "merge_base": mb or "-",
+                 "merge_head": mh or "-", "branch": br or "-"})
+    # Other Git state that factory-integrity reads: leftover factory-reverse branches, the default branch setting,
+    # and the role of the active run (a verify, repro or load run may change acceptance tests).
+    _, rr = git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/factory-reverse/"])
+    _, dbr = git(["config", "--get", "factory.defaultBranch"])
+    role = "-"
+    hm, rq = home_and_req()
+    if hm:
+        lk = (read(os.path.join(hm, ".factory", "locks", rq)) or "").split()
+        role = lk[1] if len(lk) > 1 else "-"
+    hist.update({"reverse_refs": sha(rr or ""), "default_branch": dbr or "-", "run_role": role})
+    h = lambda p: sha(json.dumps(p, sort_keys=True))
+    return {"tree": {"hash": h(parts), "parts": parts}, "hist": {"hash": h(hist), "parts": hist},
+            "head": head or "-", "clean": clean}
+
+
+def store():
+    """(tsv path, key path, request or 'local', legacy flag) or None when no .factory folder exists."""
+    home, req = home_and_req()
+    if home:
+        d = os.path.join(home, ".factory", "verify")
+        rq = read(os.path.join(home, ".factory", "requests", req)) or ""
+        legacy = not re.search(r"(?m)^verify=1$", rq)
+        name = req
+    else:
+        root = top()
+        if not root or not os.path.isdir(os.path.join(root, ".factory")):
+            return None
+        d = os.path.join(root, ".factory", "verify")
+        name, legacy = "local", False
+    os.makedirs(os.path.join(d, "logs"), exist_ok=True)
+    return os.path.join(d, name + ".tsv"), os.path.join(d, name + ".key"), name, legacy
+
+
+def key(path, create=True):
+    k = read(path)
+    if k and re.match(r"^[0-9a-f]{64}$", k.strip()):
+        return k.strip().encode()
+    if not create:
+        return None
+    k = secrets.token_hex(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(k + "\n")
+    return k.encode()
+
+
+def mac(k, prev, fields):
+    return hmac.new(k, (prev + "\t" + "\t".join(fields)).encode(), hashlib.sha256).hexdigest()
+
+
+def load_records(tsv, kpath):
+    """(records, last mac, broken line or 0). Records after a break are not returned."""
+    k = key(kpath, create=False)
+    text = read(tsv) or ""
+    recs, prev = [], "0" * 64
+    if not text:
+        return recs, prev, 0
+    if k is None:
+        return recs, prev, 1
+    for n, line in enumerate(text.splitlines(), 1):
+        cells = line.split("\t")
+        if len(cells) != len(FIELDS) + 2 or cells[-2] != prev or not hmac.compare_digest(cells[-1], mac(k, prev, cells[:-2])):
+            return recs, prev, n
+        recs.append(dict(zip(FIELDS, cells[:-2])))
+        prev = cells[-1]
+    return recs, prev, 0
+
+
+class Lock:
+    """Version 4.5 (Dec 16, 2026, t264u): an flock on <records>.lock (factory_lock.py). Before, the lock was a folder that
+    another process removed after 120 seconds, also when its holder was still running (two writers then broke the HMAC
+    chain), and a crashed holder blocked every writer for 120 seconds. Now the operating system releases the lock when
+    the holder stops, and a running holder is never broken."""
+
+    def __init__(self, path):
+        self.path = path + ".lock"
+        self.lk = None
+
+    def __enter__(self):
+        if os.path.isdir(self.path):
+            try:
+                os.rmdir(self.path)  # an empty lock folder of a 4.5 build before t264u (no data in it)
+            except OSError:
+                pass
+        try:
+            self.lk = factory_lock.FileLock(self.path, timeout=60, what="factory-state record").acquire()
+        except factory_lock.LockTimeout as e:
+            raise SystemExit("factory-state: the record file is locked by a running process for 60 seconds (%s; %s)" % (
+                self.path, e.holder or "holder unknown"))
+        return self
+
+    def __exit__(self, *a):
+        if self.lk:
+            self.lk.release()
+            self.lk = None
+
+
+def context():
+    home, req = home_and_req()
+    task, role = "-", "-"
+    lk = os.path.join(home, ".factory", "locks", req) if home else ""
+    src = lk if lk and os.path.isfile(lk) else os.path.join(top() or ".", ".factory", "ACTIVE")
+    w = (read(src) or "").split()
+    if len(w) >= 2:
+        task, role = w[0], w[1]
+    if os.environ.get("FACTORY_GATE_FULL_BY_USER") == "1":
+        role = "user"
+    clean = lambda v, rx: v if re.match(rx, v) else "-"
+    return clean(task, r"^[A-Za-z0-9-]+$"), clean(role, r"^[a-z-]+$")
+
+
+def append(st, rows):
+    """rows: list of field dicts (without v, prev, mac). Writes under the lock; a broken chain starts a new file."""
+    tsv, kpath, name, _ = st
+    with Lock(tsv):
+        k = key(kpath)
+        recs, prev, broken = load_records(tsv, kpath)
+        if broken:
+            bad = "%s.broken-%d" % (tsv, int(time.time()))
+            if os.path.exists(tsv):
+                os.replace(tsv, bad)
+            sys.stderr.write("factory-state: WARN the record file was broken at line %d; it moved to %s and a new chain "
+                             "starts. No old record is used.\n" % (broken, bad))
+            prev = "0" * 64
+        with factory_lock.safe_open_write(tsv, "a", root=factory_lock.write_root(tsv)) as f:
+            for r in rows:
+                cells = [str(r.get(x, "-")).replace("\t", " ").replace("\n", " ") or "-" for x in FIELDS]
+                cells[0] = "1"
+                m = mac(k, prev, cells)
+                f.write("\t".join(cells + [prev, m]) + "\n")
+                prev = m
+
+
+def ttl_for(cid):
+    t = TTL_SHORT.get(cid, TTL_MAX)
+    try:
+        e = int(os.environ.get("FACTORY_VERIFY_TTL", "0"))
+        if 0 < e < t:
+            t = e
+    except ValueError:
+        pass
+    return t
+
+
+def fmt_time(epoch):
+    return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(int(epoch)))
+
+
+def disabled():
+    return os.environ.get("FACTORY_VERIFY") == "0"
+
+
+def find_reuse(recs, cid, fp, params):
+    last = None
+    for r in recs:
+        if r["id"] == cid and r["fp"] == fp and r["params"] == params and r["status"] in ("PASS", "FAIL", "NOREUSE"):
+            last = r
+    if not last or last["status"] != "PASS":
+        return None, ("the last result on this state is %s" % last["status"]) if last else "no result on this state"
+    age = time.time() - int(last["epoch"])
+    if age > ttl_for(cid):
+        return None, "the PASS is older than the age limit (%d hours)" % (ttl_for(cid) // 3600 or 1)
+    return last, ""
+
+
+def decode_warns(v):
+    if not v or v == "-":
+        return []
+    try:
+        return json.loads(base64.b64decode(v).decode())
+    except (ValueError, UnicodeDecodeError):
+        return []
+
+
+def opt(argv, name, default=None, multi=False):
+    vals, out, i = [], [], 0
+    while i < len(argv):
+        if argv[i] == name and i + 1 < len(argv):
+            vals.append(argv[i + 1])
+            i += 2
+            continue
+        out.append(argv[i])
+        i += 1
+    argv[:] = out
+    if multi:
+        return vals
+    return vals[-1] if vals else default
+
+
+def load_fp_file(path):
+    try:
+        return json.loads(read(path) or "")
+    except ValueError:
+        return None
+
+
+def cmd_check(argv):
+    kind = opt(argv, "--kind", "tree")
+    params = re.sub(r"\s+", " ", " ".join(opt(argv, "--param", multi=True))).strip() or "-"
+    fpf = opt(argv, "--fp-file")
+    if len(argv) != 1 or kind not in ("tree", "hist"):
+        sys.stderr.write("usage: factory-state check ID [--kind tree|hist] [--param P] [--fp-file FILE]\n")
+        return 2
+    cid = argv[0]
+    if disabled() or os.environ.get("FACTORY_FRESH") == "1" or "seed=random" in params:
+        return 1
+    st = store()
+    if not st:
+        return 1
+    s = load_fp_file(fpf) if fpf else states()
+    if not s:
+        return 1
+    fp = s[kind]["hash"]
+    recs, _, broken = load_records(st[0], st[1])
+    if broken:
+        sys.stderr.write("factory-state: WARN verify cache broken at line %d of %s: no record after it is used; the check runs.\n" % (broken, st[0]))
+    r, why = find_reuse(recs, cid, fp, params)
+    if not r and cid == "gate.full" and s.get("clean") == "1":
+        # Version 4.5: after factory-gate full passes on a clean code state (role verify, final, or user),
+        # reuse that PASS across final/user roles for the exact same clean tree + HEAD unless a later FAIL occurred.
+        last_gf = None
+        for rec in recs:
+            if (rec["id"] == "gate.full" and rec["head"] == s["head"] and rec["clean"] == "1"
+                    and rec["params"] == params and rec["status"] in ("PASS", "FAIL", "NOREUSE")
+                    and rec.get("role") in ("verify", "final", "user")):
+                last_gf = rec
+        if last_gf and last_gf["status"] == "PASS" and (time.time() - int(last_gf["epoch"])) <= ttl_for(cid):
+            r = last_gf
+    if not r:
+        return 1
+    print("reused PASS from %s, state %s (%s)" % (fmt_time(r["epoch"]), fp[:8], cid))
+    for w in decode_warns(r["warns"]):
+        print(w)
+    task, role = context()
+    append(st, [{"epoch": int(time.time()), "time": fmt_time(time.time()), "req": st[2], "task": task, "role": role,
+                 "id": cid, "kind": kind, "fp": fp, "head": s["head"], "clean": s["clean"], "params": params,
+                 "status": "REUSE", "warns": "-", "log": r["log"]}])
+    return 0
+
+
+
+def _find_reuse_entry(recs, cid, kind, params, s):
+    fp = s[kind]["hash"]
+    r, _ = find_reuse(recs, cid, fp, params)
+    if not r and cid == "gate.full" and s.get("clean") == "1":
+        last_gf = None
+        for rec in recs:
+            if (rec["id"] == "gate.full" and rec["head"] == s["head"] and rec["clean"] == "1"
+                    and rec["params"] == params and rec["status"] in ("PASS", "FAIL", "NOREUSE")
+                    and rec.get("role") in ("verify", "final", "user")):
+                last_gf = rec
+        if last_gf and last_gf["status"] == "PASS" and (time.time() - int(last_gf["epoch"])) <= ttl_for(cid):
+            r = last_gf
+    return r, fp
+
+
+def cmd_check_batch(argv):
+    """Batch reuse lookup (A2): verify HMAC chain once and check all candidates from stdin (ID<TAB>KIND<TAB>PARAMS).
+    Does not write REUSE rows; callers append REUSE rows into PENDING for the single commit at the end of the run."""
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    fpf = opt(argv, "--fp-file")
+    if argv or not fpf:
+        sys.stderr.write("usage: factory-state check-batch --fp-file FILE [--json]\n")
+        return 2
+    if disabled() or os.environ.get("FACTORY_FRESH") == "1":
+        if as_json:
+            print("{}")
+        return 0
+    st = store()
+    s = load_fp_file(fpf) if st else None
+    if not st or not s:
+        if as_json:
+            print("{}")
+        return 0
+    recs, _, broken = load_records(st[0], st[1])
+    if broken:
+        sys.stderr.write("factory-state: WARN verify cache broken at line %d of %s: no record after it is used; the check runs.\n" % (broken, st[0]))
+    out_json = {}
+    for raw in sys.stdin.read().splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 2:
+            continue
+        cid = parts[0].strip()
+        kind = parts[1].strip()
+        params = re.sub(r"\s+", " ", parts[2] if len(parts) > 2 else "-").strip() or "-"
+        if not cid or kind not in ("tree", "hist") or "seed=random" in params:
+            continue
+        r, fp = _find_reuse_entry(recs, cid, kind, params, s)
+        if not r:
+            continue
+        line = "reused PASS from %s, state %s (%s)" % (fmt_time(r["epoch"]), fp[:8], cid)
+        wl = decode_warns(r["warns"])
+        if as_json:
+            out_json["%s\t%s\t%s" % (cid, kind, params)] = {"line": line, "warns": wl, "log": r["log"]}
+        else:
+            wb64 = r["warns"] if r["warns"] and r["warns"] != "-" else "-"
+            print("\t".join([cid, kind, params, r["log"] or "-", line, wb64]))
+    if as_json:
+        print(json.dumps(out_json, sort_keys=True))
+    return 0
+
+
+def cmd_save(argv):
+    if len(argv) != 1:
+        return 2
+    s = states()
+    if not s:
+        return 1
+    with factory_lock.safe_open_write(argv[0], "w", root=factory_lock.write_root(argv[0])) as f:
+        json.dump(s, f, sort_keys=True)
+    return 0
+
+
+def cmd_commit(argv):
+    """FILE (saved states) PENDING (lines: ID<TAB>KIND<TAB>PARAMS<TAB>STATUS<TAB>WARNS (file or -)<TAB>LOG)."""
+    if len(argv) != 2:
+        return 2
+    if disabled():
+        return 0
+    st = store()
+    s0 = load_fp_file(argv[0])
+    pend = read(argv[1]) or ""
+    if not st or not s0 or not pend.strip():
+        return 0
+    s1 = states()
+    changed = [k for k in s0["hist"]["parts"] if s1 and s0["hist"]["parts"].get(k) != s1["hist"]["parts"].get(k)]
+    if not s1 or changed:
+        print("WARN: the code state changed while the checks ran (%s). No result is recorded, so the next run checks again."
+              % ", ".join(changed or ["unknown"]))
+        return 0
+    task, role = context()
+    rows = []
+    logdir = os.path.join(os.path.dirname(st[0]), "logs")
+    for line in pend.splitlines():
+        c = line.split("\t")
+        if len(c) < 6:
+            continue
+        cid, kind, params, status, warns, log = c[:6]
+        params = re.sub(r"\s+", " ", params).strip() or "-"
+        if kind not in ("tree", "hist") or status not in ("PASS", "FAIL", "REUSE"):
+            continue
+        if status == "REUSE":
+            rows.append({"epoch": int(time.time()), "time": fmt_time(time.time()), "req": st[2], "task": task, "role": role,
+                         "id": cid, "kind": kind, "fp": s0[kind]["hash"], "head": s0["head"], "clean": s0["clean"],
+                         "params": params or "-", "status": "REUSE", "warns": "-", "log": log or "-"})
+            continue
+        # WARNS: a file of WARN lines, or "-": the WARN lines of the log.
+        src = warns if warns not in ("", "-") else log
+        wl = [w for w in (read(src) or "").splitlines() if w.startswith("WARN")] if src and os.path.isfile(src) else []
+        if status == "PASS" and (any(NO_REUSE_RE.search(w) for w in wl) or "seed=random" in params):
+            status = "NOREUSE"
+        keep = "-"
+        if log and os.path.isfile(log):
+            keep = os.path.join(logdir, "%s-%s.log" % (s0[kind]["hash"][:12], re.sub(r"[^A-Za-z0-9_.-]", "_", cid)[:80]))
+            data = read(log, "rb") or b""
+            with factory_lock.safe_open_write(keep, "wb", root=factory_lock.write_root(keep)) as f:
+                f.write(data[-200000:])
+        if cid == "gate.full":
+            rtop = top()
+            if rtop:
+                try:
+                    sp = factory_diff_classify.safe_read_repo_file(rtop, ".factory/gate/smart-plan.json")
+                    if sp is not None:
+                        os.makedirs(logdir, exist_ok=True)
+                        sp_keep = os.path.join(logdir, "%s-gate.full-smart.json" % s0[kind]["hash"][:12])
+                        with factory_lock.safe_open_write(sp_keep, "w", encoding="utf-8", root=factory_lock.write_root(sp_keep)) as spf:
+                            spf.write(sp)
+                except OSError:
+                    pass
+        rows.append({"epoch": int(time.time()), "time": fmt_time(time.time()), "req": st[2], "task": task, "role": role,
+                     "id": cid, "kind": kind, "fp": s0[kind]["hash"], "head": s0["head"], "clean": s0["clean"],
+                     "params": params or "-", "status": status,
+                     "warns": base64.b64encode(json.dumps(wl).encode()).decode() if wl else "-", "log": keep})
+    if rows:
+        append(st, rows)
+    return 0
+
+
+
+def _trusted_scope_base_for_proof(root, want):
+    """Compute trusted SCOPE_BASE for cmd_proof from home request file (never agent-editable files)."""
+    if not root:
+        return None
+    home, req = home_and_req()
+    trusted_req = os.path.join(home, ".factory", "requests", req) if (home and req) else None
+    base_ref = ""
+    if trusted_req and os.path.isfile(trusted_req) and not os.path.islink(trusted_req):
+        txt = read(trusted_req) or ""
+        m = re.search(r"(?m)^upstream=(.+)$", txt)
+        if m:
+            base_ref = m.group(1).strip()
+    if not base_ref:
+        bfile = os.path.join(root, ".factory", "BASE")
+        if os.path.isfile(bfile) and not os.path.islink(bfile):
+            base_ref = (read(bfile) or "").strip()
+    if not base_ref:
+        rc, dbr = git(["config", "--get", "factory.defaultBranch"], cwd=root)
+        if rc == 0 and dbr:
+            base_ref = dbr
+    if not base_ref:
+        return None
+    rc, mb = git(["merge-base", base_ref, want], cwd=root)
+    if rc != 0 or not mb:
+        return None
+    scope_base = mb
+    rb = ""
+    if trusted_req and os.path.isfile(trusted_req) and not os.path.islink(trusted_req):
+        txt = read(trusted_req) or ""
+        m = re.search(r"(?m)^request_base=(.+)$", txt)
+        if m:
+            rb = m.group(1).strip()
+    elif not home:
+        req_local = os.path.join(root, ".factory", "REQUEST")
+        if os.path.isfile(req_local) and not os.path.islink(req_local):
+            txt = read(req_local) or ""
+            m = re.search(r"(?m)^request_base=(.+)$", txt)
+            if m:
+                rb = m.group(1).strip()
+    if rb:
+        rc_anc, _ = git(["merge-base", "--is-ancestor", rb, want], cwd=root)
+        if rc_anc == 0:
+            rc_rb, rb_sha = git(["rev-parse", "-q", "--verify", rb + "^{commit}"], cwd=root)
+            if rc_rb == 0 and rb_sha:
+                scope_base = rb_sha
+    return scope_base
+
+
+def _valid_smart_gate_record(root, want, final, rec):
+    """Validate smart=1 params in a gate.full record against trusted SCOPE_BASE..want."""
+    params = (rec.get("params") or "").strip()
+    toks = params.split()
+    if "smart=1" not in toks:
+        return True
+    kv = {}
+    for t in toks:
+        if "=" in t:
+            k, v = t.split("=", 1)
+            kv[k] = v
+    base12 = kv.get("base", "")
+    files12 = kv.get("files", "")
+    classes_s = kv.get("classes", "")
+    if not re.match(r"^[0-9a-f]{12}$", base12) or not re.match(r"^[0-9a-f]{12}$", files12):
+        return False
+    if final:
+        cls_list = [c for c in classes_s.split(",") if c]
+        if not cls_list or not all(c in ("docs-only", "static-assets") for c in cls_list):
+            return False
+    trusted_base = _trusted_scope_base_for_proof(root, want)
+    if not trusted_base or trusted_base[:12] != base12:
+        return False
+    actual_hash = factory_diff_classify.compute_changed_files_hash(root, trusted_base, want, include_worktree=False)
+    if not actual_hash or actual_hash[:12] != files12:
+        return False
+    return True
+
+
+def cmd_proof(argv):
+    # Version 4.5 (gate full at the end of the request): "proof SHA" is the proof of a task APPROVE (factory-gate fast or
+    # full, and factory-checks). "proof --final SHA" is the proof of the end of the request (factory-gate full and
+    # factory-checks), which factory-ship needs on the final HEAD.
+    final = "--final" in argv
+    argv = [a for a in argv if a != "--final"]
+    if len(argv) != 1:
+        return 2
+    rc, want = git(["rev-parse", "-q", "--verify", argv[0] + "^{commit}"])
+    if rc != 0:
+        print("proof: %s is not a commit" % argv[0])
+        return 1
+    st = store()
+    if not st:
+        print("proof: no .factory folder; nothing to prove")
+        return 3
+    if os.environ.get("FACTORY_PROOF") == "0":
+        # The user only (a policy denies the text to every agent): the proof check is off, as for an older request.
+        print("proof: WARN the proof check is off (FACTORY_PROOF=0): the APPROVE is not checked against the gate records.")
+        return 3
+    if st[3]:
+        print("proof: WARN request %s started before this version (no verify=1 line): the APPROVE is not checked against "
+              "the gate records." % st[2])
+        return 3
+    if final:
+        s = states()
+        if s and s["head"] == want and s["clean"] != "1":
+            print("proof: NO FINAL GATE on %s: the work tree has changes that are not committed (or untracked files). "
+                  "A recorded PASS counts only for the exact clean code state." % want[:12])
+            return 1
+    recs, _, broken = load_records(st[0], st[1])
+    if broken:
+        print("proof: WARN the record file is broken at line %d; records after it do not count." % broken)
+    rtop = top()
+    ok = set()
+    smart_mismatch = False
+    for r in recs:
+        if r["head"] == want and r["clean"] == "1" and r["status"] in ("PASS", "NOREUSE", "REUSE"):
+            if final and r["id"] == "gate.full" and r.get("role") not in ("verify", "final", "user"):
+                continue
+            if r["id"] == "gate.full" and not _valid_smart_gate_record(rtop, want, final, r):
+                smart_mismatch = True
+                continue
+            ok.add(r["id"])
+    gates = ("gate.full",) if final else ("gate.fast", "gate.full")
+    gate = next((g for g in gates if g in ok), None)
+    miss = ([] if gate else [gates[0]]) + ([] if "checks.all" in ok else ["checks.all"])
+    if smart_mismatch and "gate.full" in miss:
+        print("proof: SMART GATE MISMATCH on %s: recorded gate.full smart=1 base or files hash does not match trusted SCOPE_BASE..HEAD." % want[:12])
+    if miss and final:
+        print("proof: NO FINAL GATE on %s: no %s PASS record for this commit on a clean work tree. factory-gate full runs "
+              "one time at the end of the request, after all tasks have APPROVE: the verifier runs it in the final run "
+              "(factory-run REQ TASK verify)." % (want[:12], " and no ".join(miss)))
+        return 1
+    if miss:
+        print("proof: UNPROVEN APPROVE on %s: no %s PASS record for this commit on a clean work tree. The verifier runs "
+              "factory-checks and factory-gate fast on this commit." % (want[:12], " and no ".join(miss)))
+        return 1
+    if final:
+        print("proof: OK %s has a gate-full PASS and a factory-checks PASS on a clean work tree (final gate)" % want[:12])
+    else:
+        print("proof: OK %s has a %s PASS and a factory-checks PASS on a clean work tree" % (want[:12], gate.replace(".", "-")))
+    return 0
+
+
+def cmd_report(argv):
+    task = opt(argv, "--task")
+    st = store()
+    if not st:
+        print("verify: no .factory folder")
+        return 0
+    recs, _, broken = load_records(st[0], st[1])
+    if broken:
+        print("verify: WARN the record file is broken at line %d" % broken)
+    by = {}
+    for r in recs:
+        if task and r["task"] != task:
+            continue
+        k = (r["task"], r["id"])
+        d = by.setdefault(k, {"fresh": 0, "reused": 0, "fail": 0, "states": set()})
+        if r["status"] == "REUSE":
+            d["reused"] += 1
+        else:
+            d["fresh"] += 1
+            d["fail"] += r["status"] == "FAIL"
+            d["states"].add(r["fp"])
+    for (t, cid), d in sorted(by.items()):
+        print("verify: %s %s: %d fresh (%d FAIL), %d reused, %d state(s)" % (t, cid, d["fresh"], d["fail"], d["reused"], len(d["states"])))
+    gf = [(t, d) for (t, cid), d in sorted(by.items()) if cid == "gate.full"]
+    for t, d in gf:
+        if len(d["states"]) > 1:
+            print("verify: INFO %s ran the full regression on %d code states (each one after a code change)." % (t, len(d["states"])))
+    print("verify: %d record(s) in %s" % (len(recs), st[0]))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    if not top():
+        sys.stderr.write("factory-state: not in a git work tree.\n")
+        return 2
+    if cmd == "tree":
+        t = work_tree_id()
+        print(t or "")
+        return 0 if t else 1
+    if cmd == "fp":
+        kind = opt(rest, "--kind", "tree")
+        s = states()
+        if not s or kind not in ("tree", "hist"):
+            return 2
+        if "--json" in rest:
+            print(json.dumps(s[kind], indent=1, sort_keys=True))
+        else:
+            print("%s %s" % (s[kind]["hash"][:8], s[kind]["hash"]))
+        return 0
+    if cmd == "save":
+        return cmd_save(rest)
+    if cmd == "check":
+        return cmd_check(rest)
+    if cmd == "check-batch":
+        return cmd_check_batch(rest)
+    if cmd == "commit":
+        return cmd_commit(rest)
+    if cmd == "proof":
+        return cmd_proof(rest)
+    if cmd == "report":
+        return cmd_report(rest)
+    if cmd == "key" and not rest:
+        st = store()
+        if st:
+            key(st[1])
+        return 0
+    sys.stderr.write("factory-state: unknown command (see --help)\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

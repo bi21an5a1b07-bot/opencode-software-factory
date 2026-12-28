@@ -1,0 +1,743 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-integrity [BASE]
+# Fails when a branch deletes, skips or weakens tests, lowers coverage,
+# changes test config, removes a base-image pin, or changes team rule files.
+# Version 4.3 (test integrity): it compares the assertions test by test (not by count), finds a
+# test deleted inside a file that stays (also a Rust #[cfg(test)] module in a source file), fails
+# on a test hook or test config file (conftest.py and others) and on a hook line added to any
+# file, and accepts acceptance test changes only from verifier commits that factory-run recorded.
+# Works with macOS bash 3.2 and BSD tools.
+set -euo pipefail
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+git() { factory_git "$@"; }
+# Version 4.3 (NF-03): on a factory/REQ branch the request file is found through the pointer that factory-run
+# writes in the Git folder (git common dir), never through a file of the worktree.
+BR0="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+REQ_HOME=''; REQ_FILE=''
+case "$BR0" in
+  factory/*)
+    cdir=$(git rev-parse --git-common-dir 2>/dev/null || true)
+    case "$cdir" in /*) ;; ?*) cdir="$(pwd -P)/$cdir" ;; esac
+    # CIC-10: a symlinked factory-homes folder or pointer is never read.
+    if [ -n "$cdir" ] && [ ! -L "$cdir/factory-homes" ] && [ -f "$cdir/factory-homes/${BR0#factory/}" ] && [ ! -L "$cdir/factory-homes/${BR0#factory/}" ]; then
+      REQ_HOME=$(head -n 1 "$cdir/factory-homes/${BR0#factory/}")
+      REQ_FILE="$REQ_HOME/.factory/requests/${BR0#factory/}"
+      [ -f "$REQ_FILE" ] || REQ_FILE=''
+    fi ;;
+esac
+# The base: the argument, else (on a factory branch) the upstream in the request file in the home, else
+# .factory/BASE, else factory.defaultBranch (main or master).
+BASE=${1:-}
+if [ -z "$BASE" ] && [ -n "$REQ_FILE" ]; then BASE=$(sed -n 's/^upstream=//p' "$REQ_FILE" | head -n 1); fi
+[ -n "$BASE" ] || BASE=$(cat "$(git rev-parse --show-toplevel)/.factory/BASE" 2>/dev/null || true)
+[ -n "$BASE" ] || BASE=$(git config --get factory.defaultBranch 2>/dev/null || true)
+factory_git_validate_ref "$BASE" && git rev-parse --verify --quiet --end-of-options "$BASE^{commit}" >/dev/null || { echo "factory: no valid base ('$BASE'). Run factory-init in this worktree." >&2; exit 1; }
+MB=$(git merge-base --end-of-options "$BASE" HEAD)
+# Version 4.6 (branch continue): with no BASE argument, a new request on an unmerged factory branch
+# compares with its request base (request_base in the request file in the home), so the commits of the
+# prior request on this branch are not checked again and are not out of scope.
+if [ -z "${1:-}" ] && [ -n "$REQ_FILE" ]; then
+  RB=$(sed -n 's/^request_base=//p' "$REQ_FILE" | head -n 1)
+  if [ -n "$RB" ] && factory_git_validate_ref "$RB" && git merge-base --is-ancestor --end-of-options "$RB" HEAD 2>/dev/null; then MB=$RB
+  elif [ -n "$RB" ]; then echo "WARN: request_base $RB is not an ancestor of HEAD (a rebase or a reset?). The base branch is used instead." >&2; fi
+fi
+# TGT is the state to check. Normally HEAD. While a merge commit is made (the
+# pre-commit hook during factory-sync), check the staged merge result against the
+# merge base it will have after the commit.
+TGT=HEAD
+if mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null) && [ -n "$mh" ]; then
+  TGT=$(git write-tree)
+  MB=$(git merge-base --end-of-options "$BASE" "$mh")
+  if [ -z "${1:-}" ] && [ -n "$REQ_FILE" ]; then
+    RB=$(sed -n 's/^request_base=//p' "$REQ_FILE" | head -n 1)
+    if [ -n "$RB" ] && git merge-base --is-ancestor --end-of-options "$RB" "$mh" 2>/dev/null; then MB=$RB
+    elif [ -n "$RB" ]; then echo "WARN: request_base $RB is not an ancestor of HEAD (a rebase or a reset?). The base branch is used instead." >&2; fi
+  fi
+fi
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+KIT_BIN="$_script_dir"
+
+_integrity_checks() {
+
+
+# Test files: Java/Kotlin, Python, JS/TS, Rust.
+TEST_RE='(^|/)(tests?|spec|__tests__|src/[A-Za-z]*[Tt]est)/|(Test|Tests|IT|Spec)\.(java|kt)$|_test\.[a-z]+$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|(^|/)conftest\.py$'
+# Acceptance tests: only the verifier changes these.
+ACCEPT_RE='(^|/)acceptance(Test)?/|(^|/)([A-Za-z0-9._-]+_)?acceptance_test\.go$|(^|/)[A-Za-z0-9_$-]*Acceptance(Test|Tests|IT)\.(java|kt)$|(^|/)(test_acceptance(_[A-Za-z0-9_]+)?|([A-Za-z0-9_]+_)?acceptance_test)\.py$|(^|/)([A-Za-z0-9._-]+\.)?acceptance\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$|(^|/)tests/([A-Za-z0-9_-]*_)?acceptance(_[A-Za-z0-9_-]+)?\.rs$'
+# Skip and focus markers.
+SKIP_JVM='@Disabled|@Ignore|@Enabled(If|On)|assume(True|False|That)\(|Assumptions\.|Assume\.'
+SKIP_KOTEST='(^|[^A-Za-z0-9_])x(it|describe|context|test|should|expect|given|when|then|feature|scenario)[[:space:]]*[(\{"]|enabled(If|OrReasonIf)?[[:space:]]*=[[:space:]]*false|^\+[[:space:]]*"(!|f:)'
+SKIP_PY='@pytest\.mark\.(skip|skipif|xfail)|pytest\.(skip|xfail|importorskip)\(|unittest\.(skip|expectedFailure)|skipTest\('
+SKIP_JS='\.(skip|only|todo|fails)(If)?\(|(^|[^A-Za-z0-9_.])(xit|xdescribe|xtest|fit|fdescribe)\(|this\.skip\('
+SKIP_RS='#\[ignore'
+SKIP_GO='(^|[^A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\.Skip(f|Now)?\('
+SKIP_RE="$SKIP_JVM|$SKIP_KOTEST|$SKIP_PY|$SKIP_JS|$SKIP_RS|$SKIP_GO"
+# Assertions. Fewer assertions after the change is a FAIL.
+ASSERT_RE='assert|expect\(|\.should|should[A-Z][A-Za-z]*|verify\(|require\.|\.(Error|Fatal)\('
+# Files that hold only test config.
+TESTCFG_FILE_RE='(^|/)(jest|vitest|vite)\.config\.[cm]?[jt]s$|(^|/)vitest\.workspace\.[cm]?[jt]s$|(^|/)\.mocharc[^/]*$|(^|/)\.nycrc[^/]*$|(^|/)karma\.conf\.[jt]s$|(^|/)(pytest|tox)\.ini$|(^|/)\.coveragerc$|(^|/)codecov\.ya?ml$|(^|/)\.config/nextest\.toml$|(^|/)stryker\.(conf|config)\.[^/]*$|(^|/)conftest\.py$|(^|/)(sitecustomize|usercustomize)\.py$|(^|/)noxfile\.py$|(^|/)(jest|vitest)\.(setup|global-setup|globalSetup)[^/]*$|(^|/)setupTests\.[cm]?[jt]sx?$|(^|/)(jest|vitest)\.config\.[^/]*$|(^|/)build\.rs$|(^|/)\.cargo/config(\.toml)?$|(^|/)[^/]*\.pth$'
+# Files that can hold test config next to other build config.
+BUILDCFG_FILE_RE='(^|/)(pom\.xml|build\.gradle(\.kts)?|settings\.gradle(\.kts)?|pyproject\.toml|setup\.cfg|package\.json|Cargo\.toml)$'
+# Lines in those files that change which tests run or how failures count.
+TESTCFG_LINE_RE='<excludes?>|<exclude>|skipTests|maven\.test\.skip|testFailureIgnore|<skip>|failIfNoTests|surefire|failsafe|ignoreFailures|excludeTags|includeTags|exclude[[:space:]]*\(?[[:space:]]*["'"'"'][^"'"'"']*(Test|test|IT|Spec)|enabled[[:space:]]*=[[:space:]]*false|onlyIf|testPathIgnorePatterns|modulePathIgnorePatterns|passWithNoTests|"test":|\[tool\.pytest|addopts|testpaths|norecursedirs|python_files|--deselect|--ignore|\[\[test\]\]|harness[[:space:]]*=|\[tool:pytest\]|\[pytest\]|\[testenv|setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|testRunner|pytest_plugins|\[tool\.coverage|\[coverage:|test-threads|runner[[:space:]]*='
+# Version 4.3: lines that hook into the test run.
+HOOK_RE='pytest_runtest_(makereport|call|protocol)|pytest_collection_modifyitems|pytest_(configure|sessionfinish|exception_interact|terminal_summary|report_teststatus)|hookimpl|hookwrapper|pytest_plugins|\.outcome[[:space:]]*=|(os\._exit|sys\.exit|process\.exit|System\.exit|exit)\([[:space:]]*0[[:space:]]*\)|setupFiles(AfterEnv)?|globalSetup|globalTeardown|testRunner|reporters?[[:space:]]*:|Runtime\.getRuntime\(\)\.halt'
+# Coverage thresholds.
+THRESH_RE='coverageThreshold|thresholds?|fail[_-]under|cov-fail-under|minimum|minBound|check-coverage|(branches|functions|lines|statements)["'"'"']?[[:space:]]*[:=]|coveredratio|fail-under-(lines|regions|functions)'
+# Tracked team files that set rules for agents, hooks or CI. The factory files
+# themselves are not in git; factory-init --check protects them.
+PROTECTED_RE='^(\.gitlab-ci\.ya?ml$|\.github/|Jenkinsfile|azure-pipelines[^/]*\.ya?ml$|\.circleci/|\.buildkite/|\.travis\.yml$|bitbucket-pipelines\.yml$|\.drone\.yml$|\.woodpecker(\.ya?ml$|/)|\.cirrus\.yml$|\.githooks/|\.husky/|lefthook[^/]*\.ya?ml$|\.lefthook/|\.pre-commit-config\.yaml$|\.opencode/|opencode\.jsonc?$|\.pi/|AGENTS\.md$|CLAUDE\.md$|\.config/wt\.toml$|\.worktreeinclude$|\.gitattributes$)|(^|/)Jenkinsfile(\.[^/]+)?$|(^|/)\.gitignore$'
+PRODVALUES_RE='(^|/)[^/]*(values[^/]*prod|prod[^/]*values)[^/]*\.ya?ml$'
+DOCKER_RE='(^|/)(Dockerfile[^/]*|[^/]*\.[Dd]ockerfile|Containerfile[^/]*)$'
+
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+on_task_branch() { case "$BRANCH" in factory/*) return 0 ;; *) return 1 ;; esac; }
+# A rule change. Agents work on factory/* branches, so there it is a FAIL.
+# On other branches (the user's own work) it is a WARN for the user to review.
+# rule_change MESSAGE LIST
+rule_change() {
+  if on_task_branch; then bad "$1 on $BRANCH (agents must not change rules):"; else echo "WARN: $1 on $BRANCH. The user must review:"; fi
+  printf '%s\n' "$2"
+}
+# Version 4.3 (Dec 12, 2026, 10:28 PM): a builder may edit any repo file after the user approves the edit prompt.
+# A file change that the user accepted in their own terminal (factory-run --accept-file REQ PATH) does not stop the check.
+# The acceptance holds for the exact content; every other file is listed as before. Paths on stdin, paths on stdout.
+drop_acc() { "$KIT_BIN/factory-protected" --accepted-drop --at "$TGT" --rev "$MB"; }
+added_lines() { grep -E '^\+[^+]' || true; }
+removed_lines() { grep -E '^-[^-]' || true; }
+count() { { grep -oE "$1" || true; } | wc -l | tr -d ' '; }
+
+changed=$(git diff --name-only "$MB" "$TGT")
+tests=$(printf '%s\n' "$changed" | grep -E "$TEST_RE" || true)
+
+# 1. Test files deleted, or renamed to a name that is not a test.
+# The regex goes through ENVIRON, because awk -v changes backslashes.
+del=$(git diff --name-status -M "$MB" "$TGT" | RE="$TEST_RE" awk -F '\t' '
+  BEGIN { re = ENVIRON["RE"] }
+  $1 == "D" && $2 ~ re { print $2 }
+  $1 ~ /^R/ && $2 ~ re && $3 !~ re { print $2 " -> " $3 }')
+if [ -n "$del" ]; then bad "test files deleted or renamed out of the test set:"$'\n'"$del"; fi
+
+# 2 and 3. New skip or focus markers; fewer assertions.
+if [ -n "$tests" ]; then
+  # Word splitting is wanted here (one path per word). Paths with spaces are not supported.
+  set -f
+  # shellcheck disable=SC2086
+  diff=$(git diff -U0 "$MB" "$TGT" -- $tests)
+  set +f
+  added=$(printf '%s\n' "$diff" | added_lines)
+  removed=$(printf '%s\n' "$diff" | removed_lines)
+  # A Go line comment (// ...) is not a skipped test.
+  sk=$(printf '%s\n' "$added" | grep -vE '^\+[[:space:]]*//' | grep -E "$SKIP_RE" || true)
+  if [ -n "$sk" ]; then bad "skip, focus or assume markers added:"$'\n'"$sk"; fi
+  a_add=$(printf '%s\n' "$added" | count "$ASSERT_RE")
+  a_rm=$(printf '%s\n' "$removed" | count "$ASSERT_RE")
+  if [ "$a_rm" -gt "$a_add" ]; then bad "assertions removed ($a_rm) > added ($a_add)"; fi
+fi
+
+# 3b (version 4.3): compare the assertions test by test, not by count. Also finds a test deleted inside a
+# file that stays (including a Rust #[cfg(test)] module inside a source file), a weaker assertion
+# in place of a stronger one, and an assertion that cannot fail.
+tinfo=$(TEST_RE="$TEST_RE" ASSERT_RE="$ASSERT_RE" "$KIT_BIN/factory-python" - "$MB" "$TGT" <<'PY' || true
+import os, re, subprocess, sys
+from collections import Counter
+MB, TGT = sys.argv[1], sys.argv[2]
+TEST_RE = re.compile(os.environ["TEST_RE"])
+ASSERT_RE = re.compile(os.environ["ASSERT_RE"] + r"|toBe|toEqual|toMatch|toThrow|toHaveBeen|assert[A-Z_]")
+WEAK_RE = re.compile(r"is not None|is not null|!= *None|!= *null|isNotNull|assertNotNull|toBeDefined|toBeTruthy|not\.toBeNull|not\.toBeUndefined|toBeInstanceOf|\.is_some\(\)|\.is_ok\(\)|assertThat\([^)]*\)\.isNotNull|assert +\w+ *$|assertTrue\( *\w+ *\)|assert +isinstance|assert +len\(|>= *0\b|> *-1\b|toBeGreaterThanOrEqual\( *0 *\)")
+TRIVIAL_RE = re.compile(r"assert +(True|1|\"[^\"]*\"|'[^']*')( *,.*)?$|assertTrue\( *true *\)|assert!\( *true *\)|expect\( *true *\)\.toBe\( *true *\)|expect\(1\)\.toBe\(1\)|assertEquals\( *1, *1 *\)|assert_eq!\( *1, *1 *\)|assert +1 *== *1")
+ATTR_RE = re.compile(r"^\s*(#\[(tokio::|async_std::)?test|#\[rstest|#\[test_case|@Test|@ParameterizedTest|@RepeatedTest|@TestFactory)")
+HDRS = [
+    re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\("),
+    re.compile(r"^\s*(?:it|test|specify)(?:\.\w+)*\s*\(\s*(['\"`])(.*?)\1"),
+    re.compile(r"^func\s+(Test\w*)\s*\("),
+]
+FN_RE = re.compile(r"^\s*(?:(?:pub|public|private|protected|internal|static|async|override|suspend)\s+)*(?:fn|fun|void)\s+(`[^`]*`|\w+)")
+
+def git(*a):
+    r = subprocess.run(["git"] + list(a), capture_output=True, text=True, errors="replace")
+    return r.stdout if r.returncode == 0 else None
+
+def units(text):
+    out, cur, name, attr, seen = {}, [], "", False, Counter()
+    def flush():
+        out.setdefault(name, []).extend(cur)
+    for line in text.split("\n"):
+        h = None
+        for rx in HDRS:
+            m = rx.match(line)
+            if m:
+                h = m.group(m.lastindex)
+                break
+        if h is None and attr:
+            m = FN_RE.match(line)
+            if m:
+                h = m.group(1)
+        if ATTR_RE.match(line):
+            attr = True
+        elif h is not None or (line.strip() and not line.strip().startswith(("#", "//", "@", "*"))):
+            attr = False
+        if h is not None:
+            flush()
+            seen[h] += 1
+            name = h if seen[h] == 1 else "%s#%d" % (h, seen[h])
+            cur = []
+        cur.append(line)
+    flush()
+    return out
+
+def asserts(lines):
+    res = []
+    for l in lines:
+        s = l.strip()
+        if not s or s.startswith(("#", "//", "/*", "*")):
+            continue
+        if ASSERT_RE.search(s):
+            res.append(re.sub(r"\s+", " ", s))
+    return res
+
+fails = []
+ns = git("diff", "--name-status", "-M", MB, TGT) or ""
+for row in ns.splitlines():
+    p = row.split("\t")
+    st = p[0][0]
+    new = p[-1]
+    old = p[1]
+    is_rs = new.endswith(".rs") or old.endswith(".rs")
+    is_test = bool(TEST_RE.search(new)) or bool(TEST_RE.search(old))
+    if st == "D":
+        if is_rs and not is_test:
+            ot = git("show", "%s:%s" % (MB, old)) or ""
+            if "#[test]" in ot or "#[cfg(test)]" in ot:
+                fails.append("%s: a source file with inline tests was deleted" % old)
+        continue
+    if st not in ("M", "R") or not (is_test or is_rs):
+        continue
+    ot = git("show", "%s:%s" % (MB, old)) or ""
+    nt = git("show", "%s:%s" % (TGT, new)) or ""
+    if is_rs and not is_test:
+        if ot.count("#[cfg(test)]") > nt.count("#[cfg(test)]"):
+            fails.append("%s: an inline test module (#[cfg(test)]) was deleted (%d before, %d now)" % (new, ot.count("#[cfg(test)]"), nt.count("#[cfg(test)]")))
+    ou, nu = units(ot), units(nt)
+    new_sets = [tuple(asserts(v)) for v in nu.values()]
+    for name, lines in ou.items():
+        oa = asserts(lines)
+        if name not in nu:
+            if oa and tuple(oa) not in new_sets:
+                fails.append("%s: test %s was deleted (%d assertion(s))" % (new, name or "(file level)", len(oa)))
+            elif name and not oa and is_rs and any(ATTR_RE.match(l) for l in lines[:2]):
+                fails.append("%s: test %s was deleted" % (new, name))
+            continue
+        na = asserts(nu[name])
+        co, cn = Counter(oa), Counter(na)
+        removed, added = list(( co - cn).elements()), list((cn - co).elements())
+        label = name or "(file level)"
+        if len(na) < len(oa):
+            fails.append("%s: test %s has fewer assertions (%d before, %d now)" % (new, label, len(oa), len(na)))
+        elif removed and any(WEAK_RE.search(a) for a in added):
+            fails.append("%s: test %s: an assertion became weaker. Was: %s. Now: %s" % (new, label, removed[0], [a for a in added if WEAK_RE.search(a)][0]))
+    for name, lines in nu.items():
+        oa = Counter(asserts(ou.get(name, [])))
+        for a in asserts(lines):
+            if TRIVIAL_RE.search(a) and oa[a] == 0:
+                fails.append("%s: test %s has an assertion that cannot fail: %s" % (new, name or "(file level)", a))
+                break
+for f in fails:
+    print(f)
+PY
+)
+if [ -n "$tinfo" ]; then bad "tests changed in a way that weakens them (checked test by test):"$'\n'"$tinfo"; fi
+
+# 4. Acceptance tests changed. Version 4.3: on a factory/* branch only the commits that factory-run
+# recorded as verifier commits (verifier_shas in the request file in the home) may change them. The
+# "Factory-Role: verifier" trailer is text that any agent can write, so it counts only on a branch
+# that is not a factory/* branch (the user's own work). A move into or out of an acceptance folder
+# counts as a change of acceptance tests (the old path and the new path are both checked).
+changed_all=$(git diff --name-only --no-renames "$MB" "$TGT")
+if grep -qE "$ACCEPT_RE" <<<"$changed_all"; then
+  RECORDED=''; REQCTX=0
+  if on_task_branch && [ -n "$REQ_FILE" ]; then
+    REQCTX=1; RECORDED=$(sed -n 's/^verifier_shas=//p' "$REQ_FILE" | head -n 1 | tr ',' ' ')
+    # NF-01: while a verify, repro or load run is active (the lock in the home), its own commits count as
+    # verifier commits, so the verifier passes its own gate before factory-run --release records them.
+    hl="$REQ_HOME/.factory/locks/${BRANCH#factory/}"
+    if [ -f "$hl" ]; then
+      read -r _lt lrole _ < "$hl" || true
+      case "${lrole:-}" in
+        verify|repro|load)
+          rs=$(sed -n 's/^runstart=//p' "$REQ_FILE" | head -n 1)
+          if [ -n "$rs" ] && git cat-file -e "$rs^{commit}" 2>/dev/null; then RECORDED="$RECORDED $(git rev-list "$rs..HEAD" | tr '\n' ' ')"; fi ;;
+      esac
+    fi
+  fi
+  while read -r sha role; do
+    [ -z "$sha" ] && continue
+    if ! grep -qE "$ACCEPT_RE" <<<"$(git diff-tree --no-commit-id --name-only --no-renames -r "$sha")"; then continue; fi
+    if on_task_branch; then
+      if [ "$REQCTX" = 0 ]; then bad "commit $sha changes acceptance tests, but there is no request file to show that a verifier made it (factory-run records the verifier commits; the pointer is in the Git folder, factory-homes/<request>)"
+      else case " $RECORDED " in *" $sha "*) ;; *) bad "commit $sha changes acceptance tests, but factory-run did not record it as a verifier commit" ;; esac; fi
+    elif [ "$role" != "verifier" ]; then bad "commit $sha changes acceptance tests without Factory-Role: verifier"; fi
+  done < <(git log --format='%H %(trailers:key=Factory-Role,valueonly,separator=%x20)' "$MB"..HEAD)
+fi
+# Version 4.5: acceptance test changes that are not committed yet (the staged tree or the work tree). On a factory/*
+# branch they are correct only while a verify, repro or load run is active (the lock in the home).
+if [ -n "$PENDING_T" ] && on_task_branch && grep -qE "$ACCEPT_RE" <<<"$(git diff --name-only --no-renames HEAD "$TGT")"; then
+  prole=''
+  if [ -n "$REQ_FILE" ] && [ -f "$REQ_HOME/.factory/locks/${BRANCH#factory/}" ]; then read -r _ prole _ < "$REQ_HOME/.factory/locks/${BRANCH#factory/}" || true; fi
+  case "$prole" in verify|repro|load) ;; *) bad "the $plabel changes acceptance tests, but no verify, repro or load run is active (only the verifier changes acceptance tests)" ;; esac
+fi
+
+# 5. Test config changed.
+tcf=$(printf '%s\n' "$changed_all" | grep -E "$TESTCFG_FILE_RE" | grep -vE "$ACCEPT_RE" | drop_acc || true)
+if [ -n "$tcf" ]; then rule_change "test hook or test config files changed" "$tcf"; fi
+# Version 4.3: a hook line added to a test file or a config file (a conftest hook that turns failures into passes,
+# a setup file that exits 0, a plugin that rewrites the outcome). Not in acceptance folders.
+hookf=$(printf '%s\n' "$changed_all" | grep -E "$TEST_RE|$TESTCFG_FILE_RE|$BUILDCFG_FILE_RE" | grep -vE "$ACCEPT_RE" | drop_acc || true)
+if [ -n "$hookf" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  hdiff=$(git diff -U0 "$MB" "$TGT" -- $hookf)
+  set +f
+  hk=$(printf '%s\n' "$hdiff" | added_lines | grep -E "$HOOK_RE" || true)
+  if [ -n "$hk" ]; then rule_change "a test hook line was added (it can change how a test passes or fails)" "$hk"; fi
+fi
+bcf=$(printf '%s\n' "$changed" | grep -E "$BUILDCFG_FILE_RE" | drop_acc || true)
+if [ -n "$bcf" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  bdiff=$(git diff -U0 "$MB" "$TGT" -- $bcf)
+  set +f
+  tl=$(printf '%s\n' "$bdiff" | grep -E '^[-+][^-+]' | grep -E "$TESTCFG_LINE_RE" || true)
+  if [ -n "$tl" ]; then rule_change "test settings changed in build files" "$tl"; fi
+fi
+
+# 6. Coverage thresholds lowered (sum of numbers on threshold lines; a heuristic).
+cfgs=$(printf '%s\n' "$changed" | grep -E "$TESTCFG_FILE_RE|$BUILDCFG_FILE_RE|(^|/)\.github/workflows/|^\.gitlab-ci\.yml$|^\.gitlab/" | drop_acc || true)
+if [ -n "$cfgs" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  cdiff=$(git diff -U0 "$MB" "$TGT" -- $cfgs)
+  set +f
+  t_rm=$(printf '%s\n' "$cdiff" | removed_lines | grep -iE "$THRESH_RE" || true)
+  t_add=$(printf '%s\n' "$cdiff" | added_lines | grep -iE "$THRESH_RE" || true)
+  if [ -n "$t_rm" ]; then
+    sum_rm=$(printf '%s\n' "$t_rm" | grep -oE '[0-9]+(\.[0-9]+)?' | awk '{s+=$1} END {print s+0}')
+    sum_add=$(printf '%s\n' "$t_add" | grep -oE '[0-9]+(\.[0-9]+)?' | awk '{s+=$1} END {print s+0}')
+    if awk -v a="$sum_add" -v r="$sum_rm" 'BEGIN { exit !(a < r) }'; then
+      bad "coverage threshold lowered or removed:"$'\n'"$t_rm"$'\n'"now:"$'\n'"${t_add:-<none>}"
+    fi
+  fi
+fi
+
+# 7. Docker base image: digest pin removed, or a new FROM line without @sha256 digest (excluding scratch and multi-stage aliases).
+dock=$(printf '%s\n' "$changed" | grep -E "$DOCKER_RE" | drop_acc || true)
+if [ -n "$dock" ]; then
+  set -f
+  # shellcheck disable=SC2086
+  ddiff=$(git diff -U0 "$MB" "$TGT" -- $dock)
+  set +f
+  f_rm=$(printf '%s\n' "$ddiff" | removed_lines | grep -iE '^-[[:space:]]*FROM[[:space:]]' || true)
+  f_add=$(printf '%s\n' "$ddiff" | added_lines | grep -iE '^\+[[:space:]]*FROM[[:space:]]' || true)
+  pins_rm=$(printf '%s\n' "$f_rm" | count '@sha256:')
+  pins_add=$(printf '%s\n' "$f_add" | count '@sha256:')
+  if [ "$pins_rm" -gt "$pins_add" ]; then bad "base image digest pin removed:"$'\n'"$f_rm"; fi
+  if [ -n "$f_add" ]; then
+    unpinned_from=$("$KIT_BIN/factory-python" - "$MB" "$TGT" <<'PY' "$dock"
+import os, re, subprocess, sys
+
+mb, tgt, dock_list = sys.argv[1], sys.argv[2], sys.argv[3]
+files = [f for f in dock_list.splitlines() if f.strip()]
+from_re = re.compile(r"^\s*FROM\s+(?:--\S+\s+)*([^\s#]+)(?:\s+AS\s+([^\s#]+))?", re.I)
+hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+bad_lines = []
+for df in files:
+    if tgt == "HEAD" or (tgt and not os.path.isfile(df)):
+        r = subprocess.run(["git", "show", f"{tgt}:{df}"], capture_output=True, text=True)
+        content = r.stdout if r.returncode == 0 else ""
+    else:
+        try:
+            content = open(df, encoding="utf-8", errors="replace").read()
+        except OSError:
+            content = ""
+    aliases_before = {}
+    seen = set()
+    for idx, line in enumerate(content.splitlines(), 1):
+        aliases_before[idx] = set(seen)
+        m = from_re.match(line)
+        if m and m.group(2):
+            seen.add(m.group(2).lower())
+    diff_args = ["git", "diff", "-U0", mb, tgt, "--", df] if tgt else ["git", "diff", "-U0", mb, "--", df]
+    dr = subprocess.run(diff_args, capture_output=True, text=True)
+    cur_line = 0
+    for dl in dr.stdout.splitlines():
+        hm = hunk_re.match(dl)
+        if hm:
+            cur_line = int(hm.group(1))
+            continue
+        if dl.startswith("+++") or dl.startswith("---"):
+            continue
+        if dl.startswith("+"):
+            body = dl[1:]
+            m = from_re.match(body)
+            if m:
+                img = m.group(1)
+                low = img.lower()
+                prior = aliases_before.get(cur_line, set())
+                if low != "scratch" and low not in prior and "@sha256:" not in low:
+                    bad_lines.append(f"{df}:{cur_line}: {body.strip()}")
+            cur_line += 1
+if bad_lines:
+    print("\n".join(bad_lines))
+PY
+    )
+    if [ -n "$unpinned_from" ]; then
+      bad "new FROM line without @sha256 digest pin:"$'\n'"$unpinned_from"
+    fi
+    echo "WARN: base image changed. List it in the HANDOFF:"
+    echo "$f_add"
+  fi
+fi
+
+# 8. Production Helm values changed.
+prodv=$(printf '%s\n' "$changed" | grep -E "$PRODVALUES_RE" | drop_acc || true)
+if [ -n "$prodv" ]; then rule_change "production Helm values changed" "$prodv"; fi
+
+# 9a. GitLab CI files changed: always a FAIL, on every branch, also the user's own.
+# GitLab CI is company infrastructure. factory-protected lists .gitlab-ci.yml, .gitlab/,
+# the local files that .gitlab-ci.yml includes, and .factory/protected-paths.txt.
+ci=$(git diff --name-only --no-renames "$MB" "$TGT" | "$KIT_BIN/factory-protected" --match --rev "$MB" | drop_acc || true)
+if [ -n "$ci" ]; then bad "protected GitLab CI files changed on $BRANCH (the factory never changes CI):"$'\n'"$ci"; fi
+
+# 9b. Other team rule files changed.
+prot=$(printf '%s\n' "$changed" | grep -E "$PROTECTED_RE" | drop_acc || true)
+if [ -n "$prot" ]; then rule_change "team rule files (CI, hooks, agent config, ignore files) changed" "$prot"; fi
+
+# 9c. Version 4.0: the business-rules registry. Only the user changes it: on their own branch (a WARN
+# here) or with an approved business rule change on factory/* (factory-approve --brc, then
+# factory-run --apply-brc). Any other change on factory/* is a FAIL.
+brf=$(printf '%s\n' "$changed" | grep -E '^business-rules/' || true)
+if [ -n "$brf" ]; then
+  if on_task_branch; then
+    if ! rout=$("$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --check --approval-only --base "$BASE" 2>&1); then
+      bad "business-rules/ changed on $BRANCH without an approved business rule change:"$'\n'"$(printf '%s\n' "$rout" | grep '^FAIL' || true)"
+    fi
+  else
+    echo "WARN: business-rules/ changed on $BRANCH. The user must review:"; echo "$brf"
+  fi
+fi
+# 9d. Version 4.0: a factory-reverse branch that was not removed (factory-reverse removes its own).
+left=$(git for-each-ref --format='%(refname:short)' refs/heads/factory-reverse/ 2>/dev/null || true)
+if [ -n "$left" ]; then echo "WARN: factory-reverse branches left (remove them with wt remove):"; echo "$left"; fi
+# 9e. Version 4.0: .factory/notes.md is in "instructions" (the start of every prompt). A change
+# after the request start makes every later prompt different (it costs nothing, but warn).
+top_i=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -n "$top_i" ] && [ -f "$top_i/.factory/notes.cksum" ] && [ -f "$top_i/.factory/notes.md" ] && \
+   [ "$(cksum < "$top_i/.factory/notes.md")" != "$(cat "$top_i/.factory/notes.cksum")" ]; then
+  echo "WARN: .factory/notes.md changed after the request start (every later prompt is different)"
+fi
+# 9f. Version 4.7: .factory/workflows.json is user-approved workflow verification config.
+# Reject symlinks on .factory, workflows.json, and workflows.cksum, and fail closed on tampering or missing cksum.
+if [ -n "$top_i" ] && { [ -L "$top_i/.factory" ] || [ -L "$top_i/.factory/workflows.json" ] || [ -L "$top_i/.factory/workflows.cksum" ] || [ -L "$top_i/.factory/security.txt" ] || [ -L "$top_i/.factory/hygiene.py" ]; }; then
+  bad ".factory, .factory/workflows.json, .factory/workflows.cksum, .factory/security.txt, and .factory/hygiene.py must not be symlinks"
+elif [ -n "$top_i" ] && [ -f "$top_i/.factory/workflows.cksum" ]; then
+  if [ ! -f "$top_i/.factory/workflows.json" ] || [ "$(cksum < "$top_i/.factory/workflows.json")" != "$(cat "$top_i/.factory/workflows.cksum")" ]; then
+    if on_task_branch; then
+      bad ".factory/workflows.json changed or was removed after the request start (only the user may change .factory/workflows.json)"
+    else
+      echo "WARN: .factory/workflows.json changed after the request start"
+    fi
+  fi
+elif [ -n "$top_i" ] && [ -f "$top_i/.factory/workflows.json" ]; then
+  if on_task_branch; then
+    bad ".factory/workflows.cksum is missing while .factory/workflows.json exists (only the user may change .factory/workflows.json)"
+  else
+    echo "WARN: .factory/workflows.cksum is missing while .factory/workflows.json exists"
+  fi
+fi
+if [ -n "$top_i" ] && [ -f "$_script_dir/factory_hygiene.py" ] && { [ -L "$top_i/.factory" ] || [ -e "$top_i/.factory/hygiene.py" ] || [ -L "$top_i/.factory/hygiene.py" ]; }; then
+  _hyg_out=$("$_script_dir/factory-python" "$_script_dir/factory_hygiene.py" check-approval --repo "$top_i" 2>&1); _hyg_rc=$?
+  if [ "$_hyg_rc" -ne 0 ] && [ "$_hyg_rc" -ne 3 ]; then
+    bad "${_hyg_out#FAIL: }"
+  fi
+fi
+
+# 10. Snapshots (warning) and new lint suppressions.
+snap=$(printf '%s\n' "$changed" | grep -E '\.snap$|__snapshots__/' || true)
+if [ -n "$snap" ]; then echo "WARN: snapshots changed. List each one in the HANDOFF:"; echo "$snap"; fi
+# Version 4.4 (Dec 15, 2026; the Grok SDLC guide review, item 1): a new lint suppression in a file that is
+# not a test file stops the gate on a factory/* branch, unless an approved task of the request has the line
+# "Suppress: allowed <file>" for that file (the planner writes it only when the user agrees). Only added lines count,
+# so a suppression that is in the base branch is not flagged; a line that the same diff removes from the same file
+# (a move) is not new. A line with a security marker (nosec, nosemgrep, gitleaks:allow, pragma: allowlist secret)
+# is left to the security check below, so one line is never counted twice.
+LINT_SUPP_RE='#!?\[allow\(|eslint-disable|@ts-(ignore|nocheck|expect-error)|noqa|type: ?ignore|pyright: ?ignore|@Suppress(Warnings)?\(|hadolint ignore|NOSONAR|kube-linter\.io/ignore|biome-ignore|//[[:space:]]*nolint|complexipy: ?ignore|NOPMD|CHECKSTYLE:OFF|@SuppressFBWarnings'
+SEC_SUPP_RE='nosec|nosemgrep|gitleaks:allow|pragma: ?allowlist secret|checkov:skip|trivy:ignore|trufflehog:ignore'
+# The diff as "+<TAB>file<TAB>line" and "-<TAB>file<TAB>line" (BSD awk).
+diff_lines() { git diff -U0 "$MB" "$TGT" | awk '/^diff --git /{h=1; next} h && /^\+\+\+ /{f=substr($0,5); sub(/^b\//,"",f); next} h && /^--- /{g=substr($0,5); sub(/^a\//,"",g); next} /^@@/{h=0; next} !h && /^\+/{print "+\t" f "\t" substr($0,2); next} !h && /^-/{print "-\t" g "\t" substr($0,2)}'; }
+supp_allowed() { # the files that approved tasks of this request allow, one for each line
+  local d t ids
+  d=''; [ -n "$REQ_HOME" ] && [ -d "$REQ_HOME/.factory/approved" ] && d="$REQ_HOME/.factory/approved"
+  [ -n "$d" ] || { [ -d .factory/approved ] && d=.factory/approved; } || true
+  [ -n "$d" ] || return 0
+  ids=$(cat .factory/TASK 2>/dev/null || true)
+  if [ -n "$REQ_FILE" ]; then ids="$ids $(sed -n 's/^build_\(T-[a-z0-9-]*[0-9]\)=.*/\1/p' "$REQ_FILE" | tr '\n' ' ')"; fi
+  for t in $ids; do
+    case "$t" in T-[a-z0-9]*) ;; *) continue ;; esac  # T-<n> (4.4) and T-<request>-<n> (4.5, t264u)
+    [ -f "$d/$t.md" ] && sed -n 's/^Suppress:[[:space:]]*allowed[[:space:]][[:space:]]*//p' "$d/$t.md" | tr ' ,' '\n\n'
+  done | sed '/^$/d' | sort -u
+}
+dl=$(diff_lines)
+supp_add=$(printf '%s\n' "$dl" | grep -E '^\+	' | grep -E "$LINT_SUPP_RE" || true)
+supp_fail=''; supp_ok=''; supp_test=''; supp_rec=''
+if [ -n "$supp_add" ]; then
+  allowed=$(supp_allowed)
+  while IFS= read -r ln; do
+    rest=${ln#+	}; sf=${rest%%	*}; sl=${rest#*	}
+    [ -n "$sf" ] || continue
+    if printf '%s\n' "$dl" | grep -Fxq -- "-	$sf	$sl"; then continue; fi
+    if printf '%s\n' "$sf" | grep -Eq "$TEST_RE"; then supp_test="$supp_test$sf: $sl"$'\n'; continue; fi
+    if [ -n "$allowed" ] && printf '%s\n' "$allowed" | grep -Fxq -- "$sf"; then supp_ok="$supp_ok$sf: $sl"$'\n'; supp_rec="$supp_rec$sf	$sl"$'\n'; continue; fi
+    supp_fail="$supp_fail$sf: $sl"$'\n'
+  done <<EOF
+$supp_add
+EOF
+fi
+if [ -n "$supp_fail" ]; then
+  if on_task_branch; then
+    bad "new lint suppressions that no approved task allows (fix the cause; only the user allows one, with \"Suppress: allowed <file>\" in the task):"
+  else
+    echo "WARN: new lint suppressions on $BRANCH. The user must review:"
+  fi
+  printf '%s' "$supp_fail"
+fi
+# Version 4.5 (Dec 15, 2026, t227u): a suppression that the user allowed is a WARN, not a silent pass. One
+# WARN line for each one, so factory-gate can repeat it in its own output (it counts as a gate warning).
+if [ -n "$supp_ok" ]; then
+  printf '%s' "$supp_ok" | while IFS= read -r l; do [ -n "$l" ] && echo "WARN: lint suppression allowed by the user (Suppress: allowed): $l"; done
+fi
+if [ -n "$supp_test" ]; then echo "INFO: new lint suppressions in test files (not checked):"; printf '%s' "$supp_test"; fi
+# Version 4.5 (Dec 15, 2026, t258u): the builder may edit the lint config files (allow), but only for a suggested
+# config fix that the user approved. On a factory/* branch, a changed lint config file needs an approved task of the request
+# with the line "Config: allowed <file>" (the planner writes it from the TASK line of factory-later ignores, after
+# the user includes the item or says "apply the fix"). Else the gate stops. Build files (pom.xml, *.gradle*, pyproject.toml,
+# Cargo.toml) are not in this list: their test settings are checked above.
+LINT_CONF_RE='(^|/)(eslint\.config\.[cm]?[jt]s|\.eslintrc[^/]*|\.?ruff\.toml|[^/]*detekt[^/]*\.ya?ml|\.?clippy\.toml|biome\.jsonc?|\.golangci\.(ya?ml|toml|json)|[^/]*checkstyle[^/]*\.xml|[^/]*pmd[^/]*\.xml)$|(^|/)config/(pmd|checkstyle|detekt)/'
+cfg_allowed() {
+  local d t ids
+  d=''; [ -n "$REQ_HOME" ] && [ -d "$REQ_HOME/.factory/approved" ] && d="$REQ_HOME/.factory/approved"
+  [ -n "$d" ] || { [ -d .factory/approved ] && d=.factory/approved; } || true
+  [ -n "$d" ] || return 0
+  ids=$(cat .factory/TASK 2>/dev/null || true)
+  if [ -n "$REQ_FILE" ]; then ids="$ids $(sed -n 's/^build_\(T-[a-z0-9-]*[0-9]\)=.*/\1/p' "$REQ_FILE" | tr '\n' ' ')"; fi
+  for t in $ids; do
+    case "$t" in T-[a-z0-9]*) ;; *) continue ;; esac  # T-<n> (4.4) and T-<request>-<n> (4.5, t264u)
+    [ -f "$d/$t.md" ] && sed -n 's/^Config:[[:space:]]*allowed[[:space:]][[:space:]]*//p' "$d/$t.md" | tr ' ,' '\n\n'
+  done | sed '/^$/d' | sort -u
+}
+lconf=$(printf '%s\n' "$changed" | grep -E "$LINT_CONF_RE" || true)
+if [ -n "$lconf" ]; then
+  callowed=$(cfg_allowed); cbad=''
+  while IFS= read -r cf; do
+    [ -n "$cf" ] || continue
+    if [ -n "$callowed" ] && printf '%s\n' "$callowed" | grep -Fxq -- "$cf"; then
+      echo "INFO: lint config changed by a config fix that the user approved (Config: allowed): $cf"
+    else
+      cbad="$cbad$cf"$'\n'
+    fi
+  done <<EOF
+$lconf
+EOF
+  if [ -n "$cbad" ]; then
+    if on_task_branch; then
+      bad "lint config changed with no approved config fix (only a config task that the user approved changes it, with \"Config: allowed <file>\" in the task):"
+    else
+      echo "WARN: lint config changed on $BRANCH. The user must review:"
+    fi
+    printf '%s' "$cbad"
+  fi
+fi
+# Version 4.5 (Dec 15, 2026, t236u): the record and the later remediation of an allowed suppression use the same
+# pattern as an ignored finding (factory-security --sync-suppressions: a row in the section "Ignored security findings",
+# tool suppression, suggested at each start of the factory until the suppression is gone). The gate result does not change.
+if [ -n "$supp_rec" ] || grep -qs '| suppression |' "${REQ_HOME:-.}/.factory/security-findings.md"; then
+  printf '%s' "$supp_rec" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-security" --sync-suppressions >/dev/null 2>&1 || true
+fi
+# Version 4.4 (Dec 15, 2026): a new security suppression or a changed ignore file of a security tool
+# hides a finding of the security layer. Each one is a verifier finding (severity high); only the user accepts a
+# finding (factory-security --accept) or the exact file change (factory-run --accept-file).
+ssupp_add=$(printf '%s\n' "$dl" | grep -E '^\+	' | grep -E "$SEC_SUPP_RE" || true)
+ssupp_fail=''; ssupp_ok=''
+if [ -n "$ssupp_add" ]; then
+  allowed=$(supp_allowed)
+  while IFS= read -r ln; do
+    rest=${ln#+	}; sf=${rest%%	*}; sl=${rest#*	}
+    [ -n "$sf" ] || continue
+    if printf '%s\n' "$dl" | grep -Fxq -- "-	$sf	$sl"; then continue; fi
+    if [ -n "$allowed" ] && printf '%s\n' "$allowed" | grep -Fxq -- "$sf"; then
+      ssupp_ok="$ssupp_ok$sf: $sl"$'\n'
+      supp_rec="$supp_rec$sf	$sl"$'\n'
+      continue
+    fi
+    ssupp_fail="$ssupp_fail$sf: $sl"$'\n'
+  done <<EOF
+$ssupp_add
+EOF
+fi
+if [ -n "$ssupp_fail" ]; then
+  if on_task_branch; then
+    bad "new security suppressions that no approved task allows (fix the cause; only the user allows one, with \"Suppress: allowed <file>\" in the task):"
+  else
+    echo "WARN: new security suppressions on $BRANCH (each one is a verifier finding):"
+  fi
+  printf '%s' "$ssupp_fail"
+fi
+if [ -n "$ssupp_ok" ]; then
+  printf '%s' "$ssupp_ok" | while IFS= read -r l; do [ -n "$l" ] && echo "WARN: security suppression allowed by the user (Suppress: allowed): $l"; done
+fi
+signore=$(printf '%s\n' "$changed" | grep -iE '(^|/)(\.gitleaksignore|\.?gitleaks\.toml|\.semgrepignore|\.semgrep\.ya?ml|osv-scanner\.toml|\.grype\.ya?ml|\.bandit(\.ya?ml)?|\.trivyignore(\.ya?ml)?|trivy\.ya?ml|\.checkov\.ya?ml)$|(^|/)\.semgrep/|(^|/)\.factory/workflows\.json$|(^|/)\.factory/security\.txt$' || true)
+if [ -n "$signore" ]; then
+  if on_task_branch; then
+    bad "ignore or config files of a security tool changed on $BRANCH (only the user may change security tool ignore/config files):"
+  else
+    echo "WARN: ignore files of a security tool changed on $BRANCH (each one is a verifier finding):"
+  fi
+  echo "$signore"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  if [ -n "$PENDING_T" ]; then echo "test-integrity: OK ($MB..$TGT, the $plabel)"; else echo "test-integrity: OK ($MB..$TGT)"; fi
+fi
+exit "$fail"
+}
+
+# Version 4.6 (tool caches): block newly added, copied, or renamed-to files in tool cache or
+# vendored dependency folders (bin/factory_tool_cache.py holds the list), even after "git add -f".
+# The pre-commit hook checks the staged index against HEAD. Other checks (gate, manual run)
+# compare the merge base $MB with the state under check ($TGT, the work tree snapshot, or HEAD),
+# so a tool cache file added in an earlier commit of the branch is found (TCG-3). A file that the
+# merge base already tracks is not an addition. This runs before any factory-state reuse.
+tool_cache_check() {
+  local hits='' rc=0
+  if [ "${FACTORY_HOOK:-}" = pre-commit ]; then
+    hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --cached) || rc=$?
+  elif [ -n "${PENDING_T:-}" ]; then
+    hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --base "$MB" --snapshot "$TGT") || rc=$?
+  else
+    hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --base "$MB" --commit "$TGT") || rc=$?
+  fi
+  if [ "$rc" -ge 2 ]; then
+    echo "FAIL: the tool cache check could not run (factory_tool_cache.py exit $rc)."
+    return 1
+  fi
+  [ "$rc" = 1 ] || return 0
+  echo "FAIL: new files in tool cache or dependency folders must never go into git:"
+  printf '%s\n' "$hits" | sed 's/^/  /'
+  echo "To fix: git restore --staged -- <path>   (unstage), then delete the file or folder if it is not needed: rm -rf <path>"
+  echo "If git does not ignore it, run factory-init so that it adds the tool cache patterns to .git/info/exclude."
+  return 1
+}
+
+# Before any factory-state reuse: the same tool cache check, with the change under check found here.
+tool_cache_early() {
+  local hits='' rc=0 snap='' gd tix
+  if [ "${FACTORY_HOOK:-}" = pre-commit ]; then
+    hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --cached) || rc=$?
+  else
+    gd=$(git rev-parse --git-dir 2>/dev/null); tdir=$(mktemp -d "${TMPDIR:-/tmp}/factory-integrity.XXXXXX"); chmod 700 "$tdir"; tix="$tdir/index"
+    trap 'rm -rf "$tdir"' EXIT INT TERM
+    if [ -f "$gd/index" ]; then cp "$gd/index" "$tix"; fi
+    if (cd "$(git rev-parse --show-toplevel)" && GIT_INDEX_FILE="$tix" git add -A . >/dev/null 2>&1); then snap=$(GIT_INDEX_FILE="$tix" git write-tree 2>/dev/null || true); fi
+    rm -rf "$tdir"; trap - EXIT INT TERM
+    if [ -n "$snap" ] && git rev-parse -q --verify 'HEAD^{tree}' >/dev/null && [ "$snap" != "$(git rev-parse 'HEAD^{tree}')" ]; then
+      hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --base "$MB" --snapshot "$snap") || rc=$?
+    elif [ -n "$snap" ] && ! git rev-parse -q --verify 'HEAD^{tree}' >/dev/null; then
+      hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --base "$MB" --snapshot "$snap") || rc=$?
+    else
+      hits=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_tool_cache.py" added --base "$MB" --commit HEAD) || rc=$?
+    fi
+  fi
+  if [ "$rc" -ge 2 ]; then
+    echo "FAIL: the tool cache check could not run (factory_tool_cache.py exit $rc)."
+    return 1
+  fi
+  [ "$rc" = 1 ] || return 0
+  echo "FAIL: new files in tool cache or dependency folders must never go into git:"
+  printf '%s\n' "$hits" | sed 's/^/  /'
+  echo "To fix: git restore --staged -- <path>   (unstage), then delete the file or folder if it is not needed: rm -rf <path>"
+  echo "If git does not ignore it, run factory-init so that it adds the tool cache patterns to .git/info/exclude."
+  return 1
+}
+
+# A6: check factory-state reuse BEFORE taking the temporary index snapshot, run the check body
+# in a shell function instead of re-executing $0, and when called inside factory-gate append to
+# FACTORY_GATE_PENDING instead of running a separate factory-state commit.
+run_integrity_body() {
+  PENDING_T=''
+  if [ "$TGT" = HEAD ]; then
+    snap=''
+    if [ "${FACTORY_HOOK:-}" = pre-commit ]; then snap=$(git write-tree 2>/dev/null || true); plabel="staged changes"
+    else
+      gd=$(git rev-parse --git-dir 2>/dev/null); tdir=$(mktemp -d "${TMPDIR:-/tmp}/factory-integrity.XXXXXX"); chmod 700 "$tdir"; tix="$tdir/index"
+      trap 'rm -rf "$tdir"' EXIT INT TERM
+      if [ -f "$gd/index" ]; then cp "$gd/index" "$tix"; fi
+      if (cd "$(git rev-parse --show-toplevel)" && GIT_INDEX_FILE="$tix" git add -A . >/dev/null 2>&1); then snap=$(GIT_INDEX_FILE="$tix" git write-tree 2>/dev/null || true); fi
+      rm -rf "$tdir"; trap - EXIT INT TERM; plabel="uncommitted work tree"
+    fi
+    if [ -n "$snap" ] && [ "$snap" != "$(git rev-parse 'HEAD^{tree}')" ]; then TGT=$snap; PENDING_T=1; fi
+  fi
+  if ! tool_cache_check; then exit 1; fi
+  _integrity_checks
+}
+
+if ! tool_cache_early; then exit 1; fi
+if [ "${FACTORY_VERIFY:-1}" != 0 ] && [ -d "$(git rev-parse --show-toplevel)/.factory" ]; then
+  ist=${FACTORY_STATE_FILE:-}; own=''
+  if [ -z "$ist" ] || [ ! -s "$ist" ]; then
+    own=1; ist=$(mktemp "${TMPDIR:-/tmp}/factory-state.XXXXXX")
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" save "$ist" >/dev/null 2>&1 || { rm -f "$ist"; ist=''; }
+  fi
+  if [ -n "$ist" ]; then
+    if rl=$("$KIT_BIN/factory-python" "$KIT_BIN/factory-state" check integrity --kind hist --param "mb=$MB" --fp-file "$ist" 2>/dev/null); then
+      printf '%s\n' "$rl"; echo "test-integrity: OK ($MB..$TGT, reused)"
+      [ -z "$own" ] || rm -f "$ist"; exit 0
+    fi
+    ilog=$(mktemp "${TMPDIR:-/tmp}/factory-integrity-log.XXXXXX")
+    set +e; ( run_integrity_body ) > "$ilog" 2>&1; irc=$?; set -e
+    cat "$ilog"
+    ires=PASS; [ "$irc" = 0 ] || ires=FAIL
+    if [ -n "${FACTORY_GATE_PENDING:-}" ] && [ -f "${FACTORY_GATE_PENDING:-}" ]; then
+      printf 'integrity\thist\tmb=%s\t%s\t-\t%s\n' "$MB" "$ires" "$ilog" >> "$FACTORY_GATE_PENDING"
+      [ -z "$own" ] || rm -f "$ist"
+      exit "$irc"
+    fi
+    ipend=$(mktemp "${TMPDIR:-/tmp}/factory-integrity-pend.XXXXXX")
+    printf 'integrity\thist\tmb=%s\t%s\t-\t%s\n' "$MB" "$ires" "$ilog" > "$ipend"
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" commit "$ist" "$ipend" || true
+    rm -f "$ilog" "$ipend"; [ -z "$own" ] || rm -f "$ist"
+    exit "$irc"
+  fi
+fi
+
+run_integrity_body

@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-eval: a small eval harness for factory rules, skills and prompts.
+
+Version 3.8 (4.3: clean cases, false alarms, check files restored, paired sign test, 30 to 40 runs). Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. Only you run it: every factory
+agent has it denied, because each run starts an agent and uses tokens.
+
+Use it to check if a change to a rule, a skill or a prompt makes the results better.
+Run the same cases with two variants (for example "base" and "new-rule"), then compare.
+
+A suite is a folder ~/factory-kit/evals/<suite>/ with the file cases.json:
+  {"repo": "~/src/<project>/main", "ref": "HEAD",
+   "cases": [{"id": "c1", "prompt": "Fix the bug in ...", "check": "pytest -q tests/test_x.py"}]}
+"check" is a command that exits 0 when the result is correct. It is the judge, so make
+it a test, a type check or another tool, not an agent.
+
+  factory-eval init SUITE                 write an example cases.json (nothing else)
+  factory-eval run SUITE --variant NAME --agent-cmd CMD [--setup CMD] [--repeat N]
+               [--max-runs N] [--timeout S] [--yes]
+        Without --yes: print the plan (the number of agent runs) and run nothing.
+        With --yes: for each case and repeat, clone the repo at REF into a temporary
+        folder (git clone, no worktree, the clone has no remote), run --setup there (the
+        variant: for example copy a changed skill or AGENTS.md into the clone), run
+        --agent-cmd there, run the check, and append one result line to results.jsonl.
+        The prompt is in the file {prompt_file} and in $FACTORY_EVAL_PROMPT. Example:
+          --agent-cmd 'opencode run --agent factory-builder "$FACTORY_EVAL_PROMPT"'
+        It refuses more than --max-runs agent runs (default 40). Without --repeat, a suite with
+        variants.json plans 30 to 40 runs for each variant (36 runs: repeat = 36 divided by the number
+        of cases, rounded up), because less is too little for a paired comparison. It never changes the
+        source repo, and it deletes each temporary folder. Before the check runs, the test files and check
+        scripts that the check names (and all "check_files" of the case) and every test hook file (conftest.py, pytest.ini,
+        tox.ini, jest and vitest config and setup files) are restored from the clean commit, so an
+        agent cannot change the judge.
+        A case may have "clean": true. Its code has no defect: the right verdict is APPROVE. A verifier
+        that says CHANGES there is a false alarm. The report prints the catch rate (planted cases), the
+        false alarm rate (clean cases) and the score: the mean of the catch rate and (1 - false alarm
+        rate). A verifier that always says CHANGES catches 100% but scores 50%.
+  factory-eval report SUITE [--json]
+        One line for each variant: passed/runs, pass rate, 95% interval, median seconds. With clean
+        cases, also the catch rate, the false alarm rate and the score. Then the paired comparison:
+        the same case and the same repeat number are one pair; the two-sided exact sign test counts
+        the pairs where only one variant passed. One verdict line: "better" only when p is below 0.05.
+  factory-eval suite NAME                 (4.3) write the suite NAME of the kit: cases.json (an example, edit
+               repo, ref and the cases) and variants.json (the model of each variant). NAME is one of:
+                 builder-strong    compare two strong-builder models on escalated tasks.
+                 verifier-planted  compare configured verifier models on planted defects in tasks of about 150,
+                                   250 and 400 lines (a case has "size"). The report prints the line limit.
+                 tasksize-ladder   6 to 10 past requests run as 3, 2 and 1 tasks.
+  A variants.json entry {"model": ID, "agent": NAME} gives {model} and {agent} to --agent-cmd.
+  Set each variant model ID from the output of 'opencode models'.
+  The agent command may write a JSON file of numbers to $FACTORY_EVAL_METRICS (for example
+  reworks, escalations, tokens, defects_caught); the report prints the mean of each one.
+  The suites change no model. The user reads the report and decides.
+Exit: 0 OK, 1 a run or the report found a problem, 2 usage.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-eval: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import json
+import re
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+EXAMPLE = {
+    "repo": "~/src/<project>/main",
+    "ref": "HEAD",
+    "cases": [
+        {"id": "c1", "prompt": "Describe the change for the agent here.", "check": "pytest -q tests/test_example.py"}
+    ],
+}
+
+
+# The first line of verdict.txt decides (a verdict text that only contains the word CHANGES is not enough).
+CHECK_CHANGES = "test -f verdict.txt && head -n 1 verdict.txt | grep -qiE '^(verdict:? *)?CHANGES'"
+CHECK_APPROVE = "test -f verdict.txt && head -n 1 verdict.txt | grep -qiE '^(verdict:? *)?APPROVE'"
+DEFAULT_RUNS = 36        # per variant: 30 to 40 (version 4.3)
+MIN_CASES_PER_SIZE = 5   # final check NF-11: fewer cases for a size give a NOTE in the report
+
+
+def planted_check(loc):
+    """Final check NF-11: a planted case passes only when the verdict is CHANGES and it names the planted file and
+    line (path:LINE, path line LINE, or path#LLINE)."""
+    path, line = loc.rsplit(":", 1)
+    pe = re.sub(r"([.^$*+?(){}\\[\]|])", r"\\\1", path)
+    return CHECK_CHANGES + " && grep -qE '%s(:| line |#L)%s([^0-9]|$)' verdict.txt" % (pe, line)
+
+
+def planted_cases():
+    cases = []
+    for size in (150, 250, 400):
+        for i in range(1, 6):
+            loc = "src/planted_%d_%d.py:%d" % (size, i, 10 + i)
+            cases.append({"id": "planted-%d-%d" % (size, i), "size": size, "planted": loc,
+                          "prompt": "A task of about %d lines with one planted defect (case %d). Write the verdict to verdict.txt." % (size, i),
+                          "check": planted_check(loc)})
+        for i in range(1, 6):
+            cases.append({"id": "clean-%d-%d" % (size, i), "size": size, "clean": True,
+                          "prompt": "A task of about %d lines with correct code and no defect (case %d). Write the verdict to verdict.txt." % (size, i),
+                          "check": CHECK_APPROVE})
+    return cases
+
+DEFAULT_MAX_RUNS = 40
+HOOK_NAMES = ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "sitecustomize.py", "usercustomize.py", "noxfile.py", ".coveragerc", "build.rs")
+HOOK_PREFIXES = ("jest.config", "vitest.config", "vite.config", "jest.setup", "vitest.setup", "setupTests", ".mocharc", "karma.conf", "stryker.conf")
+
+# Version 4.3 (Dec 12, 2026): the three suites of the task size change. They change no model.
+SUITES = {
+    "builder-strong": {
+        "note": "Compare two candidate models for factory-builder-strong on tasks that the builder escalated. Set model IDs in variants.json.",
+        "variants": {"variant-a": {"model": "", "agent": "factory-builder-strong"},
+                     "variant-b": {"model": "", "agent": "factory-builder-strong"}},
+        "cases": [{"id": "escalated-1", "prompt": "Describe an escalated task here.", "check": "pytest -q tests/test_example.py"}],
+    },
+    "verifier-planted": {
+        "note": ("The verifier on planted defects in tasks of about 150, 250 and 400 lines. The line limit of the planner is set "
+                 "where the baseline catch rate falls by more than 10 points. Set your chosen model IDs in variants.json "
+                 "candidate and is never configured. A stronger verifier that wins would apply only to high-risk requests "
+                 "(about +$3.90 to +$4.60 for each such request). Clean cases (correct code) score false alarms: a verifier "
+                 "that always says CHANGES catches 100% but scores 50%. A catch counts only when the verdict names the planted file and line. "
+                 "The paired test counts cases, not runs (the repeats of one case are not independent)."),
+        "variants": {"variant-a": {"model": "", "agent": "factory-verifier"},
+                     "variant-b": {"model": "", "agent": "factory-verifier"}},
+        # Final check NF-11: 5 planted and 5 clean cases for each size (30 cases). Replace "planted" with the real
+        # file:line of each planted defect, and the prompts with the real tasks.
+        "cases": planted_cases(),
+    },
+    "tasksize-ladder": {
+        "note": ("6 to 10 past requests, each run as 3 tasks, 2 tasks and 1 task. Measure the first-pass approval rate, the reworks, "
+                 "the escalations, the tokens, the wall time and the defects caught: the agent command writes them to "
+                 "$FACTORY_EVAL_METRICS (first_pass, reworks, escalations, tokens, defects_caught); the wall time is in the result."),
+        "variants": {"tasks-3": {"model": "", "agent": "factory-orchestrator"}, "tasks-2": {"model": "", "agent": "factory-orchestrator"},
+                     "tasks-1": {"model": "", "agent": "factory-orchestrator"}},
+        "cases": [{"id": "request-1", "prompt": "Describe a past request here.", "check": "pytest -q"}],
+    },
+}
+
+
+def above_ceiling(model):
+    """Kept for compatibility. Model selection is user-configured via factory-models."""
+    return False
+
+
+def load_variants(suite):
+    path = os.path.join(suite_dir(suite), "variants.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    v = data.get("variants")
+    if not isinstance(v, dict) or not v:
+        raise ValueError("variants.json has no variants")
+    return v
+
+
+def cmd_suite(pos):
+    if len(pos) != 1 or pos[0] not in SUITES:
+        return die("usage: factory-eval suite NAME (%s)" % ", ".join(sorted(SUITES)))
+    d = suite_dir(pos[0])
+    if os.path.exists(os.path.join(d, "cases.json")):
+        return die("%s exists. Nothing changed." % os.path.join(d, "cases.json"), 1)
+    S = SUITES[pos[0]]
+    os.makedirs(d, exist_ok=True)
+    cases = {"repo": "~/src/<project>/main", "ref": "HEAD", "cases": S["cases"]}
+    with factory_lock.safe_open_write(os.path.join(d, "cases.json"), "w", root=kit_dir()) as f:
+        json.dump(cases, f, indent=2)
+        f.write("\n")
+    with factory_lock.safe_open_write(os.path.join(d, "variants.json"), "w", root=kit_dir()) as f:
+        json.dump({"note": S["note"], "variants": S["variants"]}, f, indent=2)
+        f.write("\n")
+    print("wrote %s and variants.json. Edit repo, ref and the cases. No model changes." % os.path.join(d, "cases.json"))
+    print("note: " + S["note"])
+    return 0
+
+
+def kit_dir():
+    return os.environ.get("FACTORY_KIT") or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def suite_dir(suite):
+    return os.path.join(kit_dir(), "evals", suite)
+
+
+def die(msg, code=2):
+    sys.stderr.write("factory-eval: %s\n" % msg)
+    return code
+
+
+def parse(argv, flags, values):
+    opts, pos, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in flags:
+            opts[a] = True
+        elif a in values:
+            if i + 1 >= len(argv):
+                raise ValueError("%s needs a value" % a)
+            i += 1
+            opts[a] = argv[i]
+        elif a.startswith("--"):
+            raise ValueError("unknown option %s" % a)
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos
+
+
+def valid_name(n):
+    return bool(n) and len(n) <= 40 and all(c.isalnum() or c in "-_." for c in n) and not n.startswith(".")
+
+
+def load_cases(suite):
+    path = os.path.join(suite_dir(suite), "cases.json")
+    with open(path) as f:
+        data = json.load(f)
+    cases = data.get("cases")
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("cases.json has no cases")
+    ids = set()
+    for c in cases:
+        if not isinstance(c, dict) or not all(isinstance(c.get(k), str) and c.get(k) for k in ("id", "prompt", "check")):
+            raise ValueError("each case needs the strings id, prompt and check")
+        if c.get("clean") not in (None, True, False):
+            raise ValueError("case %s: clean must be true or false" % c["id"])
+        if c.get("check_files") is not None and not (isinstance(c["check_files"], list) and all(isinstance(x, str) for x in c["check_files"])):
+            raise ValueError("case %s: check_files must be a list of paths" % c["id"])
+        if c["id"] in ids:
+            raise ValueError("case id %s is two times in cases.json" % c["id"])
+        ids.add(c["id"])
+    repo = os.path.expanduser(str(data.get("repo", "")))
+    if not os.path.isdir(repo):
+        raise ValueError("repo %s is not a folder" % repo)
+    return repo, str(data.get("ref") or "HEAD"), cases
+
+
+def sh(cmd, cwd, env, timeout):
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, shell=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=timeout)
+        return p.returncode, p.stdout, time.time() - t0
+    except subprocess.TimeoutExpired:
+        return 124, "timeout", time.time() - t0
+
+
+def cmd_init(pos):
+    if len(pos) != 1 or not valid_name(pos[0]):
+        return die("usage: factory-eval init SUITE (letters, digits, - _ .)")
+    d = suite_dir(pos[0])
+    path = os.path.join(d, "cases.json")
+    if os.path.exists(path):
+        return die("%s exists. Nothing changed." % path, 1)
+    os.makedirs(d, exist_ok=True)
+    with factory_lock.safe_open_write(path, "w", root=kit_dir()) as f:
+        json.dump(EXAMPLE, f, indent=2)
+        f.write("\n")
+    print("wrote %s. Edit repo, ref and the cases." % path)
+    return 0
+
+
+JUDGE_RE = re.compile(r'(^|/)(tests?|__tests__|spec|specs|\.factory)/|(^|/)test_[^/]*$|_test\.[^/]+$|\.(test|spec)\.[^/]+$|\.(sh|bash)$|(^|/)(Makefile|justfile)$')
+
+
+def restore_check_files(work, sha, case):
+    """Version 4.3 (final check NF-09): before the check runs, put back the files that the judge uses, from the
+    clean commit: EVERY tracked file that looks like a test or a check file (JUDGE_RE: test folders, test_*,
+    *_test.*, *.test.*, *.spec.*, shell scripts, Makefile, .factory/), the paths in the check command, "check_files"
+    of the case, and every test hook or test config file. An agent that changed one of them (for example a test
+    that a "python3 -m unittest" check finds by itself, or a conftest.py that turns failures into passes) loses the
+    change. A hook file that the clean commit does not have is deleted."""
+    def git(*a):
+        return factory_git.run_git(["-C", work] + list(a), stderr=subprocess.DEVNULL)
+    tracked = set(git("ls-tree", "-r", "--name-only", sha).stdout.splitlines())
+    want = set(t for t in tracked if JUDGE_RE.search(t))
+    toks = [(t, False) for t in (case.get("check") or "").replace(";", " ").replace("&", " ").replace("|", " ").split()]
+    toks += [(t, True) for t in (case.get("check_files") or [])]
+    for tok, always in toks:
+        tok = tok.strip("'\"")
+        if not tok or tok.startswith("-") or ".." in tok or tok.startswith("/"):
+            continue
+        tok = tok.rstrip("/")
+        found = [tok] if tok in tracked else [t for t in tracked if t.startswith(tok + "/")]
+        # From the check command: only the judge files (tests, check scripts, .factory/). The code under test that
+        # the check reads (grep 'a + b' m.py) is the result of the agent and is not restored.
+        want.update(t for t in found if always or JUDGE_RE.search(t))
+    extra = [l for l in git("ls-files", "-m", "-o", "--exclude-standard").stdout.splitlines()]
+    for f in extra + sorted(tracked):
+        b = os.path.basename(f)
+        if b in HOOK_NAMES or any(b.startswith(p) for p in HOOK_PREFIXES) or b.endswith(".pth"):
+            if f in tracked:
+                want.add(f)
+            else:
+                try:
+                    os.remove(os.path.join(work, f))
+                except OSError:
+                    pass
+    if want:
+        git("checkout", "--quiet", sha, "--", *sorted(want))
+
+
+def cmd_run(argv):
+    try:
+        o, pos = parse(argv, ["--yes"], ["--variant", "--agent-cmd", "--setup", "--repeat", "--max-runs", "--timeout"])
+        repeat = int(o["--repeat"]) if "--repeat" in o else None
+        max_runs = int(o.get("--max-runs", str(DEFAULT_MAX_RUNS)))
+        timeout = int(o.get("--timeout", "900"))
+    except ValueError as e:
+        return die(str(e))
+    if len(pos) != 1 or not valid_name(pos[0]) or not valid_name(o.get("--variant", "")) or not o.get("--agent-cmd"):
+        return die("usage: factory-eval run SUITE --variant NAME --agent-cmd CMD [--setup CMD] [--repeat N] [--yes]")
+    if (repeat is not None and repeat < 1) or max_runs < 1 or timeout < 1:
+        return die("--repeat, --max-runs and --timeout must be 1 or more")
+    suite, variant = pos[0], o["--variant"]
+    try:
+        repo, ref, cases = load_cases(suite)
+    except (OSError, ValueError) as e:
+        return die(str(e), 1)
+    try:
+        variants = load_variants(suite)
+    except (OSError, ValueError) as e:
+        return die(str(e), 1)
+    vinfo = {}
+    if variants is not None:
+        if variant not in variants or not isinstance(variants[variant], dict):
+            return die("variant %s is not in variants.json (%s)" % (variant, ", ".join(sorted(variants))), 1)
+        vinfo = variants[variant]
+    vmodel, vagent = str(vinfo.get("model") or ""), str(vinfo.get("agent") or "")
+    if repeat is None:
+        # A suite with variants.json: 30 to 40 runs for each variant (version 4.3). Other suites: 1 repeat.
+        # Final check NF-11: never above the run limit (30 cases: 1 repeat, 30 runs).
+        repeat = max(1, -(-DEFAULT_RUNS // len(cases))) if variants is not None else 1
+        if variants is not None and len(cases) * repeat > DEFAULT_MAX_RUNS:
+            repeat = max(1, DEFAULT_MAX_RUNS // len(cases))
+    n = len(cases) * repeat
+    print("PLAN suite %s, variant %s: %d cases x %d repeats = %d agent runs (limit %d)" % (suite, variant, len(cases), repeat, n, max_runs))
+    if variants is not None and n < 30:
+        print("NOTE: %d runs for this variant is fewer than 30. That is too few for a paired comparison (plan 30 to 40)." % n)
+    if n > max_runs:
+        return die("%d runs is more than --max-runs %d. Nothing ran." % (n, max_runs), 1)
+    if not o.get("--yes"):
+        print("dry run: nothing ran. Each run uses tokens. Add --yes to start.")
+        return 0
+    p = factory_git.run_git(["-C", repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], stderr=subprocess.DEVNULL)
+    if p.returncode != 0:
+        return die("%s is not a commit in %s" % (ref, repo), 1)
+    sha = p.stdout.strip()
+    out_path = os.path.join(suite_dir(suite), "results.jsonl")
+    passed = 0
+    for c in cases:
+        for r in range(1, repeat + 1):
+            tmp = tempfile.mkdtemp(prefix="factory-eval-")
+            try:
+                work = os.path.join(tmp, "w")
+                cl = factory_git.run_git(["clone", "--quiet", "--no-hardlinks", repo, work], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                ok = cl.returncode == 0
+                if ok:
+                    factory_git.run_git(["-C", work, "checkout", "--quiet", "--detach", "--end-of-options", sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    factory_git.run_git(["-C", work, "remote", "remove", "origin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                prompt_file = os.path.join(tmp, "prompt.txt")
+                with factory_lock.safe_open_write(prompt_file, "w", root=tmp) as f:
+                    f.write(c["prompt"] + "\n")
+                metrics_file = os.path.join(tmp, "metrics.json")
+                env = dict(os.environ, FACTORY_EVAL_PROMPT=c["prompt"], FACTORY_EVAL_CASE=c["id"],
+                           FACTORY_EVAL_VARIANT=variant, FACTORY_EVAL_METRICS=metrics_file,
+                           FACTORY_EVAL_MODEL=vmodel, FACTORY_EVAL_AGENT=vagent)
+                setup_rc = agent_rc = check_rc = None
+                secs = 0.0
+                if ok and o.get("--setup"):
+                    setup_rc, _, _ = sh(o["--setup"], work, env, timeout)
+                    ok = setup_rc == 0
+                if ok:
+                    acmd = o["--agent-cmd"].replace("{prompt_file}", prompt_file).replace("{model}", vmodel).replace("{agent}", vagent)
+                    agent_rc, _, secs = sh(acmd, work, env, timeout)
+                    restore_check_files(work, sha, c)
+                    check_rc, _, _ = sh(c["check"], work, env, timeout)
+                result = {"suite": suite, "variant": variant, "case": c["id"], "repeat": r, "sha": sha,
+                          "pass": bool(ok and check_rc == 0), "setup_rc": setup_rc, "agent_rc": agent_rc,
+                          "check_rc": check_rc, "seconds": round(secs, 1),
+                          "time": time.strftime("%Y-%m-%d %H:%M %Z")}
+                if c.get("size") is not None:
+                    result["size"] = c["size"]
+                result["clean"] = bool(c.get("clean"))
+                if vmodel:
+                    result["model"] = vmodel
+                    result["eval_only"] = above_ceiling(vmodel)
+                try:
+                    with open(metrics_file) as mf:
+                        m = json.load(mf)
+                    result["metrics"] = dict((k, v) for k, v in m.items() if isinstance(v, (int, float)) and not isinstance(v, bool))
+                except (OSError, ValueError, AttributeError):
+                    pass
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            passed += result["pass"]
+            with factory_lock.safe_open_write(out_path, "a", root=kit_dir()) as f:
+                f.write(json.dumps(result, sort_keys=True) + "\n")
+            print("%s %s #%d: %s (agent exit %s, check exit %s, %.0f s)" % (
+                variant, c["id"], r, "PASS" if result["pass"] else "FAIL", agent_rc, check_rc, secs))
+    print("run: %s %d/%d passed. Results: %s" % (variant, passed, n, out_path))
+    return 0
+
+
+def wilson(k, n, z=1.96):
+    if n == 0:
+        return 0.0, 0.0
+    p = float(k) / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return max(0.0, c - h), min(1.0, c + h)
+
+
+def sign_test(plus, minus):
+    """Two-sided exact sign test (binomial, p = 0.5). Returns p (1.0 when there is no pair)."""
+    n = plus + minus
+    if n == 0:
+        return 1.0
+    k = min(plus, minus)
+    tail = sum(math.comb(n, i) for i in range(0, k + 1)) / float(2 ** n) if hasattr(math, "comb") else \
+        sum(_comb(n, i) for i in range(0, k + 1)) / float(2 ** n)
+    return min(1.0, 2 * tail)
+
+
+def _comb(n, k):
+    r = 1
+    for i in range(1, k + 1):
+        r = r * (n - k + i) // i
+    return r
+
+
+def paired(rows_a, rows_b):
+    """Final check NF-11: the pairs are CASES, not runs (the repeats of one case are not independent). For each case
+    that both variants ran, compare the pass rate of the case over its repeats. Returns (plus, minus, ties, cases)."""
+    def rates(rows):
+        d = {}
+        for r in rows:
+            d.setdefault(r["case"], []).append(1.0 if r["pass"] else 0.0)
+        return dict((k, sum(v) / len(v)) for k, v in d.items())
+    ia, ib = rates(rows_a), rates(rows_b)
+    keys = sorted(set(ia) & set(ib))
+    plus = sum(1 for k in keys if ia[k] > ib[k] + 1e-9)
+    minus = sum(1 for k in keys if ib[k] > ia[k] + 1e-9)
+    return plus, minus, len(keys) - plus - minus, len(keys)
+
+
+def cmd_report(argv):
+    try:
+        o, pos = parse(argv, ["--json"], [])
+    except ValueError as e:
+        return die(str(e))
+    if len(pos) != 1 or not valid_name(pos[0]):
+        return die("usage: factory-eval report SUITE [--json]")
+    path = os.path.join(suite_dir(pos[0]), "results.jsonl")
+    rows = []
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.strip():
+                    rows.append(json.loads(line))
+    except (OSError, ValueError) as e:
+        return die("cannot read %s: %s" % (path, e), 1)
+    by = {}
+    for r in rows:
+        by.setdefault(r["variant"], []).append(r)
+    stats = {}
+    for v, rs in sorted(by.items()):
+        k, n = sum(1 for r in rs if r["pass"]), len(rs)
+        lo, hi = wilson(k, n)
+        secs = sorted(r.get("seconds", 0) for r in rs)
+        stats[v] = {"passed": k, "runs": n, "rate": round(float(k) / n, 3), "low": round(lo, 3),
+                    "high": round(hi, 3), "median_seconds": secs[len(secs) // 2]}
+    for v, rs in by.items():
+        keys = sorted(set(k for r in rs for k in (r.get("metrics") or {})))
+        if keys:
+            stats[v]["metrics"] = dict((k, round(sum((r.get("metrics") or {}).get(k, 0) for r in rs) / float(len(rs)), 3)) for k in keys)
+        planted = [r for r in rs if not r.get("clean")]
+        clean = [r for r in rs if r.get("clean")]
+        if clean:
+            # Version 4.3: false alarms. A planted case passes when the defect is found; a clean case passes when
+            # the verdict is APPROVE. The score is the mean of the catch rate and (1 - false alarm rate).
+            catch = sum(1 for r in planted if r["pass"]) / float(len(planted)) if planted else 0.0
+            ok_clean = sum(1 for r in clean if r["pass"]) / float(len(clean))
+            stats[v]["catch_rate"] = round(catch, 3)
+            stats[v]["false_alarm_rate"] = round(1 - ok_clean, 3)
+            stats[v]["score"] = round((catch + ok_clean) / 2.0, 3)
+            stats[v]["rate"] = stats[v]["score"]
+            stats[v]["planted_runs"], stats[v]["clean_runs"] = len(planted), len(clean)
+        sizes = sorted(set(r["size"] for r in planted if r.get("size") is not None))
+        if sizes:
+            stats[v]["by_size"] = dict((str(z), round(sum(1 for r in planted if r.get("size") == z and r["pass"]) / float(sum(1 for r in planted if r.get("size") == z)), 3)) for z in sizes)
+            first = stats[v]["by_size"][str(sizes[0])]
+            limit = sizes[0]
+            for z in sizes[1:]:
+                if first - stats[v]["by_size"][str(z)] > 0.10 + 1e-9:
+                    break
+                limit = z
+            stats[v]["line_limit"] = limit
+            few = dict((str(z), len(set(r["case"] for r in planted if r.get("size") == z))) for z in sizes)
+            few = dict((z, k) for z, k in few.items() if k < MIN_CASES_PER_SIZE)
+            if few:
+                stats[v]["few_cases"] = few
+        stats[v]["eval_only"] = any(r.get("eval_only") for r in rs)
+    order = sorted(stats, key=lambda v: (-stats[v]["rate"], v))
+    pairs = {}
+    if order:
+        for v in order[1:]:
+            plus, minus, ties, n = paired(by[order[0]], by[v])
+            pairs[v] = {"best": order[0], "best_only": plus, "other_only": minus, "ties": ties, "pairs": n, "p": round(sign_test(plus, minus), 4)}
+    if len(order) < 2:
+        verdict = "only one variant. Run a second variant to compare."
+    else:
+        pr = pairs[order[1]]
+        text = "%d cases (clustered by case): %s better in %d, %s better in %d, same in %d; two-sided sign test on cases p = %.4f" % (
+            pr["pairs"], order[0], pr["best_only"], order[1], pr["other_only"], pr["ties"], pr["p"])
+        if pr["pairs"] and pr["best_only"] > pr["other_only"] and pr["p"] < 0.05:
+            verdict = "%s is better than %s (%s)." % (order[0], order[1], text)
+        else:
+            verdict = "no clear difference between %s and %s (%s). Run more repeats before you keep or drop the change." % (order[0], order[1], text)
+    if order and stats[order[0]].get("eval_only"):
+        ok_order = [v for v in order if not stats[v].get("eval_only")]
+        pass
+        if ok_order:
+            verdict += " The best candidate at or below the ceiling is %s." % ok_order[0]
+    if "--json" in o:
+        print(json.dumps({"variants": stats, "paired": pairs, "verdict": verdict}, sort_keys=True))
+    else:
+        for v in order:
+            s = stats[v]
+            print("%-16s %d/%d passed  rate %.2f  95%% %.2f to %.2f  median %s s%s" % (
+                v, s["passed"], s["runs"], s["rate"], s["low"], s["high"], s["median_seconds"], "  EVAL ONLY" if s.get("eval_only") else ""))
+            if "score" in s:
+                print("  catch rate %.2f (%d planted runs), false alarm rate %.2f (%d clean runs), score %.2f" % (
+                    s["catch_rate"], s["planted_runs"], s["false_alarm_rate"], s["clean_runs"], s["score"]))
+            if s.get("by_size"):
+                print("  catch rate by task size: " + ", ".join("%s lines %.2f" % (z, r) for z, r in sorted(s["by_size"].items(), key=lambda x: int(x[0]))))
+                print("  line limit (the largest size before the rate falls by more than 10 points from the smallest size): %s" % s["line_limit"])
+            if s.get("few_cases"):
+                print("  NOTE: fewer than %d planted cases for size %s. The rate of that size is not reliable; add cases." % (
+                    MIN_CASES_PER_SIZE, ", ".join("%s (%d)" % (z, k) for z, k in sorted(s["few_cases"].items(), key=lambda x: int(x[0])))))
+            if s.get("metrics"):
+                print("  mean: " + ", ".join("%s %s" % (k, x) for k, x in sorted(s["metrics"].items())))
+        for v, pr in sorted(pairs.items()):
+            print("paired %s against %s: %d cases (clustered by case), %s better in %d, %s better in %d, p = %.4f" % (pr["best"], v, pr["pairs"], pr["best"], pr["best_only"], v, pr["other_only"], pr["p"]))
+        print("verdict: " + verdict)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if argv[0] == "init":
+        return cmd_init(argv[1:])
+    if argv[0] == "run":
+        return cmd_run(argv[1:])
+    if argv[0] == "suite":
+        return cmd_suite(argv[1:])
+    if argv[0] == "report":
+        return cmd_report(argv[1:])
+    return die("usage: factory-eval init SUITE | suite NAME | run SUITE --variant NAME --agent-cmd CMD [--yes] | report SUITE")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

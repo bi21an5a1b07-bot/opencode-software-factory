@@ -1,0 +1,76 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-pi-run: headless Pi runner for factory-eval and scripted runs.
+set -eu
+export PYTHONDONTWRITEBYTECODE=1
+_self="${BASH_SOURCE[0]:-$0}"
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_kit_dir="$(cd -P -- "$_script_dir/.." 2>/dev/null && pwd -P)"
+# shellcheck source=/dev/null
+[ -r "$_script_dir/factory-env.sh" ] && . "$_script_dir/factory-env.sh"
+
+_agent="factory-builder"
+_model=""
+_cwd=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --agent) _agent="${2:-}"; shift 2 ;;
+    --model) _model="${2:-}"; shift 2 ;;
+    --cwd) _cwd="${2:-}"; shift 2 ;;
+    -ne|--no-extensions|--no-extensions=*)
+      echo "factory-pi-run: refusing '$1' because Pi security policy enforcement requires the factory extension." >&2
+      exit 2 ;;
+    --) shift; break ;;
+    -*) echo "factory-pi-run: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+case "$_agent" in
+  factory-*) ;;
+  *) _agent="factory-$_agent" ;;
+esac
+
+_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/factory"
+_prompt="$_cfg/rendered/pi/agents/${_agent}.md"
+_policy="$_cfg/rendered/pi/policy.json"
+if [ ! -r "$_prompt" ] || [ ! -r "$_policy" ]; then
+  echo "factory-pi-run: rendered Pi files missing under $_cfg/rendered/pi. Run: $_kit_dir/install --runtime pi" >&2
+  exit 1
+fi
+
+_tools=$("$_script_dir/factory-python" -c '
+import json, sys
+p = json.load(open(sys.argv[1]))
+a = (p.get("agents") or {}).get(sys.argv[2])
+if not a:
+    sys.exit(2)
+blocked = set(p.get("blocked_tools") or [])
+print(",".join(t for t in a.get("tools", []) if t not in blocked))
+' "$_policy" "$_agent") || { echo "factory-pi-run: unknown agent $_agent" >&2; exit 2; }
+
+if [ -z "$_model" ] && [ -r "$_cfg/rendered/pi/models.json" ]; then
+  _role="${_agent#factory-}"
+  _model=$("$_script_dir/factory-python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("agents") or {}).get(sys.argv[2],""))' "$_cfg/rendered/pi/models.json" "$_role" 2>/dev/null || true)
+fi
+
+if [ -n "$_cwd" ]; then
+  cd "$_cwd"
+fi
+
+export FACTORY_RUNTIME="pi"
+export FACTORY_PI_AGENT="$_agent"
+export FACTORY_PARALLEL_OWNER_PID="${FACTORY_PARALLEL_OWNER_PID:-$$}"
+
+if [ -n "$_model" ]; then
+  exec pi --mode json -p --no-session --model "$_model" --tools "$_tools" --system-prompt "$_prompt" --extension "$_kit_dir/pi/extensions/factory" -- "$@"
+else
+  exec pi --mode json -p --no-session --tools "$_tools" --system-prompt "$_prompt" --extension "$_kit_dir/pi/extensions/factory" -- "$@"
+fi

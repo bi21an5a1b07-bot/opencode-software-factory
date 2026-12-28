@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-callers: read-only static caller list for blast-radius checks (version 4.6).
+
+Usage:
+  factory-callers [--offset N | --offset=N] <start>..HEAD
+  factory-callers [--offset N | --offset=N] <start> <end>
+  factory-callers --help
+
+--offset N starts at the zero-based index N (default 0). Each page contains up to 60 symbols.
+
+Finds public symbols changed between <start> and <end> and lists files and lines at <end>
+that reference them, using git diff and git grep. Read-only. Never executes project code.
+Static scanning can miss dynamic imports, reflection, or string-based dispatch.
+"""
+import sys as _sys
+
+if _sys.version_info < (3, 14):  # the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run(
+            [_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+            stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
+        ).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write(
+        "factory-callers: Python 3.14 or newer is necessary; this is Python %d.%d. "
+        "Install it yourself: brew install python@3.14 (or: uv python install 3.14).\n"
+        % _sys.version_info[:2]
+    )
+    _sys.exit(2)
+
+import os
+import re
+import sys
+import os as _fg_os, sys as _fg_sys
+_fg_kb = _fg_os.path.dirname(_fg_os.path.realpath(__file__))
+if _fg_kb not in _fg_sys.path:
+    _fg_sys.path.insert(0, _fg_kb)
+import factory_git  # noqa: E402
+
+REV_RE = re.compile(r"^[A-Za-z0-9_./@^~-]+$")
+MAX_HITS_PER_SYM = 30
+MAX_SYMBOLS = 60
+
+# Public symbol extractors on added/removed diff lines or hunk headers
+SYM_PATTERNS = (
+    # Python: def name( or class Name or top-level UPPER_CONST =
+    re.compile(r"^def\s+([A-Za-z][A-Za-z0-9_]{2,})\s*\("),
+    re.compile(r"^async\s+def\s+([A-Za-z][A-Za-z0-9_]{2,})\s*\("),
+    re.compile(r"^class\s+([A-Za-z][A-Za-z0-9_]{2,})\b"),
+    re.compile(r"^([A-Z][A-Z0-9_]{2,})\s*="),
+    # JS / TS: export [default] [async] function|class|const|let|var|type|interface|enum Name
+    re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\b"),
+    # Rust: pub[(...)] [async] [unsafe] fn|struct|enum|trait|type|const|static|mod Name
+    re.compile(r"^pub(?:\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z][A-Za-z0-9_]{2,})\b"),
+    # Go: func [(recv)] UpperName( or type UpperName
+    re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]{2,})\s*\("),
+    re.compile(r"^type\s+([A-Z][A-Za-z0-9_]{2,})\b"),
+    # Java / Kotlin: public|protected ... class|interface|enum|record|fun|method Name
+    re.compile(r"^(?:public|protected)\s+(?:(?:static|final|abstract|synchronized|sealed|open|override|suspend)\s+)*(?:class|interface|enum|record|fun)\s+([A-Za-z][A-Za-z0-9_]{2,})\b"),
+    re.compile(r"^(?:public|protected)\s+(?:(?:static|final|abstract|synchronized|override)\s+)*[A-Za-z0-9_<>,\[\]?]+\s+([A-Za-z][A-Za-z0-9_]{2,})\s*\("),
+)
+
+# PO-9: Kotlin default-public functions/classes (skip private/internal)
+KOTLIN_NON_PUBLIC_RE = re.compile(r"^(?:private|internal)\b")
+KOTLIN_FUN_RE = re.compile(
+    r"^(?:(?:public|protected|override|suspend|inline|operator|infix|tailrec|open|final|abstract|external)\s+)*"
+    r"fun\s+(?:<[^>]+>\s*)?(?:[A-Za-z0-9_<>,?.]+\.)?([A-Za-z][A-Za-z0-9_]{2,})\s*\("
+)
+KOTLIN_TYPE_RE = re.compile(
+    r"^(?:(?:public|protected|data|sealed|open|final|abstract|enum|value|annotation)\s+)*"
+    r"(?:class|interface|object)\s+([A-Za-z][A-Za-z0-9_]{2,})\b"
+)
+
+# PO-9: Java method declaration pattern for enclosing-method fallback scan
+JAVA_PRIVATE_RE = re.compile(r"^private\b")
+JAVA_METHOD_RE = re.compile(
+    r"^(?:(?:public|protected|static|final|synchronized|abstract|default|native)\s+)*"
+    r"(?:<[^>]+>\s*)?[A-Za-z0-9_<>,\[\]?]+\s+([A-Za-z][A-Za-z0-9_]{2,})\s*\("
+)
+JAVA_KEYWORDS = {"if", "for", "while", "switch", "catch", "synchronized", "try", "else", "return", "new", "throw", "case"}
+
+SKIP_NAMES = {
+    "main", "init", "test", "setup", "teardown", "get", "set", "run",
+    "new", "from", "into", "default", "clone", "fmt", "drop", "toString",
+    "equals", "hashCode", "constructor", "render", "index", "true", "false",
+}
+
+
+
+
+
+def die(msg, rc=1):
+    sys.stderr.write("factory-callers: %s\n" % msg)
+    sys.exit(rc)
+
+
+def git(args, cwd):
+    p = factory_git.run_git(args, cwd=cwd, text=True, errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def valid_rev_token(tok):
+    if not tok or tok.startswith("-") or len(tok) > 120:
+        return False
+    if ".." in tok or "\n" in tok or "\r" in tok or "\t" in tok:
+        return False
+    return bool(REV_RE.match(tok))
+
+
+def parse_range(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if argv else 2)
+    if len(argv) == 1 and ".." in argv[0]:
+        parts = argv[0].split("..")
+        if len(parts) != 2:
+            die("bad range %r (use <start>..HEAD or <start> <end>)" % argv[0], 2)
+        start, end = parts[0], parts[1] or "HEAD"
+    elif len(argv) == 2:
+        start, end = argv[0], argv[1]
+    else:
+        die("usage: factory-callers <start>..HEAD | factory-callers <start> <end>", 2)
+    if not valid_rev_token(start) or not valid_rev_token(end):
+        die("refused invalid revision token", 2)
+    return start, end
+
+
+def parse_offset(argv):
+    """Remove and validate --offset. Return the offset and the remaining arguments."""
+    offset = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--offset" or arg.startswith("--offset="):
+            if offset is not None:
+                die("--offset can be specified only once", 2)
+            if arg == "--offset":
+                if i + 1 >= len(argv):
+                    die("--offset requires a non-negative base-10 integer", 2)
+                value = argv[i + 1]
+                i += 2
+            else:
+                value = arg[len("--offset="):]
+                i += 1
+            if re.fullmatch(r"[0-9]+", value) is None:
+                die("invalid --offset value %r; use a non-negative base-10 integer" % value, 2)
+            digits = value.lstrip("0") or "0"
+            offset = int(digits) if len(digits) <= 18 else digits
+            continue
+        flag = arg.split("=", 1)[0]
+        if flag.startswith("-") and flag not in ("-h", "--help"):
+            short = flag[2:] if flag.startswith("--") else flag[1:]
+            if short and "offset".startswith(short.lower()):
+                die("unsupported option %r; use --offset N or --offset=N" % arg, 2)
+        rest.append(arg)
+        i += 1
+    return offset, rest
+
+
+def resolve_commit(rev, cwd):
+    rc, out, _ = git(["rev-parse", "--verify", "--end-of-options", rev + "^{commit}"], cwd) if not rev.startswith("-") else (1, "", "invalid ref")
+    if rc != 0:
+        die("unknown commit %s" % rev, 1)
+    return out.strip()
+
+
+def match_symbol(body, cur_file):
+    if cur_file.endswith((".kt", ".kts")):
+        if not KOTLIN_NON_PUBLIC_RE.match(body):
+            m = KOTLIN_FUN_RE.match(body) or KOTLIN_TYPE_RE.match(body)
+            if m:
+                name = m.group(1)
+                if not name.startswith("_") and name not in SKIP_NAMES:
+                    return name
+    for pat in SYM_PATTERNS:
+        m = pat.match(body)
+        if m:
+            name = m.group(1)
+            if not name.startswith("_") and name not in SKIP_NAMES:
+                return name
+    return None
+
+
+def find_enclosing_java_method(top, end_sha, rel_path, target_line):
+    """Scan backwards from target_line in a Java file at end_sha to find enclosing non-private method."""
+    rc, text, _ = git(["show", "--no-ext-diff", "--no-textconv", "%s:%s" % (end_sha, rel_path)], top)
+    if rc != 0 or not text:
+        return None
+    lines = text.splitlines()
+    idx = min(max(target_line - 1, 0), len(lines) - 1)
+    brace_depth = 0
+    for i in range(idx, -1, -1):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("*") or stripped.startswith("/*"):
+            continue
+        # Count braces on this line backwards: '}' enters an inner closed block, '{' exits it
+        opens = stripped.count("{")
+        closes = stripped.count("}")
+        if i < idx:
+            brace_depth += closes - opens
+        if brace_depth <= 0:
+            # Build up to 3-line signature window in case method signature spans lines
+            cand = stripped
+            if "(" not in cand and i > 0:
+                cand = lines[i - 1].strip() + " " + cand
+            if not JAVA_PRIVATE_RE.match(cand) and not re.match(r"^(?:public|protected|private)?\s*(?:class|interface|enum|record)\b", cand):
+                m = JAVA_METHOD_RE.match(cand)
+                if m:
+                    name = m.group(1)
+                    if name not in JAVA_KEYWORDS and name not in SKIP_NAMES and not name.startswith("_"):
+                        return name
+    return None
+
+
+def extract_symbols(diff_text, top, end_sha, totals=None, offset=0):
+    """Return ordered list of (symbol, defining_file) from unified diff text."""
+    found = []
+    seen = set()
+    cur_file = None
+    java_hunk_lines = []
+    cur_new_line = None
+    recorded_java_hunk = False
+
+    for raw in diff_text.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:].strip()
+            cur_new_line = None
+            recorded_java_hunk = False
+            continue
+        if raw.startswith("+++ ") or raw.startswith("--- "):
+            continue
+        if not cur_file:
+            continue
+        body = None
+        if raw.startswith("@@"):
+            m_pos = re.match(r"^@@ -[0-9,]+ \+(\d+)(?:,\d+)? @@(?:\s+(.+))?$", raw)
+            cur_new_line = int(m_pos.group(1)) if m_pos else None
+            recorded_java_hunk = False
+            if m_pos and m_pos.group(2):
+                body = m_pos.group(2).lstrip()
+        elif raw.startswith("+"):
+            body = raw[1:].lstrip()
+            if cur_file.endswith(".java") and cur_new_line is not None and not recorded_java_hunk:
+                java_hunk_lines.append((cur_file, cur_new_line))
+                recorded_java_hunk = True
+            if cur_new_line is not None:
+                cur_new_line += 1
+        elif raw.startswith("-"):
+            body = raw[1:].lstrip()
+            if cur_file.endswith(".java") and cur_new_line is not None and not recorded_java_hunk:
+                java_hunk_lines.append((cur_file, cur_new_line))
+                recorded_java_hunk = True
+        elif raw.startswith(" "):
+            if cur_new_line is not None:
+                cur_new_line += 1
+        if body:
+            name = match_symbol(body, cur_file)
+            if name:
+                key = (name, cur_file)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(key)
+
+    # PO-9 fallback: scan enclosing Java method for changed lines in .java hunks
+    for jfile, jline in java_hunk_lines:
+        name = find_enclosing_java_method(top, end_sha, jfile, jline)
+        if name:
+            key = (name, jfile)
+            if key not in seen:
+                seen.add(key)
+                found.append(key)
+
+    if totals is not None:
+        totals.append(len(found))
+    return found[offset:offset + MAX_SYMBOLS]
+
+
+def main(argv):
+    parsed_offset, rest = parse_offset(argv)
+    offset = 0 if parsed_offset is None else parsed_offset
+    if parsed_offset is not None and not rest:
+        die("usage: factory-callers [--offset N] <start>..HEAD | factory-callers [--offset N] <start> <end>", 2)
+    if parsed_offset is not None and rest and rest[0] in ("-h", "--help"):
+        die("refused invalid revision token", 2)
+    start_tok, end_tok = parse_range(rest)
+    cwd = os.getcwd()
+    rc, top_out, _ = git(["rev-parse", "--show-toplevel"], cwd)
+    if rc != 0 or not top_out.strip():
+        die("not in a git work tree", 1)
+    top = os.path.realpath(top_out.strip())
+    dot_git = os.path.join(top, ".git")
+    if os.path.islink(dot_git):
+        die(".git is a symlink; refusing", 1)
+
+    start_sha = resolve_commit(start_tok, top)
+    end_sha = resolve_commit(end_tok, top)
+
+    rc, names_out, err = git(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", start_sha, end_sha], top)
+    if rc != 0:
+        die("git diff failed: %s" % err.strip(), 1)
+    changed = [l.strip() for l in names_out.splitlines() if l.strip()]
+
+    rc, diff_out, err = git(["diff", "--no-ext-diff", "--no-textconv", "-U0", "--no-renames", start_sha, end_sha], top)
+    if rc != 0:
+        die("git diff failed: %s" % err.strip(), 1)
+
+    totals = []
+    if isinstance(offset, str):
+        # The offset exceeds any possible list. Count the symbols for the note.
+        extract_symbols(diff_out, top, end_sha, totals)
+        print("no changed symbols at offset %s (total %d)" % (offset, totals[0]))
+        return 0
+
+    syms = extract_symbols(diff_out, top, end_sha, totals, offset)
+    total = totals[0]
+    if offset > 0 and offset >= total:
+        print("no changed symbols at offset %d (total %d)" % (offset, total))
+        return 0
+
+    print("# Blast-radius caller list (%s..%s)" % (start_sha[:12], end_sha[:12]))
+    print("# Note: static scan only; it can miss dynamic imports, reflection, or string-based dispatch.")
+    print("Changed files: %d" % len(changed))
+    print("Symbols checked: %d" % len(syms))
+    if offset == 0 and total > MAX_SYMBOLS:
+        print("WARNING: truncated changed symbols (showing %d of %d); caller list is incomplete. Run with --offset %d."
+              % (len(syms), total, MAX_SYMBOLS))
+    elif offset > 0 and offset + MAX_SYMBOLS < total:
+        print("WARNING: truncated changed symbols (showing %d-%d of %d; run with --offset %d); caller list is incomplete."
+              % (offset + 1, offset + MAX_SYMBOLS, total, offset + MAX_SYMBOLS))
+    if not syms:
+        print("(no changed public symbols matched static patterns; inspect changed files directly)")
+        for p in changed[:20]:
+            print("  changed: %s" % p)
+        return 0
+
+    for sym, def_file in syms:
+        rc, gout, _ = git(["grep", "-n", "-F", "-w", "--", sym, end_sha], top)
+        hits = []
+        if rc == 0:
+            prefix = end_sha + ":"
+            for line in gout.splitlines():
+                if line.startswith(prefix):
+                    line = line[len(prefix):]
+                parts = line.split(":", 2)
+                if len(parts) < 3:
+                    continue
+                fpath, lno, snippet = parts[0], parts[1], parts[2].strip()
+                if fpath == def_file:
+                    continue
+                hits.append((fpath, lno, snippet[:140]))
+        print("- %s (in %s): %d external hit(s)" % (sym, def_file, len(hits)))
+        for fpath, lno, snippet in hits[:MAX_HITS_PER_SYM]:
+            print("  - %s:%s: %s" % (fpath, lno, snippet))
+        if len(hits) > MAX_HITS_PER_SYM:
+            print("  - ... (+%d more)" % (len(hits) - MAX_HITS_PER_SYM))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

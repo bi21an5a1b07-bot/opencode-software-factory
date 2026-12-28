@@ -1,0 +1,171 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-approve: the user approves planner task files.
+# It copies .factory/tasks/<ID>.md to .factory/approved/<ID>.md in the home (the folder
+# where the user started OpenCode). Only approved tasks run in the request worktree.
+#
+#   factory-approve --show TASK-ID       Print the task file and its approval code.
+#   factory-approve TASK-ID --code CODE  Approve. CODE must match the task file now,
+#                                        so the approval is for the text that the user saw.
+#   factory-approve TASK-ID              In a terminal: show the task, then ask "yes".
+# The orchestrator may run only the --code form, and OpenCode asks the user first
+# (permission "ask"). The user's click on that prompt is the approval. No other agent
+# may run this command.
+# Version 4.0: business rule changes (BRC) use the same steps with --brc:
+#   factory-approve --brc BRC-n --show       Print .factory/brc/BRC-n.md and its approval code.
+#   factory-approve --brc BRC-n --code CODE  Approve: copy it to .factory/approved/BRC-n.md and
+#                                            save the hash of the new business-rules/RULES.md
+#                                            (BRC-n.sha256). factory-run --apply-brc commits it.
+# Version 4.6: CI pipeline changes (CIC) use the same steps with --cic:
+#   factory-approve --cic CIC-n --show       Print .factory/cic/CIC-n.md, its diff and approval code.
+#   factory-approve --cic CIC-n --code CODE  Approve: copy it to .factory/approved/CIC-n.md and
+#                                            save its approval record (CIC-n.json).
+#                                            factory-run --apply-cic commits it.
+set -euo pipefail
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+# OpenCode "Always allow" saves a rule (for example "factory-approve *") that skips
+# the prompt next time. Then a click is no longer an approval, so stop.
+saved_allow() { # word
+  local db="${FACTORY_OPENCODE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+  [ -f "$db" ] || return 1
+  command -v sqlite3 >/dev/null || { echo "factory: sqlite3 not found; cannot check saved OpenCode approvals." >&2; return 0; }
+  [ "$(sqlite3 -readonly "$db" "select count(*) from permission where action = 'shell' and (resource like '%$1%' or resource = '*')" 2>/dev/null || echo 1)" != 0 ]
+}
+usage() { echo "usage: factory-approve [--brc | --cic] --show ID | factory-approve [--brc | --cic] ID [--code CODE]"; exit 2; }
+show=0; code=''; t=''; kind=tasks
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --show) show=1 ;;
+    --brc) [ "$kind" = tasks ] || usage; kind=brc ;;
+    --cic) [ "$kind" = tasks ] || usage; kind=cic ;;
+    --code) shift; code=${1:-} ;;
+    -*) usage ;;
+    *) [ -z "$t" ] || usage; t=$1 ;;
+  esac
+  shift
+done
+[ -n "$t" ] || usage
+case "$t" in *[!A-Za-z0-9_-]*) echo "factory-approve: bad task ID $t"; exit 1 ;; esac
+[ -n "$(git config --local --get factory.main || true)" ] || { echo "factory-approve: the factory is not on for this repo."; exit 1; }
+HOMEDIR=$(git rev-parse --show-toplevel)
+[ ! -f "$HOMEDIR/.factory/REQUEST" ] || { echo "factory-approve: $HOMEDIR is a request worktree. Approve in the home."; exit 1; }
+if [ "$kind" = brc ]; then
+  case "$t" in BRC-[0-9]*) ;; *) echo "factory-approve: a business rule change ID is BRC-<number>"; exit 1 ;; esac
+elif [ "$kind" = cic ]; then
+  case "$t" in CIC-[0-9]*) ;; *) echo "factory-approve: a CI pipeline change ID is CIC-<number>"; exit 1 ;; esac
+fi
+src="$HOMEDIR/.factory/$kind/$t.md"
+dst="$HOMEDIR/.factory/approved/$t.md"
+[ -f "$src" ] || { echo "factory-approve: $src not found"; exit 1; }
+if command -v shasum >/dev/null; then sum=$(shasum -a 256 "$src"); else sum=$(sha256sum "$src"); fi
+now=$(printf '%s' "$sum" | cut -c1-12)
+# Version 4.3 (Dec 12, 2026): a task holds only new work. factory-rules --plan-check
+# finds a step, a file change, a new test or a property that an earlier task of the same spec has.
+KIT_BIN="$_script_dir"
+# Version 4.3 (task size): the same check prints SIZE lines (lines, files, kind, own test command, task
+# count); a SIZE line also stops the approval, and a WARN line is shown to the user.
+dups=''; sizes=''; warns=''; owasp=''
+if [ "$kind" = tasks ] && [ -f "$KIT_BIN/factory-rules" ]; then
+  pc=$(cd "$HOMEDIR" && "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --plan-check --task "$t" 2>&1 || true)
+  dups=$(printf '%s\n' "$pc" | grep '^plan: DUP' || true)
+  sizes=$(printf '%s\n' "$pc" | grep '^plan: SIZE T' || true)
+  warns=$(printf '%s\n' "$pc" | grep '^plan: WARN' || true)
+  # Version 4.4 (Dec 15, 2026): each task names its OWASP items or says OWASP: none.
+  owasp=$(printf '%s\n' "$pc" | grep '^plan: OWASP T' || true)
+fi
+# Version 4.5 (Dec 16, 2026, t264u, parallel requests): task IDs carry the request name (T-<request>-<n>, Spec: SPEC-<request>).
+# A "plan: ID" line (the ID of a task of another request, or a request part that does not match the Spec line) stops the approval.
+idl=''
+if [ "$kind" = tasks ] && [ -f "$KIT_BIN/factory-parallel" ]; then
+  idc=$(cd "$HOMEDIR" && "$KIT_BIN/factory-python" "$KIT_BIN/factory-parallel" id-check "$t" --home "$HOMEDIR" 2>&1 || true)
+  idl=$(printf '%s\n' "$idc" | grep '^plan: ID' || true)
+  w2=$(printf '%s\n' "$idc" | grep '^plan: WARN' || true)
+  [ -z "$w2" ] || warns=$(printf '%s\n%s\n' "$warns" "$w2" | sed '/^$/d')
+fi
+if [ "$show" -eq 1 ]; then
+  printf '%s\n' "----- $src -----"; cat "$src"; printf '%s\n' "-----"
+  if [ "$kind" = cic ] && [ -f "$KIT_BIN/factory-ci" ]; then
+    if ! (cd "$HOMEDIR" && "$KIT_BIN/factory-python" "$KIT_BIN/factory-ci" --validate "$src" --repo "$HOMEDIR" --diff); then
+      echo "This CI pipeline change draft is not valid. The planner must fix it first. factory-approve refuses it now."
+    fi
+  fi
+  [ -z "$dups" ] || { printf '%s\n' "$dups"; echo "This task repeats earlier work. The planner must merge or drop the repeated part first. factory-approve refuses it now."; }
+  [ -z "$sizes" ] || { printf '%s\n' "$sizes"; echo "This task breaks the task size rule (install.md section 14). The planner must fix it first. factory-approve refuses it now."; }
+  [ -z "$owasp" ] || { printf '%s\n' "$owasp"; echo "This task has no valid OWASP: line. The planner must fix it first. factory-approve refuses it now."; }
+  [ -z "$idl" ] || { printf '%s\n' "$idl"; echo "This task ID is not valid for parallel requests. The planner must fix it first. factory-approve refuses it now."; }
+  [ -z "$warns" ] || printf '%s\n' "$warns"
+  if [ -f "$dst" ] && ! cmp -s "$src" "$dst"; then echo "Changes since the last approval:"; diff "$dst" "$src" || true; fi
+  echo "Approval code: $now"
+  flag=''
+  [ "$kind" = brc ] && flag='--brc '
+  [ "$kind" = cic ] && flag='--cic '
+  echo "To approve: factory-approve $flag$t --code $now"
+  exit 0
+fi
+if [ -f "$dst" ] && cmp -s "$src" "$dst"; then echo "$t: already approved"; exit 0; fi
+if [ -n "$idl" ]; then
+  printf '%s\n' "$idl"
+  echo "$t: NOT approved. Task IDs carry the request name: T-<request>-<n> with \"Spec: SPEC-<request>\". The planner fixes the ID, then show the task again."
+  exit 1
+fi
+if [ -n "$dups" ]; then
+  printf '%s\n' "$dups"
+  echo "$t: NOT approved. It repeats work of an earlier task of the same spec. The planner merges or drops the repeated part, then show the task again."
+  exit 1
+fi
+if [ -n "$sizes" ]; then
+  printf '%s\n' "$sizes"
+  echo "$t: NOT approved. It breaks the task size rule: one behavior with its own test command, 150 to 250 changed lines (300 and 5 files at the most), one kind of change. The planner fixes it, then show the task again."
+  exit 1
+fi
+if [ -n "$owasp" ]; then
+  printf '%s\n' "$owasp"
+  echo "$t: NOT approved. The task needs \"OWASP: <items>\" (A01 to A10, LLM01 to LLM10) or \"OWASP: none\". The planner fixes it, then show the task again."
+  exit 1
+fi
+if [ -n "$code" ] && saved_allow factory-approve; then
+  echo "$t: NOT approved. OpenCode has a saved \"Always allow\" rule for factory-approve (or for all shell commands)."
+  echo "Each approval must be your click. Remove the rule (factory-setup.md, D6), then ask again."
+  exit 1
+fi
+if [ -n "$code" ]; then
+  [ "$code" = "$now" ] || { echo "$t: NOT approved. The code does not match the task file now (code now: $now). Show the task again."; exit 1; }
+else
+  [ -t 0 ] || { echo "factory-approve: no terminal. Use --code (see --show)."; exit 1; }
+  printf '%s\n' "----- $src -----"; cat "$src"; printf '%s\n' "-----"
+  read -rp "Approve $t? Type yes: " ans
+  [ "$ans" = yes ] || { echo "$t: not approved"; exit 1; }
+fi
+if [ "$kind" = cic ]; then
+  for _p in "$HOMEDIR/.factory" "$HOMEDIR/.factory/approved" "$HOMEDIR/.factory/cic" "$src" "$HOMEDIR/.factory/approved/$t.json"; do
+    [ ! -L "$_p" ] || { echo "$t: NOT approved. $_p is a symlink. The approval store must be a real folder and real files."; exit 1; }
+  done
+fi
+mkdir -p "$HOMEDIR/.factory/approved"
+if [ "$kind" = brc ]; then
+  h=$(cd "$HOMEDIR" && "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --render-brc "$src" --sha) || { echo "$t: NOT approved. The change file is not valid (see the line above)."; exit 1; }
+  printf '%s\n' "$h" > "$HOMEDIR/.factory/approved/$t.sha256"
+elif [ "$kind" = cic ]; then
+  (cd "$HOMEDIR" && "$KIT_BIN/factory-python" "$KIT_BIN/factory-ci" --record "$src" --id "$t" --out "$HOMEDIR/.factory/approved/$t.json" --repo "$HOMEDIR" >/dev/null) || { echo "$t: NOT approved. The CI change draft is not valid (see the line above)."; exit 1; }
+fi
+cp "$src" "$dst"
+echo "$t: approved (code $now)"

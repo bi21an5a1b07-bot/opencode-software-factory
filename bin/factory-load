@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-load  (version 4.3)
+
+The load test of the factory: many users at the same time, then the business rule invariants.
+Accuracy: the software must run bug free in production under heavy user load.
+
+  factory-load                 run the load tool of .factory/load.txt, then check the thresholds
+                               and each business rule invariant ("check:" lines). Any breach: FAIL.
+  factory-load --check-config  check .factory/load.txt only (no run).
+  factory-load --needed [PATH...]
+                               "load: needed" (exit 0) when a changed path (or a given PATH) is a
+                               hot path; else "load: not needed" (exit 1). The changed paths:
+                               the diff from the base (.factory/BASE, factory.defaultBranch) and
+                               the work tree.
+  factory-load --status        exit 0 when the last PASS is for HEAD and the work tree has no
+                               change (factory-ship needs it); else exit 1.
+  factory-load --libs          the load tool of .factory/load.txt: installed or not, and the
+                               install command.
+
+Exit: 0 PASS, 1 FAIL, 2 the setup file is wrong (each error has a suggestion), 3 MISSING (the
+load tool is not installed: it prints the install command), 4 ASK USER (a remote target that
+the user did not allow, or an auth variable that is not set).
+
+.factory/load.txt (only the user edits .factory/), one "key: value" on each line:
+  tool: locust | artillery | command
+  url: http://127.0.0.1:8000        the target (the loopback; another host needs "remote: yes")
+  script: load/locustfile.py        locust and artillery: the script in the repo
+  run: <command>                    tool command only (for example Gatling or goose); the tool
+                                    itself enforces the thresholds (its exit code)
+  users: 50   ramp: 10   duration: 60s     locust only (artillery: the phases of its script)
+  p95-ms: 300   p99-ms: 800         latency limits (locust, artillery)
+  max-error-rate: 1                 percent of failed requests (locust, artillery)
+  min-rps: 20                       optional: the lowest request rate
+  ok-status: 200-399, 409           artillery: the status codes that are not errors
+  check: BR-1: python3 load/check_stock.py    one line for each business rule invariant, run
+                                    after the load (exit 0 holds); FACTORY_LOAD_URL is set
+  reset: <command>                  optional: run before the load (a known start state)
+  serve: <command>   wait: 30       optional: start the app when the URL does not answer
+  hot-paths: src/shop/*, src/api/*  optional: paths that need the load run; default: the paths
+                                    of the rules in the "check:" lines
+  remote: yes                       the user allows a target that is not on this computer
+  auth-env: LOAD_TOKEN, LOAD_CERT   the variables that the load script reads (a token, the path
+                                    of a client certificate). The factory checks only that each
+                                    one is set. It never reads, prints or stores the value.
+
+The factory never installs a tool and never handles a credential. Telemetry is off
+(ARTILLERY_DISABLE_TELEMETRY). Records: .factory/load/last.log, .factory/load/pass.txt.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-load: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import csv
+import difflib
+import fnmatch
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+CONF = os.path.join(".factory", "load.txt")
+OUT = os.path.join(".factory", "load")
+RULES = os.path.join("business-rules", "RULES.md")
+TOOLS = ("locust", "artillery", "command")
+KEYS = ("tool", "url", "script", "run", "users", "ramp", "duration", "p95-ms", "p99-ms", "max-error-rate",
+        "min-rps", "ok-status", "check", "reset", "serve", "wait", "hot-paths", "remote", "auth-env")
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+DUR_RE = re.compile(r"^\d+(s|m|h)$")
+CHECK_RE = re.compile(r"^(BR-\d+):\s*(\S.*)$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+EXAMPLE = {
+    "tool": "tool: locust", "url": "url: http://127.0.0.1:8000", "script": "script: load/locustfile.py",
+    "run": "run: mvn -q gatling:test", "users": "users: 50", "ramp": "ramp: 10", "duration": "duration: 60s",
+    "p95-ms": "p95-ms: 300", "p99-ms": "p99-ms: 800", "max-error-rate": "max-error-rate: 1", "min-rps": "min-rps: 20",
+    "ok-status": "ok-status: 200-399, 409", "check": "check: BR-1: python3 load/check_stock.py",
+    "reset": "reset: python3 load/reset.py", "serve": "serve: python3 -m app --port 8000", "wait": "wait: 30",
+    "hot-paths": "hot-paths: src/shop/*", "remote": "remote: yes", "auth-env": "auth-env: LOAD_TOKEN",
+}
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def git(args):
+    try:
+        p = factory_git.run_git(args, stderr=subprocess.DEVNULL, timeout=60)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def loopback(url):
+    m = factory_constants.URL_SCHEME_HOST_RE.match( url or "", re.I)
+    return bool(m) and m.group(1).strip("[]").lower() in LOOPBACK
+
+
+def rules():
+    """{BR-n: (status, [paths])} of business-rules/RULES.md."""
+    out, cur = {}, None
+    for line in (read(RULES) or "").splitlines():
+        m = re.match(r"^## (BR-\d+)\s*$", line)
+        if m:
+            cur = m.group(1)
+            out[cur] = ["approved", []]
+            continue
+        m = re.match(r"^(status|paths):\s*(.*)$", line)
+        if cur and m:
+            if m.group(1) == "status":
+                out[cur][0] = m.group(2).strip()
+            else:
+                out[cur][1] = [x.strip() for x in m.group(2).split(",") if x.strip()]
+    return out
+
+
+def parse_conf(text):
+    """(conf, errors). Each error is (text, suggestion). conf['check'] is a list of (BR-n, cmd)."""
+    conf, errs = {"check": []}, []
+    seen = set()
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = factory_constants.CONFIG_KV_RE.match( line)
+        if not m:
+            errs.append(("line %d is not \"key: value\": %s" % (n, line), "write it as \"key: value\", for example \"%s\"" % EXAMPLE["users"]))
+            continue
+        k, v = m.group(1).lower(), m.group(2).strip()
+        if k not in KEYS:
+            close = difflib.get_close_matches(k, KEYS, 1, 0.6)
+            errs.append(("line %d: unknown key \"%s\"" % (n, k),
+                         ("did you mean \"%s\"? (%s)" % (close[0], EXAMPLE[close[0]])) if close else
+                         "the keys are: " + ", ".join(KEYS)))
+            continue
+        if k == "check":
+            c = CHECK_RE.match(v)
+            if not c:
+                errs.append(("line %d: \"check: %s\" has no rule ID" % (n, v), "write \"%s\"" % EXAMPLE["check"]))
+            else:
+                conf["check"].append((c.group(1), c.group(2)))
+            continue
+        if k in seen:
+            errs.append(("line %d: \"%s\" is in the file two times" % (n, k), "keep one \"%s\" line" % k))
+            continue
+        seen.add(k)
+        conf[k] = v
+    return conf, errs
+
+
+def validate(conf, errs):
+    t = conf.get("tool")
+    if not t:
+        errs.append(("no \"tool\" line", "add \"tool: locust\" (or artillery, or command)"))
+    elif t not in TOOLS:
+        close = difflib.get_close_matches(t, TOOLS, 1, 0.5)
+        errs.append(("tool \"%s\" is not known" % t, "use one of: %s%s" % (", ".join(TOOLS),
+                     (" (did you mean \"%s\"?)" % close[0]) if close else "")))
+    u = conf.get("url")
+    if not u:
+        errs.append(("no \"url\" line", "add \"%s\" (the base URL of the app under load)" % EXAMPLE["url"]))
+    elif not factory_constants.HTTP_URL_RE.match( u):
+        errs.append(("url \"%s\" is not an http or https URL" % u, "write it as \"%s\"" % EXAMPLE["url"]))
+    need = []
+    if t in ("locust", "artillery"):
+        need += ["script", "p95-ms", "max-error-rate"]
+    if t == "locust":
+        need += ["users", "ramp", "duration"]
+    if t == "command":
+        need += ["run"]
+    for k in need:
+        if not conf.get(k):
+            errs.append(("tool %s needs a \"%s\" line" % (t, k), "add \"%s\"" % EXAMPLE[k]))
+    if t == "command":
+        for k in ("p95-ms", "p99-ms", "max-error-rate", "min-rps", "users", "ramp", "duration", "script", "ok-status"):
+            if conf.get(k):
+                errs.append(("\"%s\" has no effect with tool command" % k,
+                             "remove it, and set the limit in the tool itself (its exit code fails the run)"))
+    if t == "artillery":
+        for k in ("users", "ramp", "duration"):
+            if conf.get(k):
+                errs.append(("\"%s\" has no effect with tool artillery" % k, "remove it, and set the load in the \"phases\" of the script"))
+    if t == "locust" and conf.get("ok-status"):
+        errs.append(("\"ok-status\" has no effect with tool locust", "remove it; the locustfile marks each answer (catch_response)"))
+    for k in ("users", "ramp", "wait"):
+        if conf.get(k) and not re.match(r"^[1-9]\d*$", conf[k]):
+            errs.append(("%s \"%s\" is not a whole number above 0" % (k, conf[k]), "for example \"%s\"" % EXAMPLE[k]))
+    if conf.get("duration") and not DUR_RE.match(conf["duration"]):
+        errs.append(("duration \"%s\" is not a time" % conf["duration"], "write a number and s, m or h, for example \"duration: 60s\""))
+    for k in ("p95-ms", "p99-ms", "max-error-rate", "min-rps"):
+        if conf.get(k) and not re.match(r"^\d+(\.\d+)?$", conf[k]):
+            errs.append(("%s \"%s\" is not a number" % (k, conf[k]), "for example \"%s\"" % EXAMPLE[k]))
+    if conf.get("ok-status") and not re.match(r"^\d{3}(-\d{3})?(\s*,\s*\d{3}(-\d{3})?)*$", conf["ok-status"]):
+        errs.append(("ok-status \"%s\" is not a list of codes" % conf["ok-status"], "for example \"%s\"" % EXAMPLE["ok-status"]))
+    if conf.get("remote") and conf["remote"] != "yes":
+        errs.append(("remote \"%s\" is not \"yes\"" % conf["remote"], "write \"remote: yes\", or remove the line"))
+    for name in [x.strip() for x in conf.get("auth-env", "").split(",") if x.strip()]:
+        if not ENV_RE.match(name):
+            errs.append(("auth-env \"%s\" is not a variable name" % name,
+                         "give the NAME of a variable (for example LOAD_TOKEN), never its value"))
+    for k in ("script",):
+        if conf.get(k) and not os.path.isfile(conf[k]):
+            errs.append(("the %s %s does not exist" % (k, conf[k]), "write the file, or correct the path"))
+    reg = rules()
+    if not conf["check"]:
+        pass
+    for br, _cmd in conf["check"]:
+        if br not in reg:
+            errs.append(("check: %s is not in business-rules/RULES.md" % br,
+                         "use a rule ID of the registry: %s" % (", ".join(sorted(reg)) or "none yet")))
+        elif reg[br][0] == "retired":
+            errs.append(("check: %s is retired" % br, "remove the line, or check an active rule"))
+    return errs
+
+
+def load_conf():
+    text = read(CONF)
+    if text is None:
+        return None, [("no %s" % CONF, "The user writes it; see install.md, section 11")]
+    conf, errs = parse_conf(text)
+    return conf, validate(conf, errs)
+
+
+def print_errors(errs):
+    for e, s in errs:
+        print("load: CONFIG %s. Suggestion: %s." % (e, s))
+    print("load: ASK USER: %s has %d %s. Only the user edits .factory/. The factory did not guess and did not run."
+          % (CONF, len(errs), "error" if len(errs) == 1 else "errors"))
+
+
+def node_pm(root="."):
+    if os.path.exists(os.path.join(root, "pnpm-lock.yaml")):
+        return "pnpm add -D"
+    if os.path.exists(os.path.join(root, "yarn.lock")):
+        return "yarn add -D"
+    return "npm install --save-dev"
+
+
+def tool_cmd(tool):
+    """(argv prefix, install command). argv None: missing."""
+    if tool == "locust":
+        for v in (".venv/bin/locust", "venv/bin/locust"):
+            if os.path.exists(v):
+                return [os.path.abspath(v)], ""
+        if os.path.exists("uv.lock") and shutil.which("uv") and os.path.exists(".venv"):
+            return ["uv", "run", "--no-sync", "locust"], ""
+        if shutil.which("locust"):
+            return [shutil.which("locust")], ""
+        inst = "uv add --dev locust" if os.path.exists("uv.lock") else "uv tool install locust   (or: python3 -m pip install locust in the venv of the project)"
+        return None, inst
+    if tool == "artillery":
+        if os.path.exists("node_modules/.bin/artillery"):
+            return [os.path.abspath("node_modules/.bin/artillery")], ""
+        if shutil.which("artillery"):
+            return [shutil.which("artillery")], ""
+        return None, "%s artillery" % node_pm()
+    return ["bash", "-c"], ""
+
+
+def changed_paths():
+    base = (read(os.path.join(".factory", "BASE")) or "").strip() or git(["config", "--get", "factory.defaultBranch"])[1].strip()
+    out = set()
+    if base:
+        rc, mb = git(["merge-base", base, "HEAD"])
+        if rc == 0 and mb.strip():
+            out.update(x for x in git(["diff", "--name-only", mb.strip()])[1].splitlines() if x)
+    out.update(x for x in git(["diff", "--name-only", "HEAD"])[1].splitlines() if x)
+    out.update(x for x in git(["ls-files", "--others", "--exclude-standard"])[1].splitlines() if x)
+    return sorted(x for x in out if not x.startswith(".factory/"))
+
+
+def hot_patterns(conf):
+    if conf.get("hot-paths"):
+        return [x.strip() for x in conf["hot-paths"].split(",") if x.strip()]
+    reg = rules()
+    pats = []
+    for br, _ in conf["check"]:
+        pats += reg.get(br, ["", []])[1]
+    return pats
+
+
+def cmd_needed(argv):
+    if not os.path.exists(CONF):
+        print("load: not needed (no %s)" % CONF)
+        return 1
+    conf, errs = load_conf()
+    if errs:
+        print_errors(errs)
+        return 2
+    paths = [os.path.normpath(p) for p in argv] or changed_paths()
+    pats = hot_patterns(conf)
+    for p in paths:
+        hit = next((x for x in pats if fnmatch.fnmatchcase(p, x)), None)
+        if hit:
+            print("load: needed (hot path %s matches %s)" % (p, hit))
+            return 0
+    print("load: not needed (no hot path changed; hot paths: %s)" % (", ".join(pats) or "none"))
+    return 1
+
+
+def head():
+    return git(["rev-parse", "HEAD"])[1].strip()
+
+
+def clean():
+    rc, out = git(["status", "--porcelain", "--", ".", ":(exclude).factory"])
+    return rc == 0 and not out.strip()
+
+
+def cmd_status():
+    p = (read(os.path.join(OUT, "pass.txt")) or "").split()
+    h = head()
+    if p and p[0] == h and p[1:] == ["clean"] and clean():
+        print("load: PASS recorded for HEAD %s" % h[:12])
+        return 0
+    if p and p[0] != h:
+        print("load: the last PASS is for %s, not for HEAD %s. Run factory-load again." % (p[0][:12], h[:12]))
+    elif p:
+        print("load: the work tree had or has changes outside .factory/ (the PASS must be for a commit). Commit them and run factory-load again.")
+    else:
+        print("load: no PASS recorded. Run factory-load.")
+    return 1
+
+
+def answers(url):
+    if not loopback(url):
+        return True
+    try:
+        urllib.request.urlopen(url, timeout=3).close()
+        return True
+    except urllib.error.HTTPError:
+        return True
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def secs(d):
+    return int(d[:-1]) * {"s": 1, "m": 60, "h": 3600}[d[-1]]
+
+
+def run_shell(cmd, env, timeout, log):
+    try:
+        p = subprocess.run(["bash", "-c", cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=timeout)
+        log.write("$ %s\n%s\n" % (cmd, p.stdout))
+        return p.returncode, p.stdout
+    except subprocess.TimeoutExpired as e:
+        log.write("$ %s\n(timeout after %d s)\n" % (cmd, timeout))
+        return 124, "timeout after %d s" % timeout
+
+
+def ranges(text):
+    out = []
+    for part in (text or "200-399").split(","):
+        part = part.strip()
+        a, _, b = part.partition("-")
+        out.append((int(a), int(b or a)))
+    return out
+
+
+def measure_locust(prefix):
+    """(requests, failures, p95, p99, rps) from the Aggregated row of PREFIX_stats.csv."""
+    with open(prefix + "_stats.csv", newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("Name") == "Aggregated":
+                num = lambda k: float(row.get(k) or 0) if (row.get(k) or "N/A") != "N/A" else 0.0
+                return int(num("Request Count")), int(num("Failure Count")), num("95%"), num("99%"), num("Requests/s")
+    raise ValueError("no Aggregated row")
+
+
+def measure_artillery(path, ok):
+    d = json.load(open(path))
+    a = d.get("aggregate", {})
+    c = a.get("counters", {})
+    reqs = int(c.get("http.requests", 0))
+    bad = 0
+    for k, v in c.items():
+        m = re.match(r"^http\.codes\.(\d{3})$", k)
+        if m and not any(lo <= int(m.group(1)) <= hi for lo, hi in ok):
+            bad += int(v)
+        if k.startswith("errors."):
+            bad += int(v)
+    rt = a.get("summaries", {}).get("http.response_time", {})
+    rps = float(a.get("rates", {}).get("http.request_rate", 0) or 0)
+    return reqs, bad, float(rt.get("p95", 0) or 0), float(rt.get("p99", 0) or 0), rps
+
+
+STATE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-state")
+
+
+def state_call(*args):
+    """Version 4.5 (t240u): the record of results (factory-state). Returns (rc, stdout); (9, "") when it is off."""
+    if os.environ.get("FACTORY_VERIFY", "1") == "0" or not os.path.exists(STATE) or not os.path.isdir(".factory"):
+        return 9, ""
+    p = subprocess.run([sys.executable, STATE] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, universal_newlines=True)
+    return p.returncode, p.stdout
+
+
+def cmd_run():
+    if not os.path.exists(CONF):
+        print("load: MISSING %s (no load setup). The user writes it; see install.md, section 11." % CONF)
+        return 3
+    conf, errs = load_conf()
+    if errs:
+        print_errors(errs)
+        return 2
+    url, tool = conf["url"], conf["tool"]
+    asks = []
+    if not loopback(url) and conf.get("remote") != "yes":
+        asks.append("the target %s is not on this computer. A load run sends many requests to it. When the owner "
+                    "of that system allows it, the user adds \"remote: yes\" to %s" % (url, CONF))
+    for name in [x.strip() for x in conf.get("auth-env", "").split(",") if x.strip()]:
+        if not os.environ.get(name):
+            asks.append("the variable %s is not set. The user sets it in the shell that runs the factory (for example a "
+                        "service token, or the path of a client certificate file that their load script reads). The "
+                        "factory never reads, prints or stores its value" % name)
+    if asks:
+        for a in asks:
+            print("load: ASK USER %s." % a)
+        print("load: the Chrome session of the web UI tests is not used for load: a browser tab cannot make many users.")
+        return 4
+    argv, inst = tool_cmd(tool)
+    if argv is None:
+        print("load: MISSING %s is not installed. Suggested install (run it yourself): %s" % (tool, inst))
+        return 3
+    os.makedirs(OUT, exist_ok=True)
+    # Version 4.5 (t240u): a load PASS on this exact state (files, history, load.txt, tools) is reused: the verifier
+    # in LOAD MODE and factory-ship do not run the same load again. A FAIL is never reused. FACTORY_FRESH=1 runs it.
+    import tempfile
+    fd, stf = tempfile.mkstemp(prefix="factory-state.")
+    os.close(fd)
+    if state_call("save", stf)[0] == 0:
+        rc0, out0 = state_call("check", "load", "--kind", "hist", "--fp-file", stf)
+        if rc0 == 0 and out0.strip():
+            lines0 = out0.splitlines()
+            for w in lines0[1:]:
+                print(w)
+            with factory_lock.safe_open_write(os.path.join(OUT, "pass.txt"), "w", root=os.getcwd()) as f:
+                f.write("%s %s\n" % (head(), "clean" if clean() else "dirty"))
+            print("load: OK (%s)" % re.sub(r" \([^()]*\)$", "", lines0[0]))
+            os.unlink(stf)
+            return 0
+    else:
+        os.unlink(stf)
+        stf = None
+    try:
+        return run_load(conf, url, tool, argv, stf)
+    finally:
+        if stf and os.path.exists(stf):
+            os.unlink(stf)
+
+
+def run_load(conf, url, tool, argv, stf):
+    for f in ("pass.txt",):
+        try:
+            os.remove(os.path.join(OUT, f))
+        except OSError:
+            pass
+    env = dict(os.environ, FACTORY_LOAD_URL=url, ARTILLERY_DISABLE_TELEMETRY="1")
+    log = factory_lock.safe_open_write(os.path.join(OUT, "last.log"), "w", root=os.getcwd())
+    srv = None
+    fails = []
+    try:
+        if conf.get("serve") and not answers(url):
+            srv = subprocess.Popen(["bash", "-c", conf["serve"]], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                   env=env, start_new_session=True)
+            end = time.time() + int(conf.get("wait") or 30)
+            while time.time() < end and not answers(url):
+                if srv.poll() is not None:
+                    log.flush()
+                    tail = [x for x in (read(os.path.join(OUT, "last.log")) or "").splitlines() if x.strip()]
+                    print("load: FAIL the serve command stopped (exit %d): %s (see %s)"
+                          % (srv.returncode, (tail or [""])[-1][:200], os.path.join(OUT, "last.log")))
+                    srv = None
+                    return 1
+                time.sleep(0.3)
+            if not answers(url):
+                print("load: FAIL the app did not answer at %s after %s s (serve: %s)" % (url, conf.get("wait") or 30, conf["serve"]))
+                return 1
+        elif not answers(url):
+            print("load: FAIL the app does not answer at %s. Start it, or add a \"serve:\" line." % url)
+            return 1
+        if conf.get("reset"):
+            rc, out = run_shell(conf["reset"], env, 120, log)
+            if rc != 0:
+                print("load: FAIL the reset command failed (exit %d): %s" % (rc, (out.strip().splitlines() or [""])[-1][:200]))
+                return 1
+        t0 = time.time()
+        if tool == "locust":
+            prefix = os.path.join(OUT, "locust")
+            cmd = argv + ["-f", conf["script"], "--headless", "-u", conf["users"], "-r", conf["ramp"], "-t", conf["duration"],
+                          "--host", url, "--csv", prefix, "--exit-code-on-error", "0", "--only-summary"]
+            timeout = secs(conf["duration"]) + 180
+        elif tool == "artillery":
+            rep = os.path.join(OUT, "artillery.json")
+            cmd = argv + ["run", "--target", url, "--output", rep, conf["script"]]
+            timeout = 3600
+        else:
+            cmd = argv + [conf["run"]]
+            timeout = 7200
+        log.write("$ %s\n" % " ".join(cmd))
+        log.flush()
+        try:
+            p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+            rc = p.returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+        took = time.time() - t0
+        summary = "%s, %.0f s" % (tool, took)
+        if tool == "command":
+            if rc != 0:
+                fails.append("the load tool failed (exit %d; its own thresholds or an error; see %s)" % (rc, os.path.join(OUT, "last.log")))
+        else:
+            if tool == "locust" and rc not in (0,):
+                fails.append("locust stopped with exit %d (see %s)" % (rc, os.path.join(OUT, "last.log")))
+            try:
+                reqs, bad, p95, p99, rps = (measure_locust(prefix) if tool == "locust"
+                                            else measure_artillery(rep, ranges(conf.get("ok-status"))))
+            except (OSError, ValueError, KeyError) as e:
+                print("load: FAIL no result from %s (%s; see %s)" % (tool, e, os.path.join(OUT, "last.log")))
+                return 1
+            rate = 100.0 * bad / reqs if reqs else 100.0
+            summary = "%s, %d requests, %.1f req/s, p95 %.0f ms, p99 %.0f ms, errors %.2f%%, %.0f s" % (tool, reqs, rps, p95, p99, rate, took)
+            if reqs == 0:
+                fails.append("no request reached the app")
+            if p95 > float(conf["p95-ms"]):
+                fails.append("threshold p95: %.0f ms > %s ms" % (p95, conf["p95-ms"]))
+            if conf.get("p99-ms") and p99 > float(conf["p99-ms"]):
+                fails.append("threshold p99: %.0f ms > %s ms" % (p99, conf["p99-ms"]))
+            if rate > float(conf["max-error-rate"]):
+                fails.append("threshold error rate: %.2f%% > %s%% (%d of %d requests)" % (rate, conf["max-error-rate"], bad, reqs))
+            if conf.get("min-rps") and rps < float(conf["min-rps"]):
+                fails.append("threshold request rate: %.1f req/s < %s req/s" % (rps, conf["min-rps"]))
+        held = 0
+        for br, c in conf["check"]:
+            rc2, out = run_shell(c, env, 300, log)
+            last = (out.strip().splitlines() or [""])[-1][:300]
+            if rc2 == 0:
+                held += 1
+                print("OK %s invariant: %s" % (br, last))
+            else:
+                fails.append("%s invariant broken after the load: %s" % (br, last or "exit %d" % rc2))
+        if not conf["check"]:
+            print("load: WARN no \"check: BR-n: ...\" line: no business rule invariant was checked after the load.")
+    finally:
+        if srv is not None:
+            try:
+                os.killpg(srv.pid, signal.SIGTERM)
+                srv.wait(10)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(srv.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        log.close()
+    for f in fails:
+        print("FAIL " + f)
+    if fails:
+        print("load: FAIL (%s; %d %s; full output: %s)" % (summary, len(fails), "breach" if len(fails) == 1 else "breaches", os.path.join(OUT, "last.log")))
+        return 1
+    with factory_lock.safe_open_write(os.path.join(OUT, "pass.txt"), "w", root=os.getcwd()) as f:
+        f.write("%s %s\n" % (head(), "clean" if clean() else "dirty"))
+    print("load: OK (%s; %d %s held)" % (summary, held, "invariant" if held == 1 else "invariants"))
+    if stf:
+        wf = stf + ".warn"
+        with factory_lock.safe_open_write(wf, "w", root=factory_lock.write_root(wf)) as f:
+            if not conf["check"]:
+                f.write("WARN no \"check: BR-n: ...\" line: no business rule invariant was checked after the load.\n")
+            f.write("load: OK (%s; %d %s held)\n" % (summary, held, "invariant" if held == 1 else "invariants"))
+        pend = stf + ".pend"
+        with factory_lock.safe_open_write(pend, "w", root=factory_lock.write_root(pend)) as f:
+            f.write("load\thist\t-\tPASS\t%s\t%s\n" % (wf, os.path.join(OUT, "last.log")))
+        rc1, out1 = state_call("commit", stf, pend)
+        sys.stdout.write(out1)
+        for x in (wf, pend):
+            try:
+                os.unlink(x)
+            except OSError:
+                pass
+    return 0
+
+
+def cmd_libs():
+    if not os.path.exists(CONF):
+        print("load: no %s" % CONF)
+        return 0
+    conf, errs = load_conf()
+    if errs:
+        print_errors(errs)
+        return 2
+    argv, inst = tool_cmd(conf["tool"])
+    if conf["tool"] == "command":
+        print("load: tool command (%s): the factory does not check that tool" % conf.get("run"))
+    elif argv is None:
+        print("load: MISSING %s. Suggested install (run it yourself): %s" % (conf["tool"], inst))
+        return 3
+    else:
+        print("load: %s installed (%s)" % (conf["tool"], " ".join(argv)))
+    return 0
+
+
+def main(argv):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    if git(["rev-parse", "--show-toplevel"])[0] != 0:
+        print("load: not in a git work tree")
+        return 2
+    os.chdir(git(["rev-parse", "--show-toplevel"])[1].strip())
+    if argv[:1] == ["--check-config"]:
+        conf, errs = load_conf()
+        if errs:
+            print_errors(errs)
+            return 2
+        print("load: config OK (tool %s, %s, %d %s)" % (conf["tool"], conf["url"], len(conf["check"]),
+                                                       "invariant" if len(conf["check"]) == 1 else "invariants"))
+        return 0
+    if argv[:1] == ["--needed"]:
+        return cmd_needed(argv[1:])
+    if argv[:1] == ["--status"]:
+        return cmd_status()
+    if argv[:1] == ["--libs"]:
+        return cmd_libs()
+    if argv:
+        print("usage: factory-load [--check-config | --needed [PATH...] | --status | --libs]")
+        return 2
+    # Version 4.5 (Dec 16, 2026, t264u, parallel requests): one load measurement at a time for each repo. Two load runs at
+    # the same time on one computer change each other's latency results. The lock is in the git common folder (all
+    # worktrees of the repo share it); a second run waits for the first. The lock goes free when its holder stops.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import factory_lock
+    rc, cd = git(["rev-parse", "--git-common-dir"])
+    cd = os.path.abspath(cd.strip()) if rc == 0 and cd.strip() else os.path.join(".factory", "locks")
+    wait = int(os.environ.get("FACTORY_LOAD_LOCK_WAIT", "3600") or 3600)
+    try:
+        with factory_lock.FileLock(os.path.join(cd, "factory-heavy.lock"), timeout=wait, poll=0.5,
+                                   what="factory-load in %s" % os.getcwd(),
+                                   on_wait=lambda h: print("load: waiting for the load run of another request (%s)" % (h or "unknown"),
+                                                           flush=True)):
+            return cmd_run()
+    except factory_lock.LockTimeout as e:
+        print("load: FAIL another load run held the load lock for %d seconds (%s). Run the load test again later." % (wait, e.holder))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-map REQ: the change map of a request (version 4.5).
+
+Dec 15, 2026 (t220u, t221u, t226u): a picture of the change before factory-ship. One local HTML page
+that shows the changed files, the files that import them (one level, and a count of the second level), the
+files that the changed files import, the web endpoints in those files, the security findings in those files,
+and the business rules and business rule changes that the change touches.
+
+  factory-map REQ        write <home>/.factory/map/REQ.html and print one line with its path
+  factory-map --help
+
+Only the user runs it, in their own terminal (every factory agent is denied it). The orchestrator suggests the
+command just before it asks the user to accept the request. It is information only: it never blocks
+factory-ship. A problem is a WARN line and exit 0. Exit 2 is a usage error.
+
+It calls no model, uses no network, starts no server and needs no tool that the factory does not already
+need (git; wt only to find the request worktree for the security results). It reads the committed tip of
+the branch factory/REQ (git ls-tree and git cat-file), so the map shows what factory-ship pushes. It writes
+only the map file. The page has no script and loads nothing from outside.
+
+The scanner uses static patterns (Python: the ast module; Java, Kotlin, TypeScript, JavaScript, Rust:
+regular expressions). The map can be incomplete: the page says so at the top and names the blind spots of
+each language. Idea from Floorplan (MIT, Hayden Smith, commit 94f81b4); no Floorplan code is used.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-map: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import ast, fnmatch, html, json, os, posixpath, re, subprocess, sys, time
+import factory_constants  # noqa: E402
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+MAX_BYTES = 1000000
+MERMAID_EDGES = 80
+LANG = {".py": "python", ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".ts": "typescript", ".tsx": "typescript",
+        ".mts": "typescript", ".cts": "typescript", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
+        ".cjs": "javascript", ".rs": "rust"}
+JS = ("typescript", "javascript")
+BLIND = {
+    "python": "Python: imports in strings (importlib, __import__), imports that a plugin system or a framework makes "
+              "(entry points, Django settings), and a package root other than the repo root, src/ or lib/.",
+    "java": "Java: users that dependency injection finds by type (Spring beans, CDI), reflection, and links that only "
+            "configuration (XML, properties, YAML) makes. A same-package link is a match of the class name: "
+            "it can be wrong (\"same package, by name\").",
+    "kotlin": "Kotlin: the Java blind spots, and top-level functions and extension functions that a file uses "
+              "with no import of a class name.",
+    "typescript": "TypeScript: path aliases (tsconfig paths such as @/), package exports of a workspace, "
+                  "imports with a computed name, and framework file routes (Next.js and others).",
+    "javascript": "JavaScript: the TypeScript blind spots, and require() with a computed name.",
+    "rust": "Rust: use paths of other crates of a workspace, macros that make items, and modules with #[path].",
+}
+TEST_RE = re.compile(r"(^|/)(tests?|spec|__tests__|src/[A-Za-z]*[Tt]est)/|(Test|Tests|IT|Spec)\.(java|kt)$|_test\.[a-z]+$|"
+                     r"\.(test|spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$|(^|/)conftest\.py$")
+
+
+def warn_exit(msg):
+    print("WARN factory-map: %s. No map written. (Information only: factory-ship is not affected.)" % msg)
+    sys.exit(0)
+
+
+def git(args, cwd, inp=None):
+    p = factory_git.run_git(["-C", cwd] + args, input=inp, text=False)
+    return p.returncode, p.stdout
+
+
+def gtext(args, cwd):
+    rc, out = git(args, cwd)
+    return rc, out.decode("utf-8", "replace")
+
+
+def home_dir():
+    rc, top = gtext(["rev-parse", "--show-toplevel"], ".")
+    if rc != 0:
+        warn_exit("not in a git work tree")
+    top = top.strip()
+    hf = os.path.join(top, ".factory", "HOME")
+    if os.path.isfile(hf):
+        h = open(hf).read().strip()
+        if h and os.path.isdir(h):
+            return h
+    return top
+
+
+def rq(path, key):
+    try:
+        for l in open(path):
+            if l.startswith(key + "="):
+                return l.rstrip("\n")[len(key) + 1:]
+    except OSError:
+        pass
+    return ""
+
+
+def read_tree(home, ref):
+    rc, out = git(["ls-tree", "-r", "-z", "--long", ref], home)
+    if rc != 0:
+        return {}
+    sizes = {}
+    for ent in out.split(b"\0"):
+        if not ent:
+            continue
+        meta, _, path = ent.partition(b"\t")
+        parts = meta.split()
+        if len(parts) >= 4 and parts[1] == b"blob":
+            sizes[path.decode("utf-8", "replace")] = int(parts[3]) if parts[3].isdigit() else 0
+    return sizes
+
+
+def read_blobs(home, ref, paths):
+    """Text of each path at ref (one git cat-file --batch call)."""
+    if not paths:
+        return {}
+    inp = "".join("%s:%s\n" % (ref, p) for p in paths).encode()
+    rc, out = git(["cat-file", "--batch"], home, inp)
+    res, i = {}, 0
+    for p in paths:
+        nl = out.find(b"\n", i)
+        if nl < 0:
+            break
+        head = out[i:nl].split()
+        if len(head) < 3 or head[1] == b"missing":
+            i = nl + 1
+            continue
+        n = int(head[2])
+        res[p] = out[nl + 1:nl + 1 + n].decode("utf-8", "replace")
+        i = nl + 1 + n + 1
+    return res
+
+
+# ---- imports ----
+def py_mod(path):
+    p = path[:-3].replace("/", ".")
+    names = {p}
+    for pre in ("src.", "lib.", "python."):
+        if p.startswith(pre):
+            names.add(p[len(pre):])
+    return {n[:-9] if n.endswith(".__init__") else n for n in names}
+
+
+def py_edges(texts):
+    mods = {}
+    for f in texts:
+        if f.endswith(".py"):
+            for m in py_mod(f):
+                mods.setdefault(m, f)
+    edges = set()
+    for f, t in texts.items():
+        if not f.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(t)
+        except (SyntaxError, ValueError):
+            continue
+        me = sorted(py_mod(f), key=len)[0]
+        pkg = me if f.endswith("__init__.py") else (me.rsplit(".", 1)[0] if "." in me else "")
+        for n in ast.walk(tree):
+            names = []
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom):
+                base = n.module or ""
+                if n.level:
+                    parts = pkg.split(".") if pkg else []
+                    keep = len(parts) - (n.level - 1)
+                    base = ".".join(parts[:max(0, keep)] + ([base] if base else []))
+                names = [base] + [base + "." + a.name for a in n.names if a.name != "*"]
+            for nm in names:
+                while nm:
+                    if nm in mods and mods[nm] != f:
+                        edges.add((f, mods[nm], "import"))
+                        break
+                    if "." not in nm:
+                        break
+                    nm = nm.rsplit(".", 1)[0]
+    return edges
+
+
+JVM_PKG = re.compile(r"(?m)^\s*package\s+([\w.]+)")
+JVM_IMP = re.compile(r"(?m)^\s*import\s+(?:static\s+)?([\w.]+)(\.\*)?")
+JVM_STRIP = re.compile(r"(?m)^\s*(?:package|import)\s[^\n]*")
+COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def jvm_edges(texts):
+    cls, pk = {}, {}
+    for f, t in texts.items():
+        if LANG.get(os.path.splitext(f)[1]) in ("java", "kotlin"):
+            p = (JVM_PKG.search(t) or [None, ""])[1]
+            stem = os.path.splitext(os.path.basename(f))[0]
+            cls.setdefault((p + "." + stem) if p else stem, []).append(f)
+            pk.setdefault(p, []).append((stem, f))
+    edges = set()
+    for f, t in texts.items():
+        if LANG.get(os.path.splitext(f)[1]) not in ("java", "kotlin"):
+            continue
+        for m in JVM_IMP.finditer(t):
+            n = m.group(1)
+            if m.group(2):
+                targets = [x for _, x in pk.get(n, [])]
+            else:
+                targets = cls.get(n, []) or cls.get(n.rsplit(".", 1)[0], [])
+            for x in targets:
+                if x != f:
+                    edges.add((f, x, "import"))
+        mypkg = (JVM_PKG.search(t) or [None, ""])[1]
+        body = COMMENT.sub(" ", JVM_STRIP.sub("", t))
+        for stem, x in pk.get(mypkg, []):
+            if x != f and (f, x, "import") not in edges and re.search(r"\b" + re.escape(stem) + r"\b", body):
+                edges.add((f, x, "package"))
+    return edges
+
+
+Q = "['\"" + chr(96) + "]"
+JS_IMP = re.compile(r"(?:import|export)\s[^;'\"" + chr(96) + r"]*?from\s*" + Q + r"([^'\"" + chr(96) + r"]+)" + Q +
+                    r"|import\s*\(\s*" + Q + r"([^'\"" + chr(96) + r"]+)" + Q + r"\s*\)|require\(\s*" + Q +
+                    r"([^'\"" + chr(96) + r"]+)" + Q + r"\s*\)|import\s*" + Q + r"([^'\"" + chr(96) + r"]+)" + Q)
+
+
+def js_edges(texts):
+    files = {f for f in texts if LANG.get(os.path.splitext(f)[1]) in JS}
+    edges = set()
+    for f in files:
+        for m in JS_IMP.finditer(texts[f]):
+            spec = next(x for x in m.groups() if x)
+            if not spec.startswith("."):
+                continue
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(f), spec))
+            stem = re.sub(r"\.(js|mjs|cjs|jsx)$", "", base)
+            cands = [base, stem] + [stem + e for e in (".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".cjs")] + \
+                    [posixpath.join(base, "index" + e) for e in (".ts", ".tsx", ".js", ".jsx")]
+            for c in cands:
+                if c in files and c != f:
+                    edges.add((f, c, "import"))
+                    break
+    return edges
+
+
+RS_MOD = re.compile(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+RS_USE = re.compile(r"\b(?:use\s+)?crate::(\w+)")
+
+
+def rust_edges(texts):
+    files = {f for f in texts if f.endswith(".rs")}
+    edges = set()
+    for f in files:
+        d = posixpath.dirname(f)
+        stem = posixpath.splitext(posixpath.basename(f))[0]
+        roots = [d] if stem in ("lib", "main", "mod") else [posixpath.join(d, stem)]
+        for m in RS_MOD.finditer(texts[f]):
+            for r in roots:
+                for c in (posixpath.join(r, m.group(1) + ".rs"), posixpath.join(r, m.group(1), "mod.rs")):
+                    if c in files:
+                        edges.add((f, c, "import"))
+        src = f.split("src/")[0] + "src" if "src/" in f else ""
+        for m in RS_USE.finditer(texts[f]):
+            for c in (posixpath.join(src, m.group(1) + ".rs"), posixpath.join(src, m.group(1), "mod.rs")):
+                if c in files and c != f:
+                    edges.add((f, c, "import"))
+    return edges
+
+
+# ---- endpoints ----
+SPRING = re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\b(\s*\(([^)]*)\))?")
+PYWEB = re.compile(r"@\w+(?:\.\w+)*\.(route|get|post|put|patch|delete|websocket|api_route)\(\s*[rbu]?['\"]([^'\"]+)['\"]")
+EXPRESS = re.compile(r"\b(?:app|router|server)\.(get|post|put|patch|delete|all|options)\(\s*" + Q + r"([^'\"" + chr(96) + r"]+)" + Q)
+RSWEB = re.compile(r"#\[(get|post|put|patch|delete)\(\s*\"([^\"]+)\"|#\[route\(\s*\"([^\"]+)\"\s*,\s*method\s*=\s*\"([A-Z]+)\"")
+AXUM = re.compile(r"\.route\(\s*\"([^\"]+)\"\s*,\s*(get|post|put|patch|delete)\(")
+
+
+def spring_paths(args):
+    m = re.search(r"(?:value|path)\s*=\s*(\{[^}]*\}|\"[^\"]*\")", args or "")
+    s = m.group(1) if m else (args or "")
+    if not m:
+        s = s.split("method")[0]
+    return re.findall(r"\"([^\"]*)\"", s)
+
+
+def endpoints(path, t):
+    lang = LANG.get(os.path.splitext(path)[1])
+    out = []
+    ln = lambda pos: t.count("\n", 0, pos) + 1
+    if lang in ("java", "kotlin"):
+        first_cls = re.search(r"\b(class|interface|object)\s+\w+", t)
+        cpos = first_cls.start() if first_cls else -1
+        base = [""]
+        for m in SPRING.finditer(t):
+            if m.group(1) == "Request" and 0 <= m.start() < cpos:
+                base = spring_paths(m.group(3)) or [""]
+        for m in SPRING.finditer(t):
+            if m.group(1) == "Request" and 0 <= m.start() < cpos:
+                continue
+            meth = m.group(1).upper()
+            if meth == "REQUEST":
+                mm = re.findall(r"RequestMethod\.(\w+)", m.group(3) or "")
+                meth = ",".join(mm) if mm else "ANY"
+            for b in base:
+                for p in (spring_paths(m.group(3)) or [""]):
+                    out.append((meth, (b.rstrip("/") + ("/" + p.lstrip("/") if p else "")) or "/", ln(m.start()),
+                                "Spring @%sMapping" % m.group(1)))
+    elif lang == "python":
+        for m in PYWEB.finditer(t):
+            meth = m.group(1).upper()
+            out.append(("ANY" if meth in ("ROUTE", "API_ROUTE") else meth, m.group(2), ln(m.start()), "Python decorator ." + m.group(1)))
+    elif lang in JS:
+        for m in EXPRESS.finditer(t):
+            out.append((m.group(1).upper(), m.group(2), ln(m.start()), "Express ." + m.group(1)))
+    elif lang == "rust":
+        for m in RSWEB.finditer(t):
+            if m.group(1):
+                out.append((m.group(1).upper(), m.group(2), ln(m.start()), "Rust #[%s]" % m.group(1)))
+            else:
+                out.append((m.group(4), m.group(3), ln(m.start()), "Rust #[route]"))
+        for m in AXUM.finditer(t):
+            out.append((m.group(2).upper(), m.group(1), ln(m.start()), "Rust .route(" + m.group(2) + ")"))
+    return out
+
+
+# ---- business rules (the same parse and match as factory-rules) ----
+def rules_of(text):
+    rules, cur = [], None
+    for line in (text or "").splitlines():
+        m = factory_constants.BR_HEADING_RE.match( line)
+        if m:
+            cur = {"id": m.group(1)}
+            rules.append(cur)
+            continue
+        if line.startswith("## "):
+            cur = None
+            continue
+        if cur is not None:
+            m = factory_constants.BR_FIELD_RE.match( line)
+            if m:
+                cur[m.group(1)] = m.group(2).strip()
+    return [r for r in rules if r.get("status", "approved") != "retired"]
+
+
+def rule_match(pattern, path):
+    pat = pattern.replace("**", "*")
+    return fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, pat.rstrip("/") + "/*")
+
+
+def split_list(v):
+    return [x.strip() for x in re.split(r"[,\s]+", v or "") if x.strip() and x.strip() != "none"]
+
+
+# ---- security ----
+def baseline_rows(home):
+    rows = []
+    try:
+        lines = open(os.path.join(home, ".factory", "security-findings.md")).read().splitlines()
+    except OSError:
+        return None
+    ignored = False
+    for l in lines:
+        if l.startswith("## Ignored semgrep ERROR findings"):
+            ignored = True
+            continue
+        if not l.startswith("| ") or l.startswith("| Fingerprint") or l.startswith("| ---"):
+            continue
+        c = [x.strip() for x in l.strip().strip("|").split("|")]
+        if len(c) >= 7 and ignored:
+            # Version 4.5: the user ignored this semgrep ERROR (a WARN in the gate). Columns: fp, rule, file:line, date, request, reason, status.
+            rows.append({"fp": c[0], "tool": "semgrep", "owasp": "-", "file": c[2].rpartition(":")[0] or c[2], "rule": c[1],
+                         "first": c[3], "status": "ignored by the user (open): " + c[5], "ign": True})
+        elif len(c) >= 7:
+            rows.append({"fp": c[0], "tool": c[1], "owasp": c[2], "file": c[3], "rule": c[4], "first": c[5], "status": c[6]})
+    return rows
+
+
+def worktree_of(home, branch):
+    try:
+        p = subprocess.run(["wt", "-C", home, "list", "--format=json"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError:
+        return None, "wt is not installed"
+    if p.returncode != 0:
+        return None, "wt list failed"
+    try:
+        data = json.loads(p.stdout)
+    except ValueError:
+        return None, "wt list gave no JSON"
+    for i in (data.get("items", []) if isinstance(data, dict) else data):
+        if i.get("branch") == branch:
+            return ((i.get("worktree") or {}).get("path") or i.get("path")), ""
+    return None, "no worktree on %s" % branch
+
+
+def esc(s):
+    return html.escape(str(s), quote=True)
+
+
+def mm_label(s):
+    return str(s).replace("\"", "#quot;").replace("<", "#lt;").replace(">", "#gt;")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    if len(argv) != 1 or not factory_constants.REQUEST_ID_RE.match( argv[0]):
+        sys.stderr.write("usage: factory-map REQ (a request name: a-z, 0-9, -)\n")
+        return 2
+    req = argv[0]
+    t0 = time.time()
+    home = home_dir()
+    reqfile = os.path.join(home, ".factory", "requests", req)
+    if not os.path.isfile(reqfile):
+        warn_exit("no request %s in %s/.factory/requests/" % (req, home))
+    branch = "factory/" + req
+    ref = "refs/heads/" + branch
+    rc, tip = gtext(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], home)
+    if rc != 0:
+        warn_exit("no branch %s" % branch)
+    tip = tip.strip()
+    up = rq(reqfile, "upstream") or rq(reqfile, "base")
+    rc, mb = gtext(["merge-base", up, ref], home) if up else (1, "")
+    if rc != 0 or not mb.strip():
+        warn_exit("no merge base of %s and the upstream %r of the request" % (branch, up))
+    mb = mb.strip()
+    rc, diff = gtext(["diff", "--name-status", "-M", mb, ref], home)
+    changed, deleted = [], []
+    for l in diff.splitlines():
+        c = l.split("\t")
+        if not c or not c[0]:
+            continue
+        if c[0].startswith("D"):
+            deleted.append(c[1])
+        elif c[0].startswith("R") and len(c) >= 3:
+            changed.append(c[2])
+        elif len(c) >= 2:
+            changed.append(c[1])
+    sizes = read_tree(home, ref)
+    scan = [p for p in sizes if LANG.get(os.path.splitext(p)[1]) and sizes[p] <= MAX_BYTES]
+    too_big = sorted(p for p in sizes if LANG.get(os.path.splitext(p)[1]) and sizes[p] > MAX_BYTES)
+    texts = read_blobs(home, ref, scan)
+    edges = py_edges(texts) | jvm_edges(texts) | js_edges(texts) | rust_edges(texts)
+    ch = set(changed)
+    # One kind for each pair: "import" wins over "package".
+    kind = {}
+    for a, b, k in edges:
+        if kind.get((a, b)) != "import":
+            kind[(a, b)] = k
+    imp1 = sorted({(a, b, kind[(a, b)]) for (a, b) in kind if b in ch and a not in ch})
+    lvl1 = sorted({a for a, _, _ in imp1})
+    lvl2 = sorted({a for (a, b) in kind if b in set(lvl1) and a not in ch and a not in set(lvl1)})
+    out_edges = sorted({(a, b, kind[(a, b)]) for (a, b) in kind if a in ch and b not in ch})
+    scope = sorted(ch | set(lvl1))
+    eps = []
+    for f in sorted(ch) + lvl1:
+        if f in texts:
+            for e in endpoints(f, texts[f]):
+                eps.append((f,) + e)
+    not_scanned = sorted(p for p in changed if not LANG.get(os.path.splitext(p)[1]))
+    langs = sorted({LANG[os.path.splitext(p)[1]] for p in scope if LANG.get(os.path.splitext(p)[1])})
+    # business rules at the tip of the branch
+    rc, rules_text = gtext(["show", "%s:business-rules/RULES.md" % ref], home)
+    rules = rules_of(rules_text) if rc == 0 else []
+    br = [(r["id"], r.get("rule", ""), sorted(x for x in changed if any(rule_match(p, x) for p in split_list(r.get("paths"))))) for r in rules]
+    br = [x for x in br if x[2]]
+    brc = sorted(p for p in changed if re.match(r"^business-rules/changes/BRC-\d+\.md$", p))
+    rules_changed = "business-rules/RULES.md" in ch
+    # security
+    sec_rows, sec_notes = [], []
+    rows = baseline_rows(home)
+    if rows is None:
+        sec_notes.append("baseline: no .factory/security-findings.md in the home (no open findings, or the security layer never ran)")
+    else:
+        for r in rows:
+            if r["file"] in set(scope):
+                sec_rows.append(("ignored (WARN)" if r.get("ign") else "baseline (OLD)", r["tool"], r["file"], "", r["rule"], r["owasp"], r["status"]))
+    wt, why = worktree_of(home, branch)
+    if not wt:
+        sec_notes.append("security results of this request: not read (%s)" % why)
+    else:
+        for tool in ("gitleaks", "osv-scanner", "grype", "semgrep", "bandit"):
+            p = os.path.join(wt, ".factory", "checks", "security-%s.json" % tool)
+            if not os.path.isfile(p):
+                sec_notes.append("security %s: no result for this request (the tool did not run, or it does not apply)" % tool)
+                continue
+            try:
+                d = json.load(open(p))
+            except (OSError, ValueError):
+                sec_notes.append("security %s: the result file is not JSON" % tool)
+                continue
+            if d.get("sha") and d.get("sha") != tip:
+                sec_notes.append("security %s: the result is for commit %s, not the branch tip %s (run the security layer again)" % (tool, str(d.get("sha"))[:12], tip[:12]))
+            sec_notes.append("security %s: %s" % (tool, d.get("status", "")))
+            for f in d.get("findings", []):
+                if f.get("file") in set(scope) or tool in ("osv-scanner", "grype"):
+                    sec_rows.append((f.get("class", ""), tool, f.get("file", ""), f.get("line", ""), f.get("rule", ""), f.get("owasp", ""),
+                                     "%s%s" % (f.get("severity", ""), ", blocks" if f.get("blocking") else "")))
+    write_page(home, req, tip, mb, up, changed, deleted, imp1, lvl1, lvl2, out_edges, eps, br, brc, rules_changed,
+               sec_rows, sec_notes, langs, not_scanned, too_big, time.time() - t0)
+    return 0
+
+
+def write_page(home, req, tip, mb, up, changed, deleted, imp1, lvl1, lvl2, out_edges, eps, br, brc, rules_changed,
+               sec_rows, sec_notes, langs, not_scanned, too_big, secs):
+    tbl = lambda head, rows: ("<table><tr>%s</tr>%s</table>" % ("".join("<th>%s</th>" % esc(h) for h in head),
+                              "".join("<tr>%s</tr>" % "".join("<td>%s</td>" % esc(c) for c in r) for r in rows))
+                              if rows else "<p class=none>none found</p>")
+    link = lambda k: "same package, by name" if k == "package" else "import"
+    tests = lambda p: " (test)" if TEST_RE.search(p) else ""
+    # Mermaid text
+    ids = {}
+    def nid(p):
+        if p not in ids:
+            ids[p] = "n%d" % len(ids)
+        return ids[p]
+    mm = ["graph LR"]
+    for f in changed:
+        mm.append('  %s["%s (changed)"]:::changed' % (nid(f), mm_label(f)))
+    n = 0
+    for a, b, k in imp1 + out_edges:
+        if n >= MERMAID_EDGES:
+            mm.append("  %% %d more links: see the tables" % (len(imp1) + len(out_edges) - n))
+            break
+        arrow = "-- \"same package, by name\" -->" if k == "package" else "-->"
+        if (a, b, k) in out_edges:
+            arrow = "-. \"same package, by name\" .->" if k == "package" else "-.->"
+        mm.append('  %s["%s"] %s %s["%s"]' % (nid(a), mm_label(a), arrow, nid(b), mm_label(b)))
+        n += 1
+    for i, e in enumerate(eps[:40]):
+        mm.append('  e%d(["%s %s"]):::ep --> %s' % (i, mm_label(e[1]), mm_label(e[2]), nid(e[0])))
+    for r in br:
+        for x in r[2][:5]:
+            mm.append('  %s{{"%s"}}:::rule -.- %s' % (r[0].replace("-", "_"), r[0], nid(x)))
+    mm.append("  classDef changed fill:#fff3c4,stroke:#a06b00; classDef ep fill:#dcebff,stroke:#2a62a8; classDef rule fill:#e8f6e8,stroke:#2e7d32;")
+    banner = ("This map can be incomplete. It finds imports and endpoints by static patterns only. It does not show "
+              "calls by name, reflection, dependency injection, configuration, route tables, dynamic imports or code in "
+              "another language. Use it as a hint, never as proof that nothing else uses the changed code.")
+    col = lambda title, items: "<div class=col><h3>%s</h3><ul>%s</ul></div>" % (esc(title), "".join("<li>%s</li>" % esc(i) for i in items) or "<li class=none>none</li>")
+    page = ["<!doctype html><html lang=en><head><meta charset=utf-8>",
+            "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+            "<title>Change map %s</title><style>" % esc(req),
+            "body{font:14px sans-serif;margin:20px;max-width:1300px}.banner{background:#fde8e8;border:2px solid #b42318;padding:10px;font-weight:bold}"
+            ".grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.col{border:1px solid #ccc;padding:6px;overflow-wrap:anywhere}"
+            "table{border-collapse:collapse;margin:6px 0}td,th{border:1px solid #ccc;padding:3px 6px;text-align:left;vertical-align:top}"
+            ".none{color:#777}pre{background:#f6f6f6;padding:8px;overflow:auto}h2{margin-top:22px}</style></head><body>",
+            "<h1>Change map: request %s</h1>" % esc(req),
+            "<p class=banner>%s</p>" % esc(banner),
+            "<p>Branch factory/%s at %s, compared with %s (merge base %s). Information only: it never blocks factory-ship. "
+            "Made by factory-map %s without a model, a network or a server, in %.1f s.</p>" % (esc(req), esc(tip[:12]), esc(up), esc(mb[:12]), VERSION, secs),
+            "<h2>What the scanner cannot see</h2><ul>%s</ul>" % ("".join("<li>%s</li>" % esc(BLIND[l]) for l in langs) or "<li>No scanned language in the change.</li>"),
+            "<ul>%s%s</ul>" % ("".join("<li>not scanned (no scanner for this file type): %s</li>" % esc(p) for p in not_scanned),
+                                "".join("<li>not scanned (larger than %d bytes): %s</li>" % (MAX_BYTES, esc(p)) for p in too_big)),
+            "<h2>Overview</h2><div class=grid>",
+            col("Importers (level 1)", ["%s%s -> %s (%s)" % (a, tests(a), b, link(k)) for a, b, k in imp1]),
+            col("Changed files", ["%s%s" % (f, tests(f)) for f in changed] + ["deleted: %s" % f for f in deleted]),
+            col("Endpoints", ["%s %s (%s:%d)" % (e[1], e[2], e[0], e[3]) for e in eps]),
+            col("Rules and security", ["%s: %s" % (r[0], ", ".join(r[2])) for r in br] + ["BRC: %s" % b for b in brc] +
+                (["business-rules/RULES.md changed"] if rules_changed else []) + ["%s %s %s" % (s[0], s[1], s[2]) for s in sec_rows]),
+            "</div>",
+            "<h2>Changed files (%d)</h2>" % len(changed), tbl(["file", "test file"], [(f, "yes" if TEST_RE.search(f) else "") for f in changed] + [(f + " (deleted)", "") for f in deleted]),
+            "<h2>Files that import a changed file (level 1: %d)</h2>" % len(lvl1), tbl(["importer", "imports", "link"], [(a + tests(a), b, link(k)) for a, b, k in imp1]),
+            "<p>Level 2: %d more file(s) import a level 1 file (count only; they are not listed).</p>" % len(lvl2),
+            "<h2>Files that the changed files import (%d)</h2>" % len(out_edges), tbl(["changed file", "imports", "link"], [(a, b, link(k)) for a, b, k in out_edges]),
+            "<h2>Endpoints in the changed files and the level 1 importers (%d)</h2>" % len(eps), tbl(["file", "method", "path", "line", "found by"], [(e[0], e[1], e[2], e[3], e[4]) for e in eps]),
+            "<h2>Security findings in these files</h2>", tbl(["class", "tool", "file", "line", "rule", "OWASP", "severity or status"], sec_rows),
+            "<ul>%s</ul>" % "".join("<li>%s</li>" % esc(s) for s in sec_notes),
+            "<h2>Business rules that the change touches</h2>", tbl(["rule", "text", "changed files that match its paths"], [(r[0], r[1], ", ".join(r[2])) for r in br]),
+            "<p>Business rule changes in this request: %s. RULES.md changed: %s.</p>" % (esc(", ".join(brc) or "none"), "yes" if rules_changed else "no"),
+            "<h2>Mermaid text</h2><p>Paste it into a Mermaid viewer of your choice to see a drawing. Dashed links: a changed file imports it.</p>",
+            "<pre>%s</pre>" % esc("\n".join(mm)),
+            "</body></html>\n"]
+    d = os.path.join(home, ".factory", "map")
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = os.path.join(d, ".%s.html.tmp" % req)
+        with factory_lock.safe_open_write(tmp, "w", root=home) as f:
+            f.write("".join(page))
+        os.replace(tmp, os.path.join(d, req + ".html"))
+    except OSError as e:
+        warn_exit("cannot write the map in %s: %s" % (d, e))
+    print("factory-map: %s (%d changed, %d importers at level 1, %d more at level 2 (count only), %d endpoints, "
+          "%d security rows, %d business rules). The map can be incomplete: read the banner. Information only."
+          % (os.path.join(d, req + ".html"), len(changed), len(lvl1), len(lvl2), len(eps), len(sec_rows), len(br)))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except Exception as e:  # information only: never a failure exit
+        print("WARN factory-map: %s: %s. No map written. (Information only: factory-ship is not affected.)" % (type(e).__name__, str(e)[:200]))
+        sys.exit(0)

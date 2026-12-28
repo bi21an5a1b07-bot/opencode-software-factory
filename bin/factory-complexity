@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-complexity: the complexity layer (version 4.5, Dec 15, 2026, t254u, t255u, t257u).
+
+Model free. Standard library only. It installs nothing and changes no file of the repo. It writes only temporary files.
+factory-gate (fast and full) and factory-checks run it with the same check ID (complexity), so it runs one time for one
+code state (the record of results, factory-state).
+
+Tools (a tool runs when the repo configures it, or when .factory/required-tools.txt names it; .factory/complexity.txt
+turns the layer on for each stack of the repo):
+  Python      complexipy (cognitive): [tool.complexipy] in pyproject.toml, complexipy.toml or .complexipy.toml.
+  JS and TS   biome lint/complexity/noExcessiveCognitiveComplexity when biome.json or biome.jsonc exists, else eslint with the
+              rule complexity (cyclomatic) when an eslint config exists, plus sonarjs/cognitive-complexity when the config
+              names sonarjs. The repo rule setting wins; the factory adds the rule only when the config does not name it.
+  Go          gocognit (standalone). When .golangci.* enables gocognit and gocognit is not installed, golangci-lint (the lint
+              layer) enforces it with its own setting.
+  Rust        cargo clippy with -W clippy::cognitive_complexity (the threshold: clippy.toml cognitive-complexity-threshold
+              when it is set, else the factory threshold).
+  Java        the PMD rules CognitiveComplexity and CyclomaticComplexity, or the Checkstyle checks CyclomaticComplexity and
+              NPathComplexity (their reports, from the lint step of the gate: Gradle pmdMain/checkstyleMain, Maven pmd:check
+              and checkstyle:check; the tool config sets the threshold).
+  Kotlin      the detekt rules CognitiveComplexMethod and CyclomaticComplexMethod (the detekt report of the gate).
+  any         lizard (cyclomatic), only when required-tools.txt names lizard or .factory/complexity.txt has "lizard: on".
+Threshold: 15 (cognitive). The user sets another one in .factory/complexity.txt ("threshold: N"). The config of the tool wins.
+
+Rule: a function over the threshold that this request adds, or that the request makes go over it (it was at or under the
+threshold on the base, or it was not there), is a FAIL. A function that was already over on the base is one INFO line and
+is never counted. A missing tool is a WARN with the install command (a FAIL when required-tools.txt names it). A stack with
+no complexity check is a WARN with the config lines to add (a suggestion: the factory never edits the build files).
+A complexity suppression (noqa, eslint-disable, biome-ignore, nolint, #[allow(clippy::...)], @SuppressWarnings, NOPMD,
+CHECKSTYLE:OFF) is a lint suppression: the gate rule for a new lint suppression applies (FAIL, or a WARN with
+"Suppress: allowed <file>"), and the suppression is recorded and offered as a fix task.
+
+Usage: factory-complexity            run; exit 0 OK, 5 WARN, 1 FAIL
+       factory-complexity --plan     print the checks that would run (PLAN lines) and run nothing
+Output: "complexity: OK|WARN|FAIL <text>", then NEW, INFO, WARN and SUGGEST lines.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-complexity: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14)\n" % _sys.version_info[:2])
+    _sys.exit(2)
+import csv, glob, io, json, os, re, shutil, subprocess, sys, tempfile, time, xml.etree.ElementTree as ET
+import factory_git  # noqa: E402
+
+DEFAULT = 15
+TIMEOUT = int(os.environ.get("FACTORY_COMPLEXITY_TIMEOUT", "1800"))
+INSTALL = {
+    "complexipy": "pipx install complexipy   (or: uv tool install complexipy)",
+    "gocognit": "go install github.com/uudashr/gocognit/cmd/gocognit@latest",
+    "lizard": "pipx install lizard   (or: uv tool install lizard)",
+    "biome": "npm install --save-dev @biomejs/biome",
+    "eslint": "npm install --save-dev eslint",
+    "cargo": "rustup component add clippy",
+    "gradle": "brew install gradle   (or add the Gradle wrapper: gradle wrapper)",
+    "mvn": "brew install maven   (or add the Maven wrapper)",
+}
+SUGGEST = {
+    "python": ['pyproject.toml:  [tool.complexipy]', '                 max-complexity-allowed = 15',
+               'or ruff (cyclomatic):  [tool.ruff.lint] extend-select = ["C901"]  and  [tool.ruff.lint.mccabe] max-complexity = 15',
+               'and the tool: ' + INSTALL["complexipy"]],
+    "go": ['.golangci.yml:  linters: { enable: [gocognit] }   and   linters-settings: { gocognit: { min-complexity: 15 } }',
+           'or the standalone tool: ' + INSTALL["gocognit"] + '   (and the line gocognit in .factory/required-tools.txt)'],
+    "js": ['biome.json:  "linter": { "rules": { "complexity": { "noExcessiveCognitiveComplexity": { "level": "error", "options": { "maxAllowedComplexity": 15 } } } } }',
+           'or eslint.config.js:  rules: { complexity: ["error", 15] }'],
+    "rust": ['clippy.toml:  cognitive-complexity-threshold = 15   (the factory adds -W clippy::cognitive_complexity)',
+             'and the tool: ' + INSTALL["cargo"]],
+    "kotlin": ['detekt.yml:  complexity:', '               CognitiveComplexMethod: { active: true, threshold: 15 }',
+               '               CyclomaticComplexMethod: { active: true, threshold: 15 }'],
+    "java": ['PMD ruleset:  <rule ref="category/java/design.xml/CognitiveComplexity"><properties><property name="reportLevel" value="15"/></properties></rule>',
+             'or Checkstyle:  <module name="CyclomaticComplexity"><property name="max" value="15"/></module>  (in the TreeWalker)'],
+}
+
+
+# Version 4.5 (Dec 15, 2026, t258u): each suggested config fix is recorded like an ignore. factory-later reads
+# .factory/config-fixes.tsv (kind ignored_finding, key CFG-...) and offers it at the intake of each new request
+# (include or decline); an approved one becomes a config task that the builder does. Status: open, fixed (the WARN is
+# gone) or closed (the user closed it, factory-later close). The factory never edits a build or config file by itself.
+CFG_FILE = os.path.join(".factory", "config-fixes.tsv")
+CFG_COLS = ["key", "writer", "stack", "files", "warn", "suggestion", "first_seen", "status"]
+CFG_NOTE = ("A build plugin that Gradle or Maven downloads is a project dependency of the repo, not a tool install; "
+            "the factory installs no system tool.")
+CFG_FILES = {"python": "pyproject.toml", "go": ".golangci.yml", "js": "biome.json", "rust": "clippy.toml",
+             "kotlin": "detekt.yml", "java": "config/pmd/ruleset.xml"}
+
+
+def cfg_load(path=CFG_FILE):
+    rows = []
+    for l in read(path).splitlines():
+        if not l or l.startswith("#"):
+            continue
+        c = l.split("\t")
+        if len(c) == len(CFG_COLS):
+            rows.append(dict(zip(CFG_COLS, c)))
+    return rows
+
+
+def cfg_save(rows, path=CFG_FILE):
+    # Version 4.5 (t264u): a private temporary file, fsync, then os.replace (factory_lock.atomic_write).
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import factory_lock
+    body = "# " + "\t".join(CFG_COLS) + "  (factory-gate and factory-complexity write it; t258u)\n"
+    body += "".join("\t".join(r[k].replace("\t", " ").replace("\n", " | ") for k in CFG_COLS) + "\n" for r in rows)
+    factory_lock.atomic_write(path, body, root=factory_lock.write_root(path))
+
+
+def cfg_record(writer, items):
+    """items: [(key, stack, files, warn, suggestion)]. The open rows of this writer that are not in items are fixed."""
+    if not os.path.isdir(".factory"):
+        return
+    # Version 4.5 (t264u): the read, change and write run under one flock, so two writers cannot lose a row.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import factory_lock
+    try:
+        lk = factory_lock.FileLock(CFG_FILE + ".lock", timeout=60, what="config-fixes").acquire()
+    except (factory_lock.LockTimeout, OSError):
+        return
+    try:
+        cfg_record_locked(writer, items)
+    finally:
+        lk.release()
+
+
+def cfg_record_locked(writer, items):
+    rows = cfg_load()
+    old = [dict(r) for r in rows]
+    by = {r["key"]: r for r in rows}
+    cur = set()
+    day = time.strftime("%Y-%m-%d")
+    for key, stack, files, warn, sug in items:
+        cur.add(key)
+        r = by.get(key)
+        if r is None:
+            r = {"key": key, "writer": writer, "stack": stack, "files": files, "warn": warn, "suggestion": sug, "first_seen": day,
+                 "status": "open"}
+            rows.append(r)
+            by[key] = r
+            continue
+        r.update({"writer": writer, "stack": stack, "files": files, "warn": warn, "suggestion": sug})
+        if r["status"] == "fixed":
+            r["status"], r["first_seen"] = "open", day
+    for r in rows:
+        if r["writer"] == writer and r["key"] not in cur and r["status"] == "open":
+            r["status"] = "fixed"
+    norm = [{k: r[k].replace("\t", " ").replace("\n", " | ") for k in CFG_COLS} for r in rows]
+    if norm != old:
+        try:
+            cfg_save(rows)
+        except OSError:
+            pass
+
+
+def cfg_files(stack):
+    if stack == "python" and (os.path.isfile("ruff.toml") or os.path.isfile(".ruff.toml")) and not re.search(r"(?m)^\[tool\.", read("pyproject.toml")):
+        return "ruff.toml" if os.path.isfile("ruff.toml") else ".ruff.toml"
+    if stack == "js":
+        for f in ("biome.json", "biome.jsonc", "eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc.json", ".eslintrc.js", ".eslintrc.cjs"):
+            if os.path.isfile(f):
+                return f
+    if stack == "go":
+        for f in (".golangci.yml", ".golangci.yaml", ".golangci.toml"):
+            if os.path.isfile(f):
+                return f
+    if stack == "rust":
+        return ".clippy.toml" if os.path.isfile(".clippy.toml") else "clippy.toml"
+    if stack == "kotlin":
+        for f in ("detekt.yml", "config/detekt/detekt.yml", "config/detekt.yml"):
+            if os.path.isfile(f):
+                return f
+    return CFG_FILES.get(stack, "")
+
+
+def cfg_cli(argv):
+    if argv[0] == "--record" and len(argv) == 6:
+        sug = sys.stdin.read().strip()
+        cfg_record(argv[1], [(argv[2], argv[3], argv[4], argv[5], sug)])
+        return 0
+    if argv[0] == "--clear" and len(argv) == 2:
+        cfg_record(argv[1], [])
+        return 0
+    print("usage: factory-complexity --record WRITER KEY STACK FILES WARN  (the suggestion on stdin) | --clear WRITER")
+    return 2
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def git(args):
+    p = factory_git.run_git(args, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def run(argv, cwd=".", env=None):
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=TIMEOUT)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %d s" % TIMEOUT
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def required():
+    out = set()
+    for l in read(".factory/required-tools.txt").splitlines():
+        l = l.split("#", 1)[0].strip()
+        if l:
+            out.add(l)
+    return out
+
+
+def settings():
+    d = {"threshold": DEFAULT, "lizard": False, "on": os.path.isfile(".factory/complexity.txt")}
+    for l in read(".factory/complexity.txt").splitlines():
+        m = re.match(r"^\s*threshold:\s*(\d+)\s*$", l)
+        if m and 1 <= int(m.group(1)) <= 500:
+            d["threshold"] = int(m.group(1))
+        if re.match(r"^\s*lizard:\s*on\s*$", l):
+            d["lizard"] = True
+    return d
+
+
+def tracked():
+    rc, out = git(["ls-files", "-co", "--exclude-standard"])
+    return [f for f in out.splitlines() if f and os.path.isfile(f)] if rc == 0 else []
+
+
+def base_commit():
+    base = read(os.path.join(".factory", "BASE")).strip()
+    if not base:
+        _, base = git(["config", "--get", "factory.defaultBranch"])
+    if not base or ((0, sha) if (sha := factory_git.resolve_commit(base)) else (1, ""))[0] != 0:
+        return None
+    rc, mb = ((0, sha) if (sha := factory_git.merge_base(base, "HEAD")) else (1, ""))
+    return mb if rc == 0 and mb else None
+
+
+def changed_files(mb):
+    if not mb:
+        return None
+    rc, out = git(["diff", "--name-only", "--no-renames", "--end-of-options", mb])
+    rc2, un = git(["ls-files", "--others", "--exclude-standard"])
+    return set(out.splitlines()) | set(un.splitlines())
+
+
+def nb(name):
+    p = os.path.join("node_modules", ".bin", name)
+    return p if os.path.exists(p) else (shutil.which(name) or "")
+
+
+def func_name_at(path, line, pat):
+    lines = read(path).splitlines()
+    for i in range(max(0, line - 1), min(len(lines), line + 2)):
+        m = re.search(pat, lines[i])
+        if m:
+            return m.group(1)
+    return "line%d" % line
+
+
+class Finding(object):
+    def __init__(self, tool, file, line, name, score, limit):
+        self.tool, self.file, self.line, self.name, self.score, self.limit = tool, os.path.normpath(file), int(line or 0), name, int(score), int(limit)
+
+    def key(self):
+        return (self.tool, self.file, self.name)
+
+
+# ---------------------------------------------------------------------------------------------------- the tools
+def py_threshold(thr):
+    m = re.search(r"(?ms)^\[tool\.complexipy\][^\[]*?max[-_]complexity[-_]allowed\s*=\s*(\d+)", read("pyproject.toml"))
+    for f in ("complexipy.toml", ".complexipy.toml"):
+        m = m or re.search(r"(?m)^\s*max[-_]complexity[-_]allowed\s*=\s*(\d+)", read(f))
+    return int(m.group(1)) if m else thr
+
+
+def run_complexipy(root, thr, files):
+    py = [f for f in files if f.endswith(".py")]
+    if not py:
+        return [], None
+    fd, out = tempfile.mkstemp(prefix="factory-cx-", suffix=".json")
+    os.close(fd)
+    try:
+        rc, so, se = run(["complexipy", ".", "--output-format", "json", "--output", out, "-q"], cwd=root)
+        try:
+            data = json.loads(read(out) or "[]")
+        except ValueError:
+            return None, "complexipy: the report is not JSON (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    finally:
+        os.remove(out)
+    if rc not in (0, 1) and not data:
+        return None, "complexipy did not finish (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    want = set(py)
+    lim = py_threshold(thr)
+    res = []
+    for r in data:
+        f = os.path.normpath(r.get("path") or r.get("file_name") or "")
+        if f in want and int(r.get("complexity") or 0) > lim:
+            res.append(Finding("complexipy", f, r.get("line_start"), r.get("function_name"), r.get("complexity"), lim))
+    return res, None
+
+
+def run_gocognit(root, thr, files):
+    if not any(f.endswith(".go") for f in files):
+        return [], None
+    rc, so, se = run(["gocognit", "-json", "-over", str(thr), "."], cwd=root)
+    if rc not in (0, 1):
+        return None, "gocognit did not finish (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    try:
+        data = json.loads(so or "[]") or []
+    except ValueError:
+        return None, "gocognit: the report is not JSON"
+    want = set(files)
+    res = []
+    for r in data:
+        pos = r.get("Pos") or {}
+        f = os.path.normpath(pos.get("Filename", ""))
+        if f in want:
+            res.append(Finding("gocognit", f, pos.get("Line"), r.get("FuncName"), r.get("Complexity"), thr))
+    return res, None
+
+
+def run_lizard(root, thr, files):
+    exts = (".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".cs", ".rb", ".php", ".swift", ".scala")
+    src = [f for f in files if f.endswith(exts)]
+    if not src:
+        return [], None
+    rc, so, se = run(["lizard", "--csv"] + src, cwd=root)
+    if rc not in (0, 1) and not so:
+        return None, "lizard did not finish (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    res = []
+    for row in csv.reader(io.StringIO(so)):
+        if len(row) >= 10 and row[1].isdigit() and int(row[1]) > thr:
+            res.append(Finding("lizard", row[6], row[9], row[7], row[1], thr))
+    return res, None
+
+
+def run_biome(root, thr, files):
+    js = [f for f in files if re.search(r"\.(c|m)?(j|t)sx?$", f)]
+    if not js:
+        return [], None
+    rc, so, se = run([nb("biome"), "lint", "--only=complexity/noExcessiveCognitiveComplexity", "--reporter=json", "--max-diagnostics=none", "."], cwd=root)
+    try:
+        data = json.loads(so or "{}")
+    except ValueError:
+        return None, "biome: the report is not JSON (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    res = []
+    for d in data.get("diagnostics") or []:
+        if not str(d.get("category", "")).endswith("noExcessiveCognitiveComplexity"):
+            continue
+        m = re.search(r"complexity of (\d+) detected \(max: (\d+)\)", d.get("message", ""))
+        loc = d.get("location") or {}
+        f = os.path.normpath(loc.get("path", ""))
+        st, en = loc.get("start") or {}, loc.get("end") or {}
+        ln = int(st.get("line") or 0)
+        text = (read(os.path.join(root, f)).splitlines() or [""] * ln)
+        name = "line%d" % ln
+        if 0 < ln <= len(text):
+            seg = text[ln - 1][max(0, int(st.get("column", 1)) - 1):int(en.get("column", 0)) - 1] if en.get("line") == ln else ""
+            name = seg.strip() or name
+        if m:
+            res.append(Finding("biome", f, ln, name, m.group(1), m.group(2)))
+    return res, None
+
+
+def eslint_config():
+    for g in ("eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs",
+              ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"):
+        if os.path.isfile(g):
+            return g
+    return ""
+
+
+def run_eslint(root, thr, files):
+    js = [f for f in files if re.search(r"\.(c|m)?(j|t)sx?$", f)]
+    if not js:
+        return [], None
+    cfg = read(eslint_config())
+    argv = [nb("eslint"), "--format", "json"]
+    if not re.search(r"['\"]?complexity['\"]?\s*:", cfg):
+        argv += ["--rule", json.dumps({"complexity": ["error", {"max": thr}]})]
+    if "sonarjs" in cfg and "cognitive-complexity" not in cfg:
+        argv += ["--rule", json.dumps({"sonarjs/cognitive-complexity": ["error", thr]})]
+    rc, so, se = run(argv + ["."], cwd=root)
+    try:
+        data = json.loads(so or "[]")
+    except ValueError:
+        return None, "eslint: the report is not JSON (exit %d: %s)" % (rc, (se or so).strip()[-200:])
+    res = []
+    for fr in data:
+        f = os.path.relpath(fr.get("filePath", ""), root)
+        for m in fr.get("messages") or []:
+            rid, msg = m.get("ruleId") or "", m.get("message", "")
+            if rid == "complexity":
+                mm = re.search(r"has a complexity of (\d+)\. Maximum allowed is (\d+)", msg)
+                nm = re.search(r"'([^']+)'", msg)
+                if mm:
+                    res.append(Finding("eslint", f, m.get("line"), nm.group(1) if nm else "line%d" % m.get("line", 0), mm.group(1), mm.group(2)))
+            elif rid == "sonarjs/cognitive-complexity":
+                mm = re.search(r"from (\d+) to the (\d+) allowed", msg)
+                if mm:
+                    nmx = func_name_at(os.path.join(root, f), int(m.get("line") or 0), r"(?:function\s+|(?:const|let|var)\s+)([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)\s*\(")
+                    res.append(Finding("eslint-sonarjs", f, m.get("line"), nmx, mm.group(1), mm.group(2)))
+    return res, None
+
+
+def run_clippy(root, thr, files):
+    if not any(f.endswith(".rs") for f in files):
+        return [], None
+    env = dict(os.environ)
+    conf = ""
+    for c in ("clippy.toml", ".clippy.toml"):
+        if os.path.isfile(os.path.join(root, c)):
+            conf = read(os.path.join(root, c))
+    tmp = None
+    if not re.search(r"(?m)^\s*cognitive-complexity-threshold\s*=", conf):
+        tmp = tempfile.mkdtemp(prefix="factory-clippy-")
+        with factory_lock.safe_open_write(os.path.join(tmp, "clippy.toml"), "w", root=tmp) as f:
+            f.write(conf.rstrip("\n") + ("\n" if conf else "") + "cognitive-complexity-threshold = %d\n" % thr)
+        env["CLIPPY_CONF_DIR"] = tmp
+    try:
+        rc, so, se = run(["cargo", "clippy", "--quiet", "--all-targets", "--message-format=json", "--", "-A", "clippy::all",
+                          "-W", "clippy::cognitive_complexity"], cwd=root, env=env)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    res, seen = [], set()
+    for l in so.splitlines():
+        try:
+            d = json.loads(l)
+        except ValueError:
+            continue
+        msg = d.get("message") or {}
+        if d.get("reason") != "compiler-message" or ((msg.get("code") or {}).get("code") != "clippy::cognitive_complexity"):
+            continue
+        m = re.search(r"cognitive complexity of \((\d+)/(\d+)\)", msg.get("message", ""))
+        sp = (msg.get("spans") or [{}])[0]
+        f = os.path.normpath(sp.get("file_name", ""))
+        ln = int(sp.get("line_start") or 0)
+        if m and (f, ln) not in seen:
+            seen.add((f, ln))
+            res.append(Finding("clippy", f, ln, func_name_at(os.path.join(root, f), ln, r"\bfn\s+([A-Za-z_]\w*)"), m.group(1), m.group(2)))
+    if rc != 0 and not res:
+        # A compile error or a toolchain problem (for example rustup with no default toolchain): never a silent OK.
+        last = (se.strip().splitlines() or ["exit %d" % rc])[-1][:200]
+        return None, "cargo clippy did not finish (exit %d): %s" % (rc, last)
+    return res, None
+
+
+# ---- Java and Kotlin: the reports of the lint step of the gate (Gradle or Maven) ----
+def gradle_text():
+    t = ""
+    for f in glob.glob("**/*.gradle", recursive=True) + glob.glob("**/*.gradle.kts", recursive=True) + glob.glob("gradle/libs.versions.toml"):
+        if "/build/" not in f and not f.startswith("build/"):
+            t += read(f) + "\n"
+    return t
+
+
+def maven_text():
+    t = ""
+    for f in glob.glob("**/pom.xml", recursive=True):
+        if "/target/" not in f:
+            t += read(f) + "\n"
+    return t
+
+
+def jvm_tools():
+    """{tool: True} for the JVM linters that the build configures: pmd, checkstyle, detekt (and the build system)."""
+    g, m = gradle_text(), maven_text()
+    d = {"gradle": bool(g), "maven": bool(m) and not g}
+    d["pmd"] = bool(re.search(r"""id\s*\(?\s*['"]pmd['"]|apply\s+plugin:\s*['"]pmd['"]|^\s*pmd\s*\{""", g, re.M)) or "maven-pmd-plugin" in m
+    d["checkstyle"] = bool(re.search(r"""id\s*\(?\s*['"]checkstyle['"]|apply\s+plugin:\s*['"]checkstyle['"]|^\s*checkstyle\s*\{""", g, re.M)) or "maven-checkstyle-plugin" in m
+    d["detekt"] = bool(re.search(r"io\.gitlab\.arturbosch\.detekt|detekt", g)) or ("detekt-maven-plugin" in m)
+    return d
+
+
+def jvm_reports(root):
+    pats = ["**/build/reports/pmd/*.xml", "**/build/reports/checkstyle/*.xml", "**/build/reports/detekt/*.xml", "**/target/pmd.xml",
+            "**/target/checkstyle-result.xml", "**/target/detekt*.xml", "**/target/detekt/*.xml", "**/target/reports/detekt/*.xml"]
+    out = []
+    for p in pats:
+        out += glob.glob(os.path.join(root, p), recursive=True)
+    return sorted(set(out))
+
+
+def newest_source(root, files):
+    t = 0.0
+    for f in files:
+        if f.endswith((".java", ".kt", ".kts", ".gradle", ".xml", ".yml", ".yaml", ".toml")):
+            try:
+                t = max(t, os.path.getmtime(os.path.join(root, f)))
+            except OSError:
+                pass
+    return t
+
+
+def produce_jvm_reports(root, jt):
+    """Run the report tasks only when no fresh report exists (the gate lint step makes them first, so this is rare)."""
+    if jt["gradle"]:
+        g = "./gradlew" if os.access(os.path.join(root, "gradlew"), os.X_OK) else shutil.which("gradle")
+        if not g:
+            return "gradle"
+        tasks = (["pmdMain", "pmdTest"] if jt["pmd"] else []) + (["checkstyleMain", "checkstyleTest"] if jt["checkstyle"] else []) + (["detekt"] if jt["detekt"] else [])
+        if tasks:
+            run([g, "--quiet", "--continue"] + tasks, cwd=root)
+    elif jt["maven"]:
+        mv = "./mvnw" if os.access(os.path.join(root, "mvnw"), os.X_OK) else shutil.which("mvn")
+        if not mv:
+            return "mvn"
+        goals = (["pmd:pmd"] if jt["pmd"] else []) + (["checkstyle:checkstyle"] if jt["checkstyle"] else []) + (["detekt:check"] if jt["detekt"] else [])
+        if goals:
+            run([mv, "--batch-mode", "--no-transfer-progress", "--quiet", "test-compile"] + goals, cwd=root)
+    return None
+
+
+JAVA_SIG = r"(?:public|protected|private|static|final|synchronized|abstract|\s)*[\w<>\[\],.? ]+\s+([A-Za-z_]\w*)\s*\("
+
+
+def parse_jvm(root, rep):
+    res = []
+    try:
+        tree = ET.parse(rep)
+    except (ET.ParseError, OSError):
+        return res
+    for fe in tree.getroot().iter():
+        if not fe.tag.endswith("file"):
+            continue
+        f = os.path.relpath(fe.get("name", ""), root) if os.path.isabs(fe.get("name", "")) else os.path.normpath(fe.get("name", ""))
+        for v in list(fe):
+            tag = v.tag.split("}")[-1]
+            if tag == "violation":   # PMD
+                rule = v.get("rule", "")
+                if rule not in ("CognitiveComplexity", "CyclomaticComplexity"):
+                    continue
+                txt = (v.text or "").strip()
+                m = re.search(r"complexity of (\d+), current threshold is (\d+)", txt)
+                if m:
+                    res.append(Finding("pmd-" + rule, f, v.get("beginline"), v.get("method") or func_name_at(os.path.join(root, f), int(v.get("beginline") or 0), JAVA_SIG), m.group(1), m.group(2)))
+            elif tag == "error":     # Checkstyle or detekt (checkstyle XML format)
+                src, msg, ln = v.get("source", ""), v.get("message", ""), int(v.get("line") or 0)
+                if src.endswith(("CyclomaticComplexityCheck", "NPathComplexityCheck")):
+                    m = re.search(r"Complexity is (\d+) \(max allowed is (\d+)\)", msg)
+                    if m:
+                        res.append(Finding("checkstyle-" + src.rsplit(".", 1)[-1][:-5], f, ln, func_name_at(os.path.join(root, f), ln, JAVA_SIG), m.group(1), m.group(2)))
+                elif src.endswith(("CognitiveComplexMethod", "CyclomaticComplexMethod")):
+                    m = re.search(r"\(complexity: (\d+)\).*?set to '(\d+)'", msg)
+                    nm = re.search(r"The function (\S+)", msg)
+                    if m:
+                        res.append(Finding("detekt-" + src.rsplit(".", 1)[-1], f, ln, nm.group(1) if nm else "line%d" % ln, m.group(1), m.group(2)))
+    return res
+
+
+def run_jvm(root, thr, files):
+    jt = jvm_tools()
+    if not (jt["pmd"] or jt["checkstyle"] or jt["detekt"]):
+        return [], None
+    reps = jvm_reports(root)
+    fresh = reps and min(os.path.getmtime(r) for r in reps) >= newest_source(root, files)
+    if not fresh:
+        miss = produce_jvm_reports(root, jt)
+        if miss:
+            return None, "MISSING " + miss
+        reps = jvm_reports(root)
+    res = []
+    for r in reps:
+        res += parse_jvm(root, r)
+    want = set(files)
+    return [x for x in res if x.file in want], None
+
+
+# ---------------------------------------------------------------------------------------------------- the plan
+def plan(st, req, files):
+    """[(stack, tool, func, binary)], [warn lines], [suggest groups], [info lines]. A WARN when a complexity tool is
+    present but its rule is not configured; an INFO with the suggestion when only the linter could do it."""
+    checks, warns, sugg, infos = [], [], [], []
+    thr, on = st["threshold"], st["on"]
+    py = [f for f in files if f.endswith(".py")]
+    if py:
+        cfg = re.search(r"(?m)^\[tool\.complexipy\]", read("pyproject.toml")) or os.path.isfile("complexipy.toml") or os.path.isfile(".complexipy.toml")
+        if cfg or on or "complexipy" in req:
+            checks.append(("python", "complexipy", run_complexipy, "complexipy"))
+        elif not re.search(r"C90|mccabe", read("pyproject.toml") + read("ruff.toml") + read(".ruff.toml")):
+            if shutil.which("complexipy"):
+                warns.append("complexity python: complexipy is installed, but the repo does not configure it.")
+                sugg.append(("python", SUGGEST["python"]))
+            elif re.search(r"(?m)^\[tool\.ruff", read("pyproject.toml")) or os.path.isfile("ruff.toml") or os.path.isfile(".ruff.toml"):
+                infos.append("INFO complexity python: no complexity check is configured (ruff has no C901 rule set, no complexipy config).")
+                sugg.append(("python", SUGGEST["python"]))
+    js = [f for f in files if re.search(r"\.(c|m)?(j|t)sx?$", f)]
+    if js and os.path.isfile("package.json"):
+        if os.path.isfile("biome.json") or os.path.isfile("biome.jsonc"):
+            checks.append(("js", "biome", run_biome, nb("biome") or "biome"))
+        elif eslint_config():
+            checks.append(("js", "eslint", run_eslint, nb("eslint") or "eslint"))
+        # else: no biome or eslint config; the lint layer reports that the repo has no linter.
+    if [f for f in files if f.endswith(".go")] and os.path.isfile("go.mod"):
+        gl = "".join(read(f) for f in glob.glob(".golangci.*"))
+        if shutil.which("gocognit") or "gocognit" in req or on:
+            checks.append(("go", "gocognit", run_gocognit, "gocognit"))
+        elif "gocognit" in gl:
+            pass   # golangci-lint (the lint layer) enforces gocognit with its own setting
+        elif gl:
+            infos.append("INFO complexity go: golangci-lint is configured without gocognit, and gocognit is not installed.")
+            sugg.append(("go", SUGGEST["go"]))
+    if [f for f in files if f.endswith(".rs")] and os.path.isfile("Cargo.toml"):
+        checks.append(("rust", "clippy", run_clippy, "cargo"))
+    java = [f for f in files if f.endswith(".java")]
+    kt = [f for f in files if f.endswith((".kt", ".kts")) and not f.endswith(".gradle.kts")]
+    if java or kt:
+        jt = jvm_tools()
+        if jt["pmd"] or jt["checkstyle"] or jt["detekt"]:
+            checks.append(("jvm", "pmd/checkstyle/detekt", run_jvm, None))
+            if java and jt["pmd"] and not re.search(r"CognitiveComplexity|CyclomaticComplexity|design\.xml|category/java/design", rulesets_text()):
+                warns.append("complexity java: the PMD ruleset does not name CognitiveComplexity or CyclomaticComplexity.")
+                sugg.append(("java", SUGGEST["java"][:1]))
+            if kt and jt["detekt"] and not re.search(r"CognitiveComplexMethod:\s*(\{[^}]*active:\s*true|\n\s+active:\s*true)", detekt_text()):
+                warns.append("complexity kotlin: CognitiveComplexMethod is not active in the detekt config (detekt has it off by default).")
+                sugg.append(("kotlin", SUGGEST["kotlin"]))
+        # else: the gate prints "no Java linter (PMD or Checkstyle) configured" with the suggestion (Gradle and Maven).
+    if st["lizard"] or "lizard" in req:
+        checks.append(("any", "lizard", run_lizard, "lizard"))
+    return checks, warns, sugg, infos
+
+
+def rulesets_text():
+    t = ""
+    for f in glob.glob("**/*pmd*.xml", recursive=True) + glob.glob("**/ruleset*.xml", recursive=True):
+        if "/build/" not in f and "/target/" not in f:
+            t += read(f)
+    return t + gradle_text() + maven_text()
+
+
+def detekt_text():
+    t = ""
+    for f in glob.glob("**/detekt*.yml", recursive=True) + glob.glob("**/detekt*.yaml", recursive=True):
+        if "/build/" not in f and "/target/" not in f:
+            t += read(f) + "\n"
+    return t
+
+
+def have(binary):
+    if binary is None:
+        return True
+    return bool(binary) and (os.path.exists(binary) if os.sep in binary else shutil.which(binary) is not None)
+
+
+def scan(root, checks, thr, files, req):
+    found, warns, fails = [], [], []
+    for stack, tool, fn, binary in checks:
+        if not have(binary):
+            b = os.path.basename(binary or tool)
+            key = {"cargo": "cargo"}.get(b, b)
+            if b in req or tool in req:
+                fails.append("complexity %s: FAIL required tool %s is not installed. Install it yourself: %s" % (stack, b, INSTALL.get(key, "see its docs")))
+            else:
+                warns.append("complexity %s: %s is not installed. Skipped. Install it yourself: %s (Add it to .factory/required-tools.txt to make it required.)" % (
+                    stack, b, INSTALL.get(key, "see its docs")))
+            continue
+        res, err = fn(root, thr, files)
+        if err and err.startswith("MISSING "):
+            b = err.split()[1]
+            warns.append("complexity %s: %s is not installed. Skipped. Install it yourself: %s" % (stack, b, INSTALL.get(b, "see its docs")))
+            continue
+        if err:
+            fails.append("complexity %s: FAIL %s" % (stack, err))
+            continue
+        found += res
+    return found, warns, fails
+
+
+def base_scores(mb, checks, thr, files):
+    """{(tool, file, name): score} of the functions over the threshold on the base (a copy of the base tree)."""
+    tmp = tempfile.mkdtemp(prefix="factory-cx-base-")
+    try:
+        a = factory_git.run_git(["archive", "--format=tar", "--end-of-options", mb], text=False, stderr=subprocess.DEVNULL)
+        if a.returncode != 0:
+            return None
+        import tarfile
+        def nolinks(m, path):
+            # A link in the tree (for example node_modules to a shared folder) is not copied; it is not source code.
+            return None if (m.issym() or m.islnk()) else tarfile.data_filter(m, path)
+        with tarfile.open(fileobj=io.BytesIO(a.stdout)) as tf:
+            tf.extractall(tmp, filter=nolinks)
+        for d in ("node_modules",):
+            if os.path.isdir(d) and not os.path.exists(os.path.join(tmp, d)):
+                os.symlink(os.path.abspath(d), os.path.join(tmp, d))
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            bf = tracked() if os.path.isdir(".git") else [os.path.relpath(os.path.join(dp, f), ".") for dp, _, fs in os.walk(".") for f in fs]
+            bf = [os.path.normpath(f) for f in bf]
+            out = {}
+            for stack, tool, fn, binary in checks:
+                if have(binary):
+                    res, err = fn(tmp, thr, bf)
+                    if err and not err.startswith("MISSING "):
+                        return None
+                    for x in res or []:
+                        out[x.key()] = x.score
+            return out
+        finally:
+            os.chdir(cwd)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    rc, root = git(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        print("complexity: FAIL not in a git repository")
+        return 1
+    os.chdir(root)
+    if argv and argv[0] in ("--record", "--clear"):
+        return cfg_cli(argv)
+    st, req = settings(), required()
+    files = [os.path.normpath(f) for f in tracked()]
+    checks, warns, sugg, infos = plan(st, req, files)
+    if argv == ["--plan"]:
+        for c in checks:
+            print("PLAN %s: %s (threshold %d unless the tool config sets it)" % (c[0], c[1], st["threshold"]))
+        for w in warns:
+            print("WARN " + w)
+        return 0
+    if argv:
+        print("usage: factory-complexity [--plan]")
+        return 2
+    found, w2, fails = scan(root, checks, st["threshold"], files, req)
+    warns += w2
+    mb = base_commit()
+    ch = changed_files(mb)
+    new, old = [], []
+    cand = [x for x in found if ch is None or x.file in ch]
+    old += [x for x in found if ch is not None and x.file not in ch]
+    if cand and mb:
+        bs = base_scores(mb, checks, st["threshold"], files)
+        if bs is None:
+            warns.append("complexity: the copy of the base branch failed, so each function over the threshold in a changed file counts as new.")
+        for x in cand:
+            if bs is not None and x.key() in bs:
+                old.append(x)
+            else:
+                new.append(x)
+    else:
+        new = cand
+    if fails or new:
+        status, code = "FAIL", 1
+    elif warns:
+        status, code = "WARN", 5
+    else:
+        status, code = "OK", 0
+    tools = ", ".join(sorted(set(c[1] for c in checks))) or "none"
+    head = "complexity: %s %d new function(s) over the threshold (tools: %s; threshold %d unless the tool config sets it)" % (
+        status, len(new), tools, st["threshold"])
+    if status == "WARN":
+        head = "complexity: WARN %s" % warns[0]
+    print(head)
+    for x in sorted(new, key=lambda x: (x.file, x.line)):
+        print("NEW %s:%d %s %d (max %d) [%s]: this request adds it or makes it go over the threshold. Split the function." % (
+            x.file, x.line, x.name, x.score, x.limit, x.tool))
+    for f in fails:
+        print(f)
+    for i in infos:
+        print(i)
+    if old:
+        print("INFO complexity: %d function(s) were already over the threshold on the base branch (not counted)." % len(old))
+    for w in warns:
+        print("WARN " + w)
+    for stack, lines in sugg:
+        print("SUGGEST complexity %s (recorded as CFG-complexity-%s; the factory changes it only in a config task that the user approves):" % (stack, stack))
+        for l in lines:
+            print("  " + l)
+        if stack in ("java", "kotlin"):
+            print("  " + CFG_NOTE)
+    wtext = {}
+    for w in warns + [i[5:] for i in infos]:
+        m = re.match(r"^complexity (\w+):", w)
+        if m:
+            wtext.setdefault(m.group(1), w)
+    cfg_record("complexity", [("CFG-complexity-" + st_, st_, cfg_files(st_), wtext.get(st_, "complexity %s: the rule is not configured" % st_),
+                               "\n".join(lines + ([CFG_NOTE] if st_ in ("java", "kotlin") else [])))
+                              for st_, lines in sugg])
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

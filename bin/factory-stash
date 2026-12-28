@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-stash: git stash for the builders, only in a request worktree (version 4.6).
+
+Usage (in a request worktree on branch factory/<REQ>):
+  factory-stash [push] [-u|--include-untracked] [-m|--message MSG] [-- PATHSPEC...]
+  factory-stash save [-u|--include-untracked] [MSG]
+  factory-stash list
+  factory-stash show [STASH]
+  factory-stash apply [--index] [STASH]
+  factory-stash pop [--index] [STASH]
+  factory-stash drop [STASH]
+  factory-stash --help
+
+The literal command "git stash" stays denied for every agent (hard policy). This helper
+runs git stash for the builders, and only when all of these are true:
+- this folder is a linked worktree (its git dir is not the common git dir),
+- the branch is factory/<REQ>,
+- this folder is not the home checkout (factory.main),
+- .factory/REQUEST, when it exists, names the same request.
+
+refs/stash is shared by all worktrees of the repository. So this helper marks each stash
+that it makes with "factory-stash <REQ>: " in the message, and it lists, shows, applies,
+pops and drops only the stashes of this request: stashes with that mark, and the stashes
+that factory-run makes for this request ("factory: ... run of <REQ> stopped ...").
+It never runs clear, branch, create or store. It refuses apply and pop when the stash
+holds a protected GitLab CI file or a file under business-rules/.
+"""
+import sys as _sys
+
+if _sys.version_info < (3, 14):  # the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL,
+                          stdout=_sp.DEVNULL, stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-stash: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n" % _sys.version_info[:2])
+    _sys.exit(2)
+
+import fcntl
+import os
+import re
+import subprocess
+import os as _fc_os, sys as _fc_sys
+_fc_kb = _fc_os.path.dirname(_fc_os.path.realpath(__file__))
+if _fc_kb not in _fc_sys.path:
+    _fc_sys.path.insert(0, _fc_kb)
+import factory_constants  # noqa: E402
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+NAME = "factory-stash"
+REQ_RE = factory_constants.SAFE_IDENT_RE
+SEL_RE = re.compile(r"^(?:stash@\{(\d+)\}|(\d+))$")
+BAD_CHARS = set("><;&|#$`\\\n\t\r")
+GLOBAL_FLAGS = ("-C", "--git-dir", "--work-tree", "-c")
+REFUSED_SUBS = {
+    "clear": "clear deletes every stash of the repository, also the stashes of the user and of other requests",
+    "branch": "branch makes a new branch, and only Worktrunk (wt) makes branches",
+    "create": "create and store are plumbing commands",
+    "store": "create and store are plumbing commands",
+}
+
+
+def fail(msg, code=1):
+    sys_err = "factory-stash: " + msg + "\n"
+    _sys.stderr.write(sys_err)
+    _sys.exit(code)
+
+
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                 "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_NAMESPACE", "GIT_PREFIX")
+
+
+def git(args, cwd=None, check=True):
+    p = factory_git.run_git(args, cwd=cwd, text=True)
+    if check and p.returncode != 0:
+        fail("git " + " ".join(args) + " failed: " + p.stderr.strip())
+    return p
+
+
+def real(path, base):
+    if not os.path.isabs(path):
+        path = os.path.join(base, path)
+    return os.path.realpath(path)
+
+
+def context():
+    """Return (top, req, common_dir) or stop with a message."""
+    cwd = os.getcwd()
+    p = git(["rev-parse", "--show-toplevel"], check=False)
+    if p.returncode != 0:
+        fail("not in a git work tree")
+    top = os.path.realpath(p.stdout.strip())
+    gd = real(git(["rev-parse", "--git-dir"]).stdout.strip(), cwd)
+    cd = real(git(["rev-parse", "--git-common-dir"]).stdout.strip(), cwd)
+    if gd == cd:
+        fail("this is the main worktree (the home checkout), not a request worktree. Nothing changed.")
+    br = git(["symbolic-ref", "-q", "--short", "HEAD"], check=False).stdout.strip()
+    if not br.startswith("factory/"):
+        fail("the branch is " + (br or "detached") + ", not factory/<request>. Nothing changed.")
+    req = br[len("factory/"):]
+    if not REQ_RE.match(req):
+        fail("the request name in " + br + " is not valid. Nothing changed.")
+    main = git(["config", "--local", "--get", "factory.main"], check=False).stdout.strip()
+    if main and os.path.realpath(main) == top:
+        fail("this is the home checkout (factory.main). Nothing changed.")
+    if os.path.islink(os.path.join(cd, "factory-homes")):
+        fail("the folder factory-homes in the git folder is a symlink. Nothing changed.")
+    if os.path.islink(os.path.join(top, ".factory")):
+        fail(".factory is a symlink. Nothing changed.")
+    rq = os.path.join(top, ".factory", "REQUEST")
+    if os.path.lexists(rq):
+        if os.path.islink(rq):
+            fail(".factory/REQUEST is a symlink. Nothing changed.")
+        try:
+            with open(rq, encoding="utf-8") as f:
+                names = [l[len("request="):].strip() for l in f if l.startswith("request=")]
+        except OSError:
+            names = []
+        if not names or names[0] != req:
+            fail(".factory/REQUEST does not name the request " + req + ". Nothing changed.")
+    return top, req, cd
+
+
+def entries():
+    out = git(["stash", "list", "--format=%H%x00%gd%x00%gs"]).stdout
+    res = []
+    for line in out.split("\n"):
+        if not line:
+            continue
+        parts = line.split("\x00")
+        if len(parts) == 3:
+            res.append(tuple(parts))
+    return res
+
+
+def owner_of(subject, req):
+    """True when the stash subject belongs to this request."""
+    m = re.match(r"^On factory/([^:]+): (.*)$", subject)
+    if not m or m.group(1) != req:
+        return False
+    rest = m.group(2)
+    if rest.startswith("factory-stash " + req + ":"):
+        return True
+    return re.match(r"^factory: \S+ \S+ run of " + re.escape(req) + " stopped ", rest) is not None
+
+
+def owned(req):
+    return [e for e in entries() if owner_of(e[2], req)]
+
+
+def select(sel, req):
+    """Find the stash for SEL (None = the newest stash of this request)."""
+    mine = owned(req)
+    if sel is None:
+        if not mine:
+            fail("this request has no stash. Nothing changed.")
+        return mine[0]
+    m = SEL_RE.match(sel)
+    if not m:
+        fail("give a stash as stash@{N} or N, as factory-stash list shows it.")
+    n = int(m.group(1) or m.group(2))
+    allev = entries()
+    if n >= len(allev):
+        fail("there is no stash@{" + str(n) + "}. Nothing changed.")
+    e = allev[n]
+    if not owner_of(e[2], req):
+        fail("stash@{" + str(n) + "} is not a stash of request " + req +
+             " (it can be a stash of the user or of another request). Nothing changed.")
+    return e
+
+
+def check_args(args):
+    for a in args:
+        if any(c in BAD_CHARS for c in a):
+            fail("an argument has a character that is not permitted (shell signs, backslash or a line break).")
+        for g in GLOBAL_FLAGS:
+            if a == g or a.startswith(g + "=") or (g in ("-C", "-c") and a.startswith(g) and not a.startswith("--")):
+                fail("the git option " + g + " is not permitted.")
+        if a in ("-p", "--patch", "-a", "--all", "-i", "--interactive") or a.startswith("--pathspec-from-file"):
+            fail("the option " + a + " is not permitted.")
+
+
+def stash_files(sha):
+    out = git(["stash", "show", "--include-untracked", "--name-only", "-z", sha]).stdout
+    return [f for f in out.split("\0") if f]
+
+
+def protected_hits(top, files):
+    hits = [f for f in files if f == "business-rules" or f.startswith("business-rules/") or "/business-rules/" in f]
+    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    fp = os.path.join(kit, "bin", "factory-protected")
+    # Fail closed: without a working factory-protected the check cannot be trusted.
+    if not os.path.isfile(fp) or not os.access(fp, os.X_OK):
+        fail("bin/factory-protected is missing or not executable, so the protected file check cannot run. Nothing changed.")
+    if not files:
+        return hits
+    try:
+        p = subprocess.run([fp, "--match"], cwd=top, env=clean_env(), input="\n".join(files) + "\n",
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as e:
+        fail("bin/factory-protected did not run (" + str(e) + "). Nothing changed.")
+    found = [f for f in p.stdout.split("\n") if f]
+    # factory-protected --match: exit 0 = no match, exit 1 = one or more matches, other = error.
+    if p.returncode == 1 and found:
+        for f in found:
+            if f not in hits:
+                hits.append(f)
+    elif p.returncode != 0 or found:
+        fail("bin/factory-protected --match failed (exit " + str(p.returncode) + "): " + p.stderr.strip() +
+             ". Nothing changed.")
+    return hits
+
+
+def same_entry(e):
+    for x in entries():
+        if x[1] == e[1]:
+            return x[0] == e[0]
+    return False
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    check_args(argv)
+    sub = "push"
+    rest = list(argv)
+    if rest and not rest[0].startswith("-"):
+        sub = rest.pop(0)
+    if sub in REFUSED_SUBS:
+        fail(sub + " is not permitted: " + REFUSED_SUBS[sub] + ". Nothing changed.")
+    if sub not in ("push", "save", "list", "show", "apply", "pop", "drop"):
+        fail("unknown subcommand " + sub + ". Use push, save, list, show, apply, pop or drop.")
+    top, req, cd = context()
+
+    lock_path = os.path.join(cd, "factory-stash.lock")
+    if os.path.islink(lock_path):
+        fail("the lock file is a symlink. Nothing changed.")
+    lock = factory_lock.safe_open_write(lock_path, "a", root=cd)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        return run(sub, rest, top, req)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def run(sub, rest, top, req):
+    if sub in ("push", "save"):
+        untracked = False
+        msg = ""
+        paths = []
+        i = 0
+        after = False
+        while i < len(rest):
+            a = rest[i]
+            if after:
+                paths.append(a)
+            elif a == "--":
+                after = True
+            elif a in ("-u", "--include-untracked"):
+                untracked = True
+            elif sub == "push" and a in ("-m", "--message"):
+                if i + 1 >= len(rest):
+                    fail("-m needs a message.")
+                msg = rest[i + 1]
+                i += 1
+            elif sub == "push" and a.startswith("--message="):
+                msg = a[len("--message="):]
+            elif sub == "save" and not a.startswith("-"):
+                msg = (msg + " " + a).strip()
+            elif a in ("-q", "--quiet"):
+                pass
+            else:
+                fail("the argument " + a + " is not permitted for " + sub + ".")
+            i += 1
+        full = "factory-stash " + req + ": " + (msg or "builder stash")
+        cmd = ["stash", "push", "-m", full]
+        if untracked:
+            cmd.append("--include-untracked")
+        if paths:
+            cmd.append("--")
+            cmd += paths
+        before = git(["rev-parse", "-q", "--verify", "refs/stash"], check=False).stdout.strip()
+        p = git(cmd, check=False)
+        _sys.stdout.write(p.stdout)
+        if p.returncode != 0:
+            _sys.stderr.write(p.stderr)
+            return p.returncode
+        after_sha = git(["rev-parse", "-q", "--verify", "refs/stash"], check=False).stdout.strip()
+        if after_sha == before:
+            _sys.stderr.write(p.stderr)
+            print("factory-stash: nothing to stash.")
+            return 0
+        print("factory-stash: saved as \"" + full + "\" (request " + req + ").")
+        return 0
+
+    if sub == "list":
+        if rest:
+            fail("list takes no argument.")
+        for sha, gd, subject in owned(req):
+            print(gd + ": " + subject)
+        return 0
+
+    index = False
+    sel = None
+    for a in rest:
+        if a == "--index" and sub in ("apply", "pop"):
+            index = True
+        elif sel is None:
+            sel = a
+        else:
+            fail("too many arguments.")
+    e = select(sel, req)
+    sha, gd, subject = e
+
+    if sub == "show":
+        p = git(["stash", "show", "--include-untracked", "-p", sha], check=False)
+        _sys.stdout.write(p.stdout)
+        _sys.stderr.write(p.stderr)
+        return p.returncode
+
+    if sub in ("apply", "pop"):
+        hits = protected_hits(top, stash_files(sha))
+        if hits:
+            fail(gd + " holds protected files: " + ", ".join(hits) + ". Only the user restores them. Nothing changed.")
+    if not same_entry(e):
+        fail("the stash list changed. Run factory-stash list again. Nothing changed.")
+    cmd = ["stash", sub]
+    if index:
+        cmd.append("--index")
+    cmd.append(sha if sub == "apply" else gd)
+    p = git(cmd, check=False)
+    _sys.stdout.write(p.stdout)
+    _sys.stderr.write(p.stderr)
+    return p.returncode
+
+
+if __name__ == "__main__":
+    _sys.exit(main(_sys.argv[1:]))

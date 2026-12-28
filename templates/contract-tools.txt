@@ -1,0 +1,14 @@
+# Contract tools (version 4.0). factory-init --contracts reads this file. It never runs an install
+# command: it prints it, and you run it yourself. Columns (TAB): type, tool, install command (printed
+# only), verifier permission lines ("effect resource", separated by ";;"), verified date or "unverified".
+openapi	oasdiff	brew install oasdiff	allow oasdiff breaking *;;allow oasdiff diff *	2026-12-10
+protobuf	buf	brew install bufbuild/buf/buf	allow buf breaking *	2026-12-10
+graphql	graphql-inspector	npm install --global @graphql-inspector/cli	allow graphql-inspector diff *	unverified
+avro	-	no tool: put the command of your schema registry check in .factory/schema-registry.txt	-	2026-12-10
+migrations	squawk	npm install -g squawk-cli	allow squawk *	2026-12-10
+migrations	atlas	brew install ariga/tap/atlas	allow atlas migrate lint *	2026-12-10
+python-api	griffe	pip install griffe	allow griffe check *	2026-12-10
+rust-api	cargo-semver-checks	cargo install cargo-semver-checks --locked	allow cargo semver-checks *	2026-12-10
+go-api	apidiff	go install golang.org/x/exp/cmd/apidiff@latest	allow apidiff *	unverified
+java-api	japicmp	see https://siom79.github.io/japicmp/ (a Maven or Gradle plugin)	-	unverified
+api	api-extractor	npm install --global @microsoft/api-extractor	allow api-extractor run*;;deny api-extractor run*--local*	unverified

@@ -1,0 +1,1000 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-ci: deterministic CI pipeline change (CIC) helper.
+
+Python 3.14 or newer, standard library only. No model calls, no network.
+Mirrors the business rule change (BRC) confirmation process for CI pipeline files.
+
+Usage:
+  factory-ci --is-ci PATH [--rev REV]...
+  factory-ci --list [--rev REV]...
+  factory-ci --validate FILE [--repo DIR] [--diff]
+  factory-ci --record FILE --id CIC-n --out JSON_FILE [--repo DIR]
+  factory-ci --apply FILE --record JSON_FILE --worktree DIR [--request REQ] [--applied-dir DIR]
+  factory-ci --approved-drop [--at SPEC] [--request REQ] [--rev REV]...
+  factory-ci --check [--base REF] [--at SPEC] [--request REQ]
+"""
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+import os as _fc_os, sys as _fc_sys
+_fc_kb = _fc_os.path.dirname(_fc_os.path.realpath(__file__))
+if _fc_kb not in _fc_sys.path:
+    _fc_sys.path.insert(0, _fc_kb)
+import factory_constants  # noqa: E402
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+if sys.version_info < (3, 14):
+    sys.stderr.write("factory-ci: Python 3.14 or newer is required.\n")
+    sys.exit(1)
+
+CIC_ID_RE = re.compile(r"^CIC-[0-9]+$")
+REQ_RE = factory_constants.REQUEST_ID_RE
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MARKER = "--- new content ---"
+
+# Explicit non-CI paths that must never be classified as CI pipeline files.
+FORBIDDEN_EXACT = {
+    "CODEOWNERS",
+    ".gitlab/CODEOWNERS",
+    ".github/CODEOWNERS",
+    ".github/dependabot.yml",
+    ".github/dependabot.yaml",
+    ".github/FUNDING.yml",
+    ".github/SECURITY.md",
+    ".github/CONTRIBUTING.md",
+    ".pre-commit-config.yaml",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "opencode.json",
+    "opencode.jsonc",
+    ".config/wt.toml",
+    ".worktreeinclude",
+    ".gitattributes",
+    ".gitignore",
+}
+
+FORBIDDEN_PREFIXES = (
+    ".git/",
+    ".factory/",
+    ".opencode/",
+    "business-rules/",
+    ".gitlab/issue_templates/",
+    ".gitlab/merge_request_templates/",
+    ".github/ISSUE_TEMPLATE/",
+    ".github/PULL_REQUEST_TEMPLATE/",
+    ".githooks/",
+    ".husky/",
+    ".lefthook/",
+)
+
+FORBIDDEN_REGEXES = (
+    re.compile(r"(^|/)CODEOWNERS$"),
+    re.compile(r"^lefthook[^/]*\.ya?ml$"),
+    re.compile(r"^\.github/PULL_REQUEST_TEMPLATE[^/]*$"),
+    re.compile(r"(^|/)\.gitignore$"),
+)
+
+# Static CI pipeline path matchers (relative to repo root).
+CI_EXACT = {
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker.yaml",
+    ".cirrus.yml",
+}
+
+CI_REGEXES = (
+    re.compile(r"^\.gitlab/ci/.+$"),
+    re.compile(r"^\.gitlab/[^/]+\.ya?ml$"),
+    re.compile(r"^\.github/workflows/[^/]+\.ya?ml$"),
+    re.compile(r"^\.github/actions/.+$"),
+    re.compile(r"(^|/)Jenkinsfile(\.[^/]+)?$"),
+    re.compile(r"^azure-pipelines([^/]*)\.ya?ml$"),
+    re.compile(r"^\.circleci/.+$"),
+    re.compile(r"^\.buildkite/.+$"),
+    re.compile(r"^\.woodpecker/[^/]+\.ya?ml$"),
+)
+
+STATIC_PATTERNS_DOC = [
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    ".gitlab/ci/*",
+    ".gitlab/*.yml",
+    ".gitlab/*.yaml",
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/actions/*",
+    "Jenkinsfile",
+    "Jenkinsfile.*",
+    "azure-pipelines*.yml",
+    "azure-pipelines*.yaml",
+    ".circleci/*",
+    ".buildkite/*",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker.yaml",
+    ".woodpecker/*.yml",
+    ".woodpecker/*.yaml",
+    ".cirrus.yml",
+]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def git_blob_oid(data: bytes) -> str:
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+# Git hooks export GIT_DIR (and sometimes GIT_WORK_TREE or GIT_COMMON_DIR) for the
+# committing worktree. Those variables override "git -C DIR", so a query about the
+# home checkout would answer for the request worktree. Drop them: every call names
+# its folder with cwd. GIT_INDEX_FILE stays, so ":path" reads the index of the commit.
+_GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
+
+def run_git(args, cwd=None, text=True):
+    p = factory_git.run_git(list(args), cwd=cwd, text=False)
+    if text:
+        return p.returncode, p.stdout.decode("utf-8", errors="replace"), p.stderr.decode("utf-8", errors="replace")
+    return p.returncode, p.stdout, p.stderr
+
+
+def git_top(cwd=None):
+    rc, out, _ = run_git(["rev-parse", "--show-toplevel"], cwd=cwd)
+    if rc != 0:
+        return None
+    return out.strip()
+
+
+def is_request_worktree(directory: str) -> bool:
+    return os.path.lexists(os.path.join(directory, ".factory", "REQUEST"))
+
+
+def _abs_git_path(directory: str, flag: str) -> str:
+    rc, out, _ = run_git(["rev-parse", flag], cwd=directory)
+    if rc != 0 or not out.strip():
+        return ""
+    p = out.strip()
+    if not os.path.isabs(p):
+        p = os.path.join(directory, p)
+    return os.path.realpath(p)
+
+
+def is_linked_worktree(directory: str) -> bool:
+    """True when the git dir of this worktree differs from the common git dir."""
+    gd = _abs_git_path(directory, "--git-dir")
+    cd = _abs_git_path(directory, "--git-common-dir")
+    if not gd or not cd:
+        return True
+    return gd != cd
+
+
+def on_factory_branch(directory: str) -> bool:
+    rc, br, _ = run_git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=directory)
+    return rc == 0 and br.strip().startswith("factory/")
+
+
+def _common_dir(directory: str) -> str:
+    return _abs_git_path(directory, "--git-common-dir")
+
+
+def _factory_main(directory: str) -> str:
+    rc, main_dir, _ = run_git(["config", "--local", "--get", "factory.main"], cwd=directory)
+    main_dir = main_dir.strip() if rc == 0 else ""
+    return os.path.realpath(main_dir) if main_dir else ""
+
+
+def is_trusted_home(directory: str, top: str) -> bool:
+    """Only the main/home worktree of the SAME repository as top is trusted.
+
+    Never a linked worktree (unless it is factory.main of a bare layout), never a
+    factory/* branch, never a request worktree, and never a foreign repository.
+    """
+    if not directory or not os.path.isdir(directory) or not top:
+        return False
+    if is_request_worktree(directory) or on_factory_branch(directory):
+        return False
+    real = os.path.realpath(directory)
+    # The candidate must be the top folder of its own worktree.
+    ct = git_top(directory)
+    if not ct or os.path.realpath(ct) != real:
+        return False
+    # CIC-10: the candidate must belong to the same repository as top.
+    cd_top = _common_dir(top)
+    cd_c = _common_dir(directory)
+    if not cd_top or not cd_c or cd_c != cd_top:
+        return False
+    # CIC-10: factory.main is read from top's repository, never from the candidate.
+    main_real = _factory_main(top)
+    if is_linked_worktree(directory):
+        # Bare layout: every checkout is linked. Trust only the checkout that factory.main
+        # names. factory-init sets factory.main in the main checkout.
+        if not main_real or main_real != real:
+            return False
+        # The bare repository folder itself is never a home checkout.
+        rc_b, bare, _ = run_git(["rev-parse", "--is-bare-repository"], cwd=directory)
+        if rc_b == 0 and bare.strip() == "true":
+            return False
+        return True
+    if main_real and main_real != real:
+        return False
+    return True
+
+
+def approved_store_ok(home: str) -> bool:
+    fac = os.path.join(home, ".factory")
+    ad = os.path.join(fac, "approved")
+    if os.path.islink(fac) or os.path.islink(ad):
+        return False
+    return True
+
+
+def validate_rel_path(path: str) -> tuple[bool, str]:
+    if not path or not isinstance(path, str):
+        return False, "path is empty"
+    if path.startswith("/") or "\\" in path or "\x00" in path or "@" in path:
+        return False, f"unsafe path: {path}"
+    if any(ch.isspace() or ord(ch) < 32 for ch in path):
+        return False, f"path contains whitespace or control characters: {path}"
+    parts = path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False, f"path contains invalid segment: {path}"
+    if path in FORBIDDEN_EXACT:
+        return False, f"non-CI protected path is not allowed: {path}"
+    for pref in FORBIDDEN_PREFIXES:
+        if path == pref.rstrip("/") or path.startswith(pref):
+            return False, f"non-CI protected path is not allowed: {path}"
+    for rx in FORBIDDEN_REGEXES:
+        if rx.search(path):
+            return False, f"non-CI protected path is not allowed: {path}"
+    return True, ""
+
+
+def _validate_include_pattern(p: str) -> bool:
+    if not p or p.startswith("/") or "\\" in p or "\x00" in p or "@" in p:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in p):
+        return False
+    parts = p.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        return False
+    if "*" in p:
+        for pref in FORBIDDEN_PREFIXES:
+            if p.startswith(pref):
+                return False
+        return True
+    ok, _ = validate_rel_path(p)
+    return ok
+
+
+def check_no_symlink(root: str, rel_path: str) -> tuple[bool, str]:
+    real_root = os.path.realpath(root)
+    cur = real_root
+    parts = rel_path.split("/")
+    for p in parts:
+        cur = os.path.join(cur, p)
+        if os.path.islink(cur):
+            return False, f"symlink is not allowed on path: {rel_path}"
+    real_target = os.path.realpath(cur)
+    if real_target != real_root and not real_target.startswith(real_root + os.sep):
+        return False, f"path escapes repository root: {rel_path}"
+    return True, ""
+
+
+def _clean_yaml_val(v: str) -> str:
+    v = re.sub(r"\s+#.*$", "", v).strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    if v.startswith("/"):
+        v = v[1:]
+    return v
+
+
+def _extract_includes_from_yaml(text: str) -> list[str]:
+    out = []
+
+    def emit(v: str):
+        v = _clean_yaml_val(v)
+        if v.startswith("[") and v.endswith("]"):
+            for part in v[1:-1].split(","):
+                emit(part)
+            return
+        if not v or "://" in v or "$" in v or re.match(r"^[A-Za-z_]+:", v):
+            return
+        if re.search(r"\.ya?ml$", v) or "*" in v:
+            out.append(v)
+
+    inc = False
+    for line in text.splitlines():
+        if re.match(r"^[^\s#-]", line):
+            inc = line.startswith("include:")
+        m_inc = re.match(r"^include:\s*(\S.*)$", line)
+        if m_inc:
+            emit(m_inc.group(1))
+            continue
+        m_loc = re.match(r"^(?:.*(?:\s|-))?local:\s*(\S.*)$", line)
+        if m_loc:
+            emit(m_loc.group(1))
+            continue
+        if inc:
+            m_item = re.match(r"^\s*-\s*(\S.*)$", line)
+            if m_item:
+                emit(m_item.group(1))
+    return sorted(set(out))
+
+
+def gitlab_includes(repo_root: str | None, revs: list[str] | None = None) -> list[str]:
+    """Resolve local includes from .gitlab-ci.yml / .gitlab-ci.yaml to max depth 3."""
+    if not repo_root:
+        return []
+    real_root = os.path.realpath(repo_root)
+    revs = list(revs or [])
+    seen = set()
+    found = set()
+    todo = [".gitlab-ci.yml", ".gitlab-ci.yaml"]
+    depth = 0
+    # depth 0 = root file, depth 1 = 1st-level include, depth 2 = 2nd-level include -> emits up to depth 3.
+    while todo and depth < 3:
+        nxt = []
+        for f in todo:
+            if f in seen:
+                continue
+            ok_rel, _ = validate_rel_path(f)
+            if not ok_rel:
+                continue
+            ok_sym, _ = check_no_symlink(real_root, f)
+            if not ok_sym:
+                continue
+            seen.add(f)
+            chunks = []
+            fp = os.path.join(real_root, f)
+            real_fp = os.path.realpath(fp)
+            if real_fp.startswith(real_root + os.sep) and os.path.isfile(fp) and not os.path.islink(fp):
+                try:
+                    chunks.append(open(fp, encoding="utf-8", errors="replace").read())
+                except OSError:
+                    pass
+            for r in revs:
+                if not r:
+                    continue
+                rc, out, _ = run_git(["show", f"{r}:{f}"], cwd=real_root)
+                if rc == 0:
+                    chunks.append(out)
+            for chunk in chunks:
+                for p in _extract_includes_from_yaml(chunk):
+                    if not _validate_include_pattern(p):
+                        continue
+                    if "*" not in p:
+                        ok_p, _ = check_no_symlink(real_root, p)
+                        if not ok_p:
+                            continue
+                    found.add(p)
+                    if "*" not in p and p not in seen and depth + 1 < 3:
+                        nxt.append(p)
+        todo = nxt
+        depth += 1
+    return sorted(found)
+
+
+def is_ci_path(path: str, repo_root: str | None = None, revs: list[str] | None = None) -> bool:
+    ok, _ = validate_rel_path(path)
+    if not ok:
+        return False
+    if path in CI_EXACT:
+        return True
+    for rx in CI_REGEXES:
+        if rx.search(path):
+            return True
+    for inc in gitlab_includes(repo_root, revs):
+        if "*" in inc:
+            if fnmatch.fnmatchcase(path, inc):
+                return True
+        elif path == inc:
+            return True
+    return False
+
+
+def parse_cic(text: str, expected_id: str | None = None) -> dict:
+    lines = text.splitlines(keepends=True)
+    marker_idx = None
+    for i, ln in enumerate(lines):
+        if ln.rstrip("\r\n") == MARKER:
+            marker_idx = i
+            break
+    if marker_idx is None:
+        raise ValueError(f"draft has no '{MARKER}' line")
+    header_lines = [ln.rstrip("\r\n") for ln in lines[:marker_idx]]
+    body = "".join(lines[marker_idx + 1 :])
+
+    cid = None
+    fields = {}
+    for ln in header_lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if cid is None:
+            m = re.match(r"^#\s+(CIC-[0-9]+)$", s)
+            if not m:
+                raise ValueError("draft must start with '# CIC-<number>'")
+            cid = m.group(1)
+            continue
+        m = re.match(r"^([a-z_]+):\s*(.*)$", s)
+        if not m:
+            raise ValueError(f"invalid header line: {s}")
+        k, v = m.group(1), m.group(2).strip()
+        if k not in ("path", "action", "reason", "request"):
+            raise ValueError(f"unknown header field: {k}")
+        if k in fields:
+            raise ValueError(f"duplicate header field: {k}")
+        fields[k] = v
+
+    if cid is None:
+        raise ValueError("draft has no '# CIC-<number>' header")
+    if expected_id and cid != expected_id:
+        raise ValueError(f"header ID {cid} does not match expected ID {expected_id}")
+    for req in ("path", "action", "reason"):
+        if not fields.get(req):
+            raise ValueError(f"missing required field: {req}")
+    if "request" in fields and not REQ_RE.match(fields["request"]):
+        raise ValueError(f"invalid request name: {fields['request']}")
+    action = fields["action"]
+    if action not in ("replace", "create", "delete"):
+        raise ValueError(f"invalid action '{action}' (must be replace, create, or delete)")
+    if action == "delete":
+        if body.strip():
+            raise ValueError("delete action must have empty content after marker")
+        content_bytes = None
+    else:
+        if not body:
+            raise ValueError(f"{action} action must have non-empty content after marker")
+        content_bytes = body.encode("utf-8")
+
+    res = {
+        "id": cid,
+        "path": fields["path"],
+        "action": action,
+        "reason": fields["reason"],
+        "content_bytes": content_bytes,
+    }
+    if "request" in fields:
+        res["request"] = fields["request"]
+    return res
+
+
+def validate_cic_against_repo(parsed: dict, repo_root: str, revs: list[str] | None = None) -> str:
+    """Validate draft against repo_root and return current base_sha256 (or 'absent' for create)."""
+    path = parsed["path"]
+    ok, msg = validate_rel_path(path)
+    if not ok:
+        raise ValueError(msg)
+    if not is_ci_path(path, repo_root, revs):
+        raise ValueError(f"path is not a recognized CI pipeline file: {path}")
+    ok_sym, sym_msg = check_no_symlink(repo_root, path)
+    if not ok_sym:
+        raise ValueError(sym_msg)
+    full = os.path.join(repo_root, path)
+    exists = os.path.isfile(full)
+    action = parsed["action"]
+    if action == "create":
+        if exists:
+            raise ValueError(f"action is create, but {path} already exists")
+        return "absent"
+    if not exists:
+        raise ValueError(f"action is {action}, but {path} does not exist")
+    return sha256_bytes(open(full, "rb").read())
+
+
+def build_record(parsed: dict, draft_bytes: bytes, base_sha256: str) -> dict:
+    cb = parsed["content_bytes"]
+    rec = {
+        "action": parsed["action"],
+        "base_sha256": base_sha256,
+        "content_sha256": "deleted" if cb is None else sha256_bytes(cb),
+        "draft_sha256": sha256_bytes(draft_bytes),
+        "git_blob": "deleted" if cb is None else git_blob_oid(cb),
+        "id": parsed["id"],
+        "path": parsed["path"],
+    }
+    if "request" in parsed:
+        rec["request"] = parsed["request"]
+    return rec
+
+
+def find_approved_dirs(top: str, reqname: str = "") -> list[str]:
+    """Return ONLY trusted main/home worktree .factory/approved dirs.
+
+    Never a linked worktree, never a factory/* branch, never a request worktree
+    (even when .factory/REQUEST is missing), and never a symlinked store.
+    """
+    cands = []
+    if not reqname:
+        rc, br, _ = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=top)
+        if rc == 0 and br.strip().startswith("factory/"):
+            reqname = br.strip()[len("factory/") :]
+    cd = _abs_git_path(top, "--git-common-dir")
+    homes_dir = os.path.join(cd, "factory-homes") if cd else ""
+    # CIC-10: a symlinked factory-homes folder is never read.
+    if cd and reqname and not os.path.islink(homes_dir) and os.path.isdir(homes_dir):
+        ptr = os.path.join(homes_dir, reqname)
+        if os.path.isfile(ptr) and not os.path.islink(ptr):
+            try:
+                rhome = open(ptr, encoding="utf-8").readline().strip()
+                if rhome:
+                    cands.append(rhome)
+            except OSError:
+                pass
+    rc_m, main_dir, _ = run_git(["config", "--local", "--get", "factory.main"], cwd=top)
+    if rc_m == 0 and main_dir.strip():
+        cands.append(main_dir.strip())
+    cands.append(top)
+
+    seen = set()
+    out = []
+    for c in cands:
+        if not is_trusted_home(c, top) or not approved_store_ok(c):
+            continue
+        d = os.path.join(c, ".factory", "approved")
+        nd = os.path.realpath(d) if os.path.exists(d) else os.path.normpath(d)
+        if nd not in seen:
+            seen.add(nd)
+            out.append(d)
+    return out
+
+
+def _infer_req(top: str, reqname: str = "") -> str:
+    if reqname:
+        return reqname
+    rc, br, _ = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=top)
+    if rc == 0 and br.strip().startswith("factory/"):
+        return br.strip()[len("factory/") :]
+    return ""
+
+
+def load_approved_cic_records(top: str, reqname: str = "", revs: list[str] | None = None) -> list[dict]:
+    reqname = _infer_req(top, reqname)
+    records = []
+    for d in find_approved_dirs(top, reqname):
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if not (fn.startswith("CIC-") and fn.endswith(".json")):
+                continue
+            cid = fn[: -len(".json")]
+            if not CIC_ID_RE.match(cid):
+                continue
+            jpath = os.path.join(d, fn)
+            mpath = os.path.join(d, cid + ".md")
+            rpath = os.path.join(d, cid + ".request")
+            if not os.path.isfile(mpath):
+                continue
+            if os.path.islink(jpath) or os.path.islink(mpath) or os.path.islink(rpath):
+                continue
+            if os.path.lexists(rpath) and not os.path.isfile(rpath):
+                continue
+            try:
+                rec = json.loads(open(jpath, encoding="utf-8").read())
+                mbytes = open(mpath, "rb").read()
+                parsed = parse_cic(mbytes.decode("utf-8"), expected_id=cid)
+                bsha = rec.get("base_sha256", "")
+                if parsed["action"] == "create":
+                    if bsha != "absent":
+                        continue
+                else:
+                    if not SHA256_RE.match(bsha):
+                        continue
+                want = build_record(parsed, mbytes, bsha)
+            except Exception:
+                continue
+            if rec != want:
+                continue
+            if not is_ci_path(rec["path"], top, revs):
+                continue
+            # Enforce request binding (both explicit draft request: and consumed .request lock)
+            if "request" in rec and reqname and rec["request"] != reqname:
+                continue
+            if os.path.isfile(rpath):
+                try:
+                    bound = open(rpath, encoding="utf-8").read().strip()
+                except OSError:
+                    continue
+                if reqname and bound != reqname:
+                    continue
+            records.append(rec)
+    return records
+
+
+def spec_file_hashes(top: str, atspec: str, path: str) -> tuple[str, str]:
+    obj = f":{path}" if atspec == ":" else f"{atspec}:{path}"
+    rc, oid_out, _ = run_git(["rev-parse", "-q", "--verify", obj], cwd=top)
+    if rc != 0 or not oid_out.strip():
+        return "deleted", "deleted"
+    oid = oid_out.strip()
+    rc2, raw, _ = run_git(["cat-file", "blob", oid], cwd=top, text=False)
+    if rc2 != 0:
+        return "deleted", "deleted"
+    return oid, sha256_bytes(raw)
+
+
+def is_approved_at(records: list[dict], top: str, atspec: str, path: str) -> bool:
+    blob_oid, content_sha = spec_file_hashes(top, atspec, path)
+    for rec in records:
+        if rec["path"] == path and rec["git_blob"] == blob_oid and rec["content_sha256"] == content_sha:
+            return True
+    return False
+
+
+def cmd_validate(args) -> int:
+    if not args:
+        sys.stderr.write("factory-ci: --validate requires FILE\n")
+        return 2
+    fpath = args[0]
+    repo = None
+    show_diff = False
+    i = 1
+    while i < len(args):
+        if args[i] == "--repo" and i + 1 < len(args):
+            i += 1
+            repo = args[i]
+        elif args[i] == "--diff":
+            show_diff = True
+        else:
+            sys.stderr.write(f"factory-ci: unknown argument {args[i]}\n")
+            return 2
+        i += 1
+    repo = os.path.realpath(repo or git_top() or os.getcwd())
+    try:
+        raw = open(fpath, "rb").read()
+        expected = os.path.basename(fpath)[:-3] if fpath.endswith(".md") else None
+        if expected and not CIC_ID_RE.match(expected):
+            expected = None
+        parsed = parse_cic(raw.decode("utf-8"), expected_id=expected)
+        validate_cic_against_repo(parsed, repo, ["HEAD"])
+    except Exception as e:
+        sys.stderr.write(f"factory-ci: invalid draft {fpath}: {e}\n")
+        return 1
+    print(f"cic: OK ({parsed['id']} {parsed['action']} {parsed['path']})")
+    if show_diff:
+        full = os.path.join(repo, parsed["path"])
+        old_lines = []
+        if os.path.isfile(full):
+            old_lines = open(full, encoding="utf-8", errors="replace").read().splitlines(keepends=True)
+        new_lines = [] if parsed["content_bytes"] is None else parsed["content_bytes"].decode("utf-8").splitlines(keepends=True)
+        diff = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=f"a/{parsed['path']}",
+                tofile=f"b/{parsed['path']}",
+            )
+        )
+        if diff:
+            sys.stdout.write("".join(diff))
+            if not diff[-1].endswith("\n"):
+                sys.stdout.write("\n")
+        else:
+            print("(no file diff)")
+    return 0
+
+
+def cmd_record(args) -> int:
+    if not args:
+        sys.stderr.write("factory-ci: --record requires FILE\n")
+        return 2
+    fpath = args[0]
+    cid = None
+    out_path = None
+    repo = None
+    i = 1
+    while i < len(args):
+        if args[i] == "--id" and i + 1 < len(args):
+            i += 1
+            cid = args[i]
+        elif args[i] == "--out" and i + 1 < len(args):
+            i += 1
+            out_path = args[i]
+        elif args[i] == "--repo" and i + 1 < len(args):
+            i += 1
+            repo = args[i]
+        else:
+            sys.stderr.write(f"factory-ci: unknown argument {args[i]}\n")
+            return 2
+        i += 1
+    if not cid or not CIC_ID_RE.match(cid) or not out_path:
+        sys.stderr.write("factory-ci: --record requires --id CIC-<n> and --out JSON_FILE\n")
+        return 2
+    repo = os.path.realpath(repo or git_top() or os.getcwd())
+    try:
+        raw = open(fpath, "rb").read()
+        parsed = parse_cic(raw.decode("utf-8"), expected_id=cid)
+        base_sha = validate_cic_against_repo(parsed, repo, ["HEAD"])
+        rec = build_record(parsed, raw, base_sha)
+    except Exception as e:
+        sys.stderr.write(f"factory-ci: cannot record {cid}: {e}\n")
+        return 1
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if os.path.islink(out_dir) or os.path.islink(os.path.dirname(out_dir)) or os.path.islink(out_path):
+        sys.stderr.write(f"factory-ci: cannot record {cid}: symlinked approval store\n")
+        return 1
+    os.makedirs(out_dir, exist_ok=True)
+    tmp = f"{out_path}.tmp.{os.getpid()}"
+    with factory_lock.safe_open_write(tmp, "w", encoding="utf-8", root=factory_lock.write_root(out_path)) as f:
+        json.dump(rec, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, out_path)
+    print(rec["content_sha256"])
+    return 0
+
+
+def cmd_apply(args) -> int:
+    if not args:
+        sys.stderr.write("factory-ci: --apply requires FILE\n")
+        return 2
+    fpath = args[0]
+    rec_path = None
+    wt = None
+    reqname = ""
+    applied_dir = ""
+    i = 1
+    while i < len(args):
+        if args[i] == "--record" and i + 1 < len(args):
+            i += 1
+            rec_path = args[i]
+        elif args[i] == "--worktree" and i + 1 < len(args):
+            i += 1
+            wt = args[i]
+        elif args[i] == "--request" and i + 1 < len(args):
+            i += 1
+            reqname = args[i]
+        elif args[i] == "--applied-dir" and i + 1 < len(args):
+            i += 1
+            applied_dir = args[i]
+        else:
+            sys.stderr.write(f"factory-ci: unknown argument {args[i]}\n")
+            return 2
+        i += 1
+    if not rec_path or not wt:
+        sys.stderr.write("factory-ci: --apply requires --record JSON_FILE and --worktree DIR\n")
+        return 2
+    wt = os.path.realpath(wt)
+    reqname = _infer_req(wt, reqname)
+    if not applied_dir:
+        applied_dir = os.path.dirname(os.path.abspath(rec_path))
+    try:
+        for pth in (fpath, rec_path, applied_dir, os.path.dirname(os.path.abspath(applied_dir))):
+            if os.path.islink(pth):
+                raise ValueError(f"symlinked approval path is not trusted: {pth}")
+        raw = open(fpath, "rb").read()
+        rec = json.loads(open(rec_path, encoding="utf-8").read())
+        cid = rec.get("id", "")
+        if not CIC_ID_RE.match(cid):
+            raise ValueError("invalid record ID")
+        parsed = parse_cic(raw.decode("utf-8"), expected_id=cid)
+        bsha = rec.get("base_sha256", "")
+        if parsed["action"] == "create":
+            if bsha != "absent":
+                raise ValueError("invalid base_sha256 for create action")
+        else:
+            if not SHA256_RE.match(bsha):
+                raise ValueError("missing or invalid base_sha256 in approval record")
+        want = build_record(parsed, raw, bsha)
+        if rec != want:
+            raise ValueError("approval record does not match the approved draft")
+        if "request" in rec and reqname and rec["request"] != reqname:
+            raise ValueError(f"{cid} is scoped to request {rec['request']}, not {reqname}")
+        # Prevent cross-request replay via .request binding file
+        bind_path = os.path.join(applied_dir, f"{cid}.request")
+        if os.path.islink(bind_path):
+            raise ValueError(f"symlinked request binding is not trusted: {bind_path}")
+        if os.path.isfile(bind_path):
+            bound = open(bind_path, encoding="utf-8").read().strip()
+            if reqname and bound != reqname:
+                raise ValueError(f"{cid} was already applied to request {bound}; cannot replay on {reqname}")
+        cur_base_sha = validate_cic_against_repo(parsed, wt, ["HEAD"])
+        if cur_base_sha != bsha:
+            raise ValueError(
+                f"target file {parsed['path']} base hash mismatch (expected {bsha[:12]}, got {cur_base_sha[:12]}); base changed after approval"
+            )
+    except Exception as e:
+        sys.stderr.write(f"factory-ci: apply refused: {e}\n")
+        return 1
+
+    rel = parsed["path"]
+    target = os.path.join(wt, rel)
+    if parsed["action"] == "delete":
+        os.remove(target)
+    else:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        tmp = f"{target}.cic.tmp.{os.getpid()}"
+        with factory_lock.safe_open_write(tmp, "wb", root=wt) as f:
+            f.write(parsed["content_bytes"])
+        os.replace(tmp, target)
+        got = sha256_bytes(open(target, "rb").read())
+        if got != rec["content_sha256"]:
+            os.remove(target)
+            sys.stderr.write("factory-ci: written file hash mismatch\n")
+            return 1
+    if reqname:
+        bind_path = os.path.join(applied_dir, f"{cid}.request")
+        if not os.path.isfile(bind_path):
+            tmp_b = f"{bind_path}.tmp.{os.getpid()}"
+            with factory_lock.safe_open_write(tmp_b, "w", encoding="utf-8", root=factory_lock.write_root(bind_path)) as f:
+                f.write(reqname + "\n")
+            os.replace(tmp_b, bind_path)
+    print(rel)
+    return 0
+
+
+def cmd_approved_drop(args) -> int:
+    atspec = "HEAD"
+    reqname = ""
+    revs = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--at" and i + 1 < len(args):
+            i += 1
+            atspec = args[i]
+        elif args[i] == "--request" and i + 1 < len(args):
+            i += 1
+            reqname = args[i]
+        elif args[i] == "--rev" and i + 1 < len(args):
+            i += 1
+            revs.append(args[i])
+        else:
+            sys.stderr.write(f"factory-ci: unknown argument {args[i]}\n")
+            return 2
+        i += 1
+    top = git_top()
+    if not top:
+        sys.stderr.write("factory-ci: not in a git work tree\n")
+        return 2
+    if atspec != ":" and atspec not in revs:
+        revs.append(atspec)
+    records = load_approved_cic_records(top, reqname, revs)
+    for line in sys.stdin:
+        p = line.rstrip("\r\n")
+        if not p:
+            continue
+        if records and is_ci_path(p, top, revs) and is_approved_at(records, top, atspec, p):
+            continue
+        print(p)
+    return 0
+
+
+def cmd_check(args) -> int:
+    base = ""
+    atspec = "HEAD"
+    reqname = ""
+    i = 0
+    while i < len(args):
+        if args[i] == "--base" and i + 1 < len(args):
+            i += 1
+            base = args[i]
+        elif args[i] == "--at" and i + 1 < len(args):
+            i += 1
+            atspec = args[i]
+        elif args[i] == "--request" and i + 1 < len(args):
+            i += 1
+            reqname = args[i]
+        else:
+            sys.stderr.write(f"factory-ci: unknown argument {args[i]}\n")
+            return 2
+        i += 1
+    top = git_top()
+    if not top:
+        sys.stderr.write("factory-ci: not in a git work tree\n")
+        return 2
+    if not base:
+        bf = os.path.join(top, ".factory", "BASE")
+        if os.path.isfile(bf):
+            base = open(bf, encoding="utf-8").read().strip()
+        if not base:
+            rc, defb, _ = run_git(["config", "--get", "factory.defaultBranch"], cwd=top)
+            base = defb.strip() if rc == 0 else ""
+    if not base:
+        print("ci: OK (no base ref)")
+        return 0
+    cmp_ref = "HEAD" if atspec == ":" else atspec
+    rc_mb, mb, _ = run_git(["merge-base", base, cmp_ref], cwd=top)
+    if rc_mb != 0 or not mb.strip():
+        print("ci: OK (no merge base)")
+        return 0
+    mb = mb.strip()
+    if atspec == ":":
+        rc_d, ch_out, _ = run_git(["diff", "--cached", "--name-only", "--no-renames", mb], cwd=top)
+    else:
+        rc_d, ch_out, _ = run_git(["diff", "--name-only", "--no-renames", mb, atspec], cwd=top)
+    if rc_d != 0:
+        return 1
+    changed = [x.strip() for x in ch_out.splitlines() if x.strip()]
+    revs = [mb] + ([atspec] if atspec != ":" else ["HEAD"])
+    ci_changed = [p for p in changed if is_ci_path(p, top, revs)]
+    if not ci_changed:
+        print("ci: OK")
+        return 0
+    records = load_approved_cic_records(top, reqname, revs)
+    fails = []
+    for p in ci_changed:
+        if not is_approved_at(records, top, atspec, p):
+            fails.append(p)
+    if fails:
+        for p in fails:
+            print(f"FAIL ci: {p} changed without an approved CI pipeline change (factory-approve --cic)")
+        return 1
+    print("ci: OK")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd == "--is-ci":
+        if not rest:
+            return 2
+        path = rest[0]
+        revs = []
+        i = 1
+        while i < len(rest):
+            if rest[i] == "--rev" and i + 1 < len(rest):
+                i += 1
+                revs.append(rest[i])
+            else:
+                return 2
+            i += 1
+        top = git_top()
+        return 0 if is_ci_path(path, top, revs) else 1
+    if cmd == "--list":
+        revs = []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--rev" and i + 1 < len(rest):
+                i += 1
+                revs.append(rest[i])
+            else:
+                return 2
+            i += 1
+        top = git_top()
+        for pat in STATIC_PATTERNS_DOC:
+            print(pat)
+        for inc in gitlab_includes(top, revs):
+            print(inc)
+        return 0
+    if cmd == "--validate":
+        return cmd_validate(rest)
+    if cmd == "--record":
+        return cmd_record(rest)
+    if cmd == "--apply":
+        return cmd_apply(rest)
+    if cmd == "--approved-drop":
+        return cmd_approved_drop(rest)
+    if cmd == "--check":
+        return cmd_check(rest)
+    sys.stderr.write(f"factory-ci: unknown command {cmd}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1246 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-checks: the deterministic checks of a repo, with short output.
+
+Version 4.0. Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. It runs on the Mac, in the repo.
+
+The order of the factory (version 3.8): a tool decides first, an agent decides last.
+This script runs the static checks that the repo already has, in five layers:
+  types       the type checker (pyright by default; ty or mypy when configured; tsc, go vet, cargo check)
+  lint        the linter (ruff, eslint, biome, golangci-lint, staticcheck, clippy)
+  format      the formatter in check mode (ruff format, black, prettier, gofmt, cargo fmt)
+  boundaries  import-boundary and dependency rules (import-linter, dependency-cruiser,
+              go-arch-lint, cargo deny bans)
+  deadcode    dead code and unused exports (vulture, deadcode, knip)
+  contracts   (4.0) breaking-change checks of contract files against the base: OpenAPI (oasdiff),
+              GraphQL (graphql-inspector), Protocol Buffers (buf breaking), Avro (the command of
+              .factory/schema-registry.txt), new migrations (squawk or atlas), the public API
+              (api-extractor, griffe, cargo semver-checks). A break is OK only when the approved
+              task has "Breaks: BR-n (approved change BRC-n)" and factory-rules --verify-break agrees.
+  todo        (4.0) a TODO or FIXME line that the task adds is a FAIL; old ones are one INFO line.
+  properties  (4.1) factory-rules --properties (fixed seed, 100 cases), only when an approved rule
+              names a property. A FAIL line names the rule ID and the counterexample.
+  security    (4.4) factory-security --scan TOOL for each tool that the repo needs: gitleaks (secrets),
+              osv-scanner and grype (dependencies; a NEW HIGH or CRITICAL finding is a FAIL; lower or PRE is a WARN), semgrep and bandit (code). A NEW
+              finding on a line of this request is a FAIL (secrets, semgrep ERROR (4.5: a WARNING is a WARN), bandit MEDIUM
+              or HIGH); an OLD finding (in .factory/security-findings.md) does not block. A blocked network
+              call is a WARN "NETWORK BLOCKED" with the host and the command that the user must approve.
+              These tools run with no config in the repo (the OWASP layers of 4.4).
+  complexity  (4.5, t254u, t255u) factory-complexity: the cognitive complexity of each function, threshold 15
+              (.factory/complexity.txt "threshold: N"; the config of the tool wins). Python complexipy, JS/TS biome
+              noExcessiveCognitiveComplexity or the eslint complexity rule (plus sonarjs/cognitive-complexity when
+              the config names it), Go gocognit (or golangci-lint gocognit), Rust clippy::cognitive_complexity,
+              Java PMD CognitiveComplexity/CyclomaticComplexity or Checkstyle CyclomaticComplexity/NPathComplexity,
+              Kotlin detekt CognitiveComplexMethod/CyclomaticComplexMethod, optional lizard. It runs when the repo
+              configures the tool or required-tools.txt names it. A function that this request adds or makes go
+              over the threshold is a FAIL; one already over on the base is one INFO line. A missing tool is a WARN
+              with the install command (a FAIL when required); a tool that is present without its rule is a WARN
+              with the config line to add. The factory installs nothing and changes no config file.
+              The same check ID as factory-gate ("complexity"), so one state runs it one time.
+plus the custom checks in .factory/checks.txt (one line each: "LAYER NAME: COMMAND").
+Version 4.3: the standard line for the Bombadil web UI properties is
+  ui bombadil: factory-rules --ui
+Exit 3 of a custom line with a "ui: MISSING" line (bombadil, the browser or .factory/bombadil.txt
+is missing) is a WARN with the printed install command, or a FAIL when required-tools.txt names
+bombadil. Exit 4 with a "ui: ASK USER" line (browser: session: the factory Chrome or its
+authenticated tab is missing) is a WARN, or a FAIL when bombadil is required. Exit 1 (a
+violation) is a FAIL.
+Only you edit .factory/checks.txt; the agents cannot edit .factory/.
+
+A check runs only when the repo configures the tool (a config file or a config section),
+or when .factory/required-tools.txt names the tool. A configured tool that is missing is
+a WARN, or a FAIL when required-tools.txt names it. This script installs nothing, fetches
+nothing, and changes no file of the repo. It writes only .factory/checks/.
+
+Usage (in the repo or a worktree of it):
+  factory-checks            run the checks; one line for each check, then the summary
+  factory-checks --list     print the checks that would run, and run nothing
+  factory-checks --json     the same result as one JSON object
+  factory-checks --contracts-scan [--fresh]   print the contract files of the repo (TYPE<TAB>PATH),
+                                   run nothing (--fresh: ignore .factory/contracts.txt)
+Output: "OK|FAIL|WARN <layer> <name>[: first error line]", then
+"checks: OK|FAIL on <sha> (<n> run, <f> failed, <w> warnings)". The full output of each
+check is in .factory/checks/<name>.log. The summary is in .factory/checks/<full sha>.txt
+and .factory/checks/last.txt (factory-review reads it). Exit: 0 OK, 1 FAIL, 2 usage.
+Java and Kotlin: the compile, Spotless, ktlint, detekt, PMD and Checkstyle checks run in factory-gate (4.5: PMD
+and Checkstyle are explicit in gate fast; with no PMD or Checkstyle config the gate prints a WARN and the config to add).
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-checks: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+LAYERS = ["types", "lint", "format", "boundaries", "deadcode", "custom", "contracts", "todo", "properties", "ui", "security", "complexity"]
+TIMEOUT = int(os.environ.get("FACTORY_CHECKS_TIMEOUT", "900"))
+
+
+def git(args, cwd="."):
+    p = factory_git.run_git(args, cwd=cwd, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def anyf(*patterns):
+    return any(glob.glob(p) for p in patterns)
+
+
+def section(text, name):
+    """True when a TOML or INI text has the section [name] or [name.xxx]."""
+    return re.search(r"(?m)^\[%s(\.[^\]]*)?\]" % re.escape(name), text) is not None
+
+
+def required_tools():
+    out = set()
+    for line in read(".factory/required-tools.txt").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            out.add(line)
+    return out
+
+
+class Check(object):
+    def __init__(self, layer, name, argv, tool=None, shell=False, empty_ok=False, pre=None, func=None):
+        self.layer, self.name, self.argv = layer, name, argv
+        self.tool = tool if tool is not None else (None if shell or func else argv[0])
+        if argv and not shell and argv[0].startswith("node_modules"):
+            self.tool = argv[0]
+        self.shell, self.empty_ok, self.pre, self.func = shell, empty_ok, pre or [], func
+
+
+# ---- version 4.0: contract files, breaking-change checks and the stale TODO check ----
+SKIP_DIRS = {"test", "tests", "testdata", "fixtures", "__tests__", "node_modules", "vendor", ".factory"}
+
+
+def contract_type(path):
+    """The contract type of a tracked file, or None."""
+    parts = path.split("/")
+    if any(x in SKIP_DIRS for x in parts[:-1]):
+        return None
+    b = parts[-1].lower()
+    low = path.lower()
+    if (re.match(r"^(openapi|swagger)[^/]*\.(ya?ml|json)$", b)
+            or (re.search(r"(^|/)openapi/", low) and b.endswith((".yaml", ".yml")))):
+        return "openapi"
+    if b.endswith(".proto") or b == "buf.yaml":
+        return "protobuf"
+    if b.endswith((".graphql", ".gql", ".graphqls")):
+        return "graphql"
+    if b.endswith(".avsc"):
+        return "avro"
+    if (re.search(r"(^|/)(migrations|db/migrate|alembic/versions|prisma/migrations)/", low)
+            or re.match(r"^v\d+(_\d+)*__.+\.sql$", b) or re.match(r"^changelog.*\.xml$", b)):
+        return "migrations"
+    if (re.match(r"^etc/[^/]+\.api\.md$", low) or re.search(r"(^|/)api/[^/]+\.api$", low)
+            or b in ("public-api.txt", "api-extractor.json")):
+        return "api"
+    return None
+
+
+def contract_scan(fresh=False):
+    """[(type, path)] from .factory/contracts.txt (factory-init writes it), else from git ls-files.
+    fresh: always scan git ls-files (factory-init --contracts)."""
+    out = []
+    text = "" if fresh else read(".factory/contracts.txt")
+    if text.strip():
+        for line in text.splitlines():
+            if "\t" in line and not line.startswith(("#", "none:")):
+                t, pth = line.split("\t", 1)
+                if os.path.exists(pth.strip()):
+                    out.append((t.strip(), pth.strip()))
+        if out or "none:" in text:
+            return out
+    rc, files = git(["ls-files"])
+    for pth in files.splitlines() if rc == 0 else []:
+        t = contract_type(pth)
+        if t:
+            out.append((t, pth))
+    if os.path.exists(os.path.join(".factory", "public-packages.txt")):
+        out.append(("api", ".factory/public-packages.txt"))
+    return out
+
+
+def base_commit():
+    base = read(os.path.join(".factory", "BASE")).strip()
+    if not base:
+        _, base = git(["config", "--get", "factory.defaultBranch"])
+    if not base or ((0, sha) if (sha := factory_git.resolve_commit(base)) else (1, ""))[0] != 0:
+        return None
+    rc, mb = ((0, sha) if (sha := factory_git.merge_base(base, "HEAD")) else (1, ""))
+    if rc != 0 or not mb:
+        return None
+    # Version 4.6 (branch continue): a new request on an unmerged factory branch compares with its request base.
+    return request_base() or mb
+
+
+def request_base():
+    """The request base of a continued factory branch (request_base in the request file in the home), or ""."""
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    br = br.strip()
+    if not br.startswith("factory/"):
+        return ""
+    req = br[len("factory/"):]
+    _, cdir = git(["rev-parse", "--git-common-dir"])
+    cdir = cdir.strip()
+    if cdir and not os.path.isabs(cdir):
+        cdir = os.path.join(os.getcwd(), cdir)
+    ptr = os.path.join(cdir, "factory-homes", req)
+    home = read(ptr).strip().split("\n")[0].strip() if os.path.isfile(ptr) else ""
+    if not home:
+        return ""
+    m = re.search(r"(?m)^request_base=([0-9a-f]{7,64})\s*$", read(os.path.join(home, ".factory", "requests", req)))
+    if not m:
+        return ""
+    rc, full = git(["rev-parse", "-q", "--verify", m.group(1) + "^{commit}"])
+    full = full.strip()
+    if rc != 0 or not full or git(["merge-base", "--is-ancestor", full, "HEAD"])[0] != 0:
+        sys.stderr.write("factory-checks: WARN: request_base %s is not an ancestor of HEAD (a rebase or a reset?). "
+                         "The base branch is used instead.\n" % m.group(1)[:12])
+        return ""
+    return full
+
+
+def changed(mb):
+    """[(status, old path, new path)] of the work tree against the commit mb (renames found)."""
+    rc, out = git(["diff", "--name-status", "-M", mb])
+    res = []
+    for line in out.splitlines() if rc == 0 else []:
+        f = line.split("\t")
+        if len(f) == 3:
+            res.append((f[0][0], f[1], f[2]))
+        elif len(f) == 2:
+            res.append((f[0][0], f[1], f[1]))
+    return res
+
+
+def base_copy(mb, path):
+    """Write the file at mb into .factory/checks/base/ and return the copy path, or None (new file)."""
+    p = factory_git.run_git(["show", "--end-of-options", "%s:%s" % (mb, path)], text=False, stderr=subprocess.DEVNULL)
+    if p.returncode != 0:
+        return None
+    dst = os.path.join(".factory", "checks", "base", path)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with factory_lock.safe_open_write(dst, "wb", root=os.getcwd()) as f:
+        f.write(p.stdout)
+    return dst
+
+
+def run_list(cmds):
+    """Run commands one after the other. Return (rc, text): rc 0 only when all exit 0."""
+    rc, text = 0, []
+    for argv in cmds:
+        try:
+            p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               universal_newlines=True, timeout=TIMEOUT)
+            text.append("$ %s\n%s" % (" ".join(argv), p.stdout))
+            rc = rc or (p.returncode and 1)
+        except subprocess.TimeoutExpired:
+            text.append("$ %s\ntimeout after %d s" % (" ".join(argv), TIMEOUT))
+            rc = 124
+        except OSError as e:
+            text.append("$ %s\n%s" % (" ".join(argv), e))
+            rc = 127
+    return rc, "\n".join(text)
+
+
+def diff_pairs(mb, files, kinds):
+    """For changed files of the given types: [(base copy, new path)]; new files are skipped (first version)."""
+    want = set(p for t, p in files if t in kinds)
+    pairs = []
+    for st, old, new in changed(mb):
+        if st == "D" or (new not in want and old not in want):
+            continue
+        b = base_copy(mb, old)
+        if b:
+            pairs.append((b, new))
+    return pairs
+
+
+def contract_checks():
+    mb = base_commit()
+    if not mb:
+        return [], ["contracts: no base (.factory/BASE or factory.defaultBranch), so no breaking-change check"]
+    files = contract_scan()
+    kinds = set(t for t, _ in files)
+    names = set(os.path.basename(p) for _, p in files)
+    nb = lambda t: os.path.join("node_modules", ".bin", t)
+    c, info = [], []
+    if "openapi" in kinds:
+        c.append(Check("contracts", "openapi", None, "oasdiff", func=lambda: run_list(
+            [["oasdiff", "breaking", "--fail-on", "ERR", b, n] for b, n in diff_pairs(mb, files, {"openapi"})])))
+    if "graphql" in kinds:
+        tool = nb("graphql-inspector") if os.path.exists(nb("graphql-inspector")) else "graphql-inspector"
+        c.append(Check("contracts", "graphql", None, tool, func=lambda tool=tool: run_list(
+            [[tool, "diff", b, n] for b, n in diff_pairs(mb, files, {"graphql"})])))
+    if "protobuf" in kinds and "buf.yaml" in names:
+        _, common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        c.append(Check("contracts", "protobuf", None, "buf", func=lambda: run_list(
+            [["buf", "breaking", "--against", "%s#ref=%s" % (common, mb)]] if any(
+                n.endswith(".proto") for _, o, n in changed(mb)) else [])))
+    if "avro" in kinds:
+        reg = [l.strip() for l in read(os.path.join(".factory", "schema-registry.txt")).splitlines()
+               if l.strip() and not l.strip().startswith("#")]
+        if reg:
+            c.append(Check("contracts", "avro", None, "", func=lambda: run_list(
+                [["sh", "-c", reg[0].replace("{base}", b).replace("{file}", n)]
+                 for b, n in diff_pairs(mb, files, {"avro"})])))
+        else:
+            info.append("contracts avro: SKIP (no .factory/schema-registry.txt with a check command)")
+    if "migrations" in kinds:
+        added = [n for st, o, n in changed(mb) if st == "A" and contract_type(n) == "migrations" and n.endswith(".sql")]
+        if os.path.exists("atlas.hcl"):
+            dirs = sorted(set(os.path.dirname(a) for a in added))
+            c.append(Check("contracts", "migrations", None, "atlas", func=lambda: run_list(
+                [["atlas", "migrate", "lint", "--dir", "file://" + d, "--latest", str(sum(
+                    1 for a in added if os.path.dirname(a) == d))] for d in dirs])))
+        else:
+            c.append(Check("contracts", "migrations", None, "squawk",
+                           func=lambda: run_list([["squawk"] + added] if added else [])))
+    if os.path.exists("api-extractor.json"):
+        tool = nb("api-extractor") if os.path.exists(nb("api-extractor")) else "api-extractor"
+        c.append(Check("contracts", "api-report", None, tool, func=lambda tool=tool: run_list([[tool, "run"]])))
+    pkgs = [l.strip() for l in read(os.path.join(".factory", "public-packages.txt")).splitlines()
+            if l.strip() and not l.startswith("#")]
+    if pkgs and os.path.exists("pyproject.toml"):
+        c.append(Check("contracts", "python-api", None, "griffe", func=lambda: run_list(
+            [["griffe", "check", p, "-a", mb] for p in pkgs])))
+    if os.path.exists("Cargo.toml") and (section(read("Cargo.toml"), "lib") or os.path.exists(os.path.join("src", "lib.rs"))):
+        c.append(Check("contracts", "rust-api", None, "cargo-semver-checks", func=lambda: run_list(
+            [["cargo", "semver-checks", "--baseline-rev", mb]])))
+    if pkgs and os.path.exists("go.mod"):
+        info.append("contracts go-api: no built-in check; add one line to .factory/checks.txt (for example apidiff)")
+    if pkgs and anyf("pom.xml", "build.gradle*"):
+        info.append("contracts java-api: no built-in check; add one line to .factory/checks.txt (for example japicmp)")
+    return c, info
+
+
+def approved_breaks():
+    """[(BR-n, BRC-n)] from the approved task file of this worktree."""
+    task = read(os.path.join(".factory", "TASK")).strip()
+    if not task:
+        return []
+    text = read(os.path.join(".factory", "approved", task + ".md"))
+    return re.findall(r"(?m)^Breaks:\s*(BR-\d+)\s*\(approved change (BRC-\d+)\)", text)
+
+
+def break_approved(name):
+    rules = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-rules")
+    for br, brc in approved_breaks():
+        try:
+            p = subprocess.run([sys.executable, rules, "--verify-break", br, brc, "--check", "contracts " + name],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if p.returncode == 0:
+            return brc
+    return None
+
+
+TODO_RE = re.compile(r"\b(TODO|FIXME)\b")
+
+
+def todo_check(logdir):
+    """Return (status, detail, info line or None)."""
+    start = read(os.path.join(".factory", "TASK_START")).strip() or base_commit()
+    if not start:
+        return None, "", None
+    task = read(os.path.join(".factory", "TASK")).strip()
+    allow = bool(task) and re.search(r"(?mi)^TODO:\s*allowed", read(os.path.join(".factory", "approved", task + ".md")))
+    ignore = [l.strip() for l in read(os.path.join(".factory", "todo-ignore.txt")).splitlines()
+              if l.strip() and not l.startswith("#")]
+    ign = lambda pth: any(fnmatch.fnmatchcase(pth, g) for g in ignore)
+    rc, diff = git(["diff", "-U0", "--no-color", "--no-ext-diff", start])
+    new, cur, ln, files = [], None, 0, set()
+    for line in diff.splitlines() if rc == 0 else []:
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+            if cur and not ign(cur):
+                files.add(cur)
+            continue
+        m = re.match(r"^@@ -\S+ \+(\d+)", line)
+        if m:
+            ln = int(m.group(1))
+            continue
+        if line.startswith("+") and cur and not ign(cur):
+            if TODO_RE.search(line) and not (allow and ("(%s)" % task) in line):
+                new.append("%s:%d" % (cur, ln))
+            ln += 1
+    old = []
+    for f in sorted(files):
+        for n, l in enumerate(read(f).splitlines(), 1):
+            if TODO_RE.search(l) and ("%s:%d" % (f, n)) not in new:
+                old.append("%s:%d" % (f, n))
+    with factory_lock.safe_open_write(os.path.join(logdir, "todo.log"), "w", root=factory_lock.write_root(logdir)) as fh:
+        fh.write("new:\n%s\nold in changed files:\n%s\n" % ("\n".join(new), "\n".join(old)))
+    inf = "INFO todo old: %d in changed files" % len(old) if old else None
+    if new:
+        return "FAIL", "new: %s%s" % (new[0], " (and %d more)" % (len(new) - 1) if len(new) > 1 else ""), inf
+    return "OK", "", inf
+
+
+def mypy_strict():
+    """True only when strict mypy is set inside [tool.mypy] (pyproject.toml) or [mypy] (INI files)."""
+    import configparser
+    import tomllib
+
+    def truthy(v):
+        return v is True or (isinstance(v, str) and v.strip().lower() in ("true", "1", "yes", "on"))
+
+    if os.path.isfile("pyproject.toml"):
+        try:
+            with open("pyproject.toml", "rb") as f:
+                m = (tomllib.load(f).get("tool") or {}).get("mypy")
+            if isinstance(m, dict) and truthy(m.get("strict")):
+                return True
+        except (tomllib.TOMLDecodeError, OSError):
+            pass
+    for p in ("setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini"):
+        if not os.path.isfile(p):
+            continue
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            cp.read(p, encoding="utf-8")
+        except configparser.Error:
+            continue
+        if cp.has_section("mypy") and cp.has_option("mypy", "strict") and truthy(cp.get("mypy", "strict")):
+            return True
+    return False
+
+
+def python_checks():
+    py = read("pyproject.toml") + "\n" + read("setup.cfg") + "\n" + read("tox.ini")
+    if os.path.exists("uv.lock") and shutil.which("uv"):
+        pre = ["uv", "run", "--frozen"]
+    elif os.path.exists("poetry.lock") and shutil.which("poetry"):
+        pre = ["poetry", "run"]
+    else:
+        pre = []
+    c = []
+    has_ty_cfg = bool(section(py, "tool.ty") or anyf("ty.toml", ".ty.toml"))
+    has_mypy_cfg = bool(section(py, "tool.mypy") or section(py, "mypy") or anyf("mypy.ini", ".mypy.ini"))
+    has_pyright_cfg = bool(section(py, "tool.pyright") or anyf("pyrightconfig.json"))
+    has_mypy_strict = mypy_strict()
+    # pyright is the default Python type checker when no ty, mypy, or pyright config exists.
+    pyright_installed = bool(shutil.which("pyright"))
+    if not pyright_installed and pre:
+        try:
+            pyright_installed = subprocess.run(pre + ["sh", "-c", "command -v pyright"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            pyright_installed = False
+    if has_ty_cfg:
+        c.append(Check("types", "ty", pre + ["ty", "check"], "ty", pre=pre))
+        if has_mypy_cfg and has_mypy_strict:
+            c.append(Check("types", "mypy", pre + ["mypy", "."], "mypy", pre=pre))
+    elif has_mypy_cfg:
+        c.append(Check("types", "mypy", pre + ["mypy", "."], "mypy", pre=pre))
+    elif has_pyright_cfg:
+        c.append(Check("types", "pyright", pre + ["pyright"], "pyright", pre=pre))
+    elif pyright_installed:
+        c.append(Check("types", "pyright", pre + ["pyright"], "pyright", pre=pre))
+    ruff = section(py, "tool.ruff") or anyf("ruff.toml", ".ruff.toml")
+    if ruff:
+        c.append(Check("lint", "ruff", pre + ["ruff", "check", "--quiet", "."], "ruff", pre=pre))
+        c.append(Check("format", "ruff-format", pre + ["ruff", "format", "--check", "--quiet", "."], "ruff", pre=pre))
+    if section(py, "tool.black"):
+        c.append(Check("format", "black", pre + ["black", "--check", "--quiet", "."], "black", pre=pre))
+    if section(py, "tool.importlinter") or section(py, "importlinter") or anyf(".importlinter"):
+        c.append(Check("boundaries", "import-linter", pre + ["lint-imports"], "lint-imports", pre=pre))
+    if section(py, "tool.vulture"):
+        c.append(Check("deadcode", "vulture", pre + ["vulture"], "vulture", pre=pre))
+    if section(py, "tool.deadcode"):
+        c.append(Check("deadcode", "deadcode", pre + ["deadcode", "."], "deadcode", pre=pre))
+    return c
+
+
+def js_checks():
+    try:
+        pkg = json.loads(read("package.json") or "{}")
+    except ValueError:
+        pkg = {}
+    scripts = pkg.get("scripts") or {}
+    deps = {}
+    for k in ("dependencies", "devDependencies"):
+        deps.update(pkg.get(k) or {})
+    if os.path.exists("pnpm-lock.yaml"):
+        pm = "pnpm"
+    elif os.path.exists("yarn.lock"):
+        pm = "yarn"
+    elif anyf("bun.lock", "bun.lockb"):
+        pm = "bun"
+    else:
+        pm = "npm"
+    nb = lambda t: os.path.join("node_modules", ".bin", t)
+    c = []
+    if os.path.exists("tsconfig.json"):
+        s = "typecheck" if "typecheck" in scripts else ("type-check" if "type-check" in scripts else None)
+        c.append(Check("types", "tsc", [pm, "run", s] if s else [nb("tsc"), "--noEmit"], pm if s else "tsc"))
+    if anyf("biome.json", "biome.jsonc"):
+        c.append(Check("lint", "biome", [nb("biome"), "ci", "."], "biome"))
+    elif "lint" in scripts:
+        c.append(Check("lint", "eslint", [pm, "run", "lint"], pm))
+    elif anyf("eslint.config.*", ".eslintrc*"):
+        c.append(Check("lint", "eslint", [nb("eslint"), "."], "eslint"))
+    if anyf(".prettierrc*", "prettier.config.*") or "prettier" in pkg:
+        c.append(Check("format", "prettier", [nb("prettier"), "--check", "--log-level", "warn", "."], "prettier"))
+    cruiser = glob.glob(".dependency-cruiser.*")
+    if cruiser:
+        c.append(Check("boundaries", "dependency-cruiser",
+                       [nb("depcruise"), "--config", cruiser[0], "--output-type", "err", "."], "depcruise"))
+    if anyf("knip.json", "knip.jsonc", ".knip.json", ".knip.jsonc", "knip.config.*") or "knip" in pkg:
+        c.append(Check("deadcode", "knip", [nb("knip"), "--no-progress"], "knip"))
+    return c
+
+
+def go_checks():
+    c = [Check("types", "go-vet", ["go", "vet", "./..."], "go"),
+         Check("format", "gofmt", ["gofmt", "-l", "."], "gofmt", empty_ok=True)]
+    if anyf(".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json"):
+        c.append(Check("lint", "golangci-lint", ["golangci-lint", "run"], "golangci-lint"))
+    elif anyf("staticcheck.conf"):
+        c.append(Check("lint", "staticcheck", ["staticcheck", "./..."], "staticcheck"))
+    if anyf(".go-arch-lint.yml", ".go-arch-lint.yaml"):
+        c.append(Check("boundaries", "go-arch-lint", ["go-arch-lint", "check"], "go-arch-lint"))
+    return c
+
+
+def _has_clippy():
+    if shutil.which("cargo-clippy"):
+        return True
+    if not shutil.which("cargo"):
+        return False
+    return subprocess.run(["cargo", "clippy", "--version"], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def rust_checks():
+    # A3: cargo clippy --all-targets runs the full Rust compiler and type-checker on every target,
+    # so skip redundant cargo check when clippy is installed; keep cargo check as fallback otherwise.
+    c = []
+    if _has_clippy():
+        c.append(Check("lint", "clippy", ["cargo", "clippy", "--all-targets", "--quiet", "--", "-D", "warnings"], "cargo"))
+    else:
+        c.append(Check("types", "cargo-check", ["cargo", "check", "--all-targets", "--quiet"], "cargo"))
+        c.append(Check("lint", "clippy", ["cargo", "clippy", "--all-targets", "--quiet", "--", "-D", "warnings"], "cargo-clippy"))
+    c.append(Check("format", "cargo-fmt", ["cargo", "fmt", "--all", "--check"], "cargo"))
+    if anyf("deny.toml"):
+        c.append(Check("boundaries", "cargo-deny-bans", ["cargo", "deny", "check", "bans"], "cargo-deny"))
+    return c
+
+
+def property_checks():
+    """Version 4.1: the rule properties of the approved rules (fast: fixed seed, 100 cases).
+    Only when an approved rule names a property, so a 4.0 registry gives no new line."""
+    rules = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-rules")
+    if not os.path.exists(os.path.join("business-rules", "RULES.md")) or not os.path.exists(rules):
+        return []
+    p = subprocess.run([sys.executable, rules, "--properties", "--list"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+    if not re.search(r"(?m)^PLAN ", p.stdout):
+        return []
+
+    def run():
+        q = subprocess.run([sys.executable, rules, "--properties"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        bad = [l for l in q.stdout.splitlines() if l.startswith("FAIL ")]
+        return q.returncode, "\n".join(bad + [q.stdout])
+    return [Check("properties", "rule-properties", None, func=run)]
+
+
+SECURITY_TOOLS = ("gitleaks", "osv-scanner", "grype", "semgrep", "bandit")
+
+
+def security_checks():
+    """Version 4.4 (Dec 15, 2026): the security layer. One check for each tool that applies
+    (factory-security --plan). A missing tool is a WARN, or a FAIL when required-tools.txt names it."""
+    sec = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-security")
+    if not os.path.exists(sec):
+        return []
+    p = subprocess.run([sys.executable, sec, "--plan"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, universal_newlines=True)
+    want = re.findall(r"(?m)^PLAN (\S+):", p.stdout)
+    c = []
+    for t in SECURITY_TOOLS:
+        if t not in want:
+            continue
+
+        def run(t=t):
+            q = subprocess.run([sys.executable, sec, "--scan", t], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, universal_newlines=True)
+            return q.returncode, q.stdout
+        c.append(Check("security", t, None, t, func=run))
+    return c
+
+
+def complexity_checks():
+    """Version 4.5 (Dec 15, 2026, t254u): the complexity layer (factory-complexity). One check when the
+    helper plans a tool or has a WARN (a missing tool or a rule that is not configured)."""
+    cx = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-complexity")
+    if not os.path.exists(cx):
+        return []
+    p = subprocess.run([sys.executable, cx, "--plan"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, universal_newlines=True)
+    if not re.search(r"(?m)^(PLAN|WARN) ", p.stdout):
+        return []
+
+    def run():
+        q = subprocess.run([sys.executable, cx], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        return q.returncode, q.stdout
+    return [Check("complexity", "complexity", None, "", func=run)]
+
+
+def _checks_home_dir():
+    """Locate the trusted home worktree for .factory/approved/checks.txt.sha256."""
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if br.startswith("factory/"):
+        req = br[len("factory/"):]
+        if re.match(r"^[a-z0-9-]+$", req):
+            _, cdir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            fh = os.path.join(cdir, "factory-homes") if cdir else ""
+            ptr = os.path.join(fh, req) if fh else ""
+            if fh and not os.path.islink(fh) and os.path.isfile(ptr) and not os.path.islink(ptr):
+                home = read(ptr).strip().split("\n")[0]
+                if home and os.path.isdir(home):
+                    return home
+    _, main = git(["config", "--local", "--get", "factory.main"])
+    if main and os.path.isdir(main):
+        return main
+    return os.getcwd()
+
+
+def _approved_checks_digest_path():
+    home = _checks_home_dir()
+    fdir = os.path.join(home, ".factory")
+    adir = os.path.join(fdir, "approved")
+    dpath = os.path.join(adir, "checks.txt.sha256")
+    for pth in (fdir, adir, dpath):
+        if os.path.islink(pth):
+            return None, "refused: %s is a symlink" % pth
+    return dpath, None
+
+
+def _checks_txt_sha256(path=".factory/checks.txt"):
+    if not os.path.lexists(path):
+        return None, None
+    if os.path.islink(path):
+        return None, "refused: %s is a symlink (symlinks are never allowed for checks.txt)" % path
+    if not os.path.isfile(path):
+        return None, "refused: %s is not a regular file" % path
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return None, "cannot read %s: %s" % (path, e)
+    return hashlib.sha256(data).hexdigest(), None
+
+
+def _verify_checks_txt():
+    """Verify .factory/checks.txt exists, is not a symlink, and matches the user-approved SHA-256.
+    Returns (present, ok, reason_or_sha)."""
+    path = ".factory/checks.txt"
+    if not os.path.lexists(path):
+        return False, True, ""
+    sha, err = _checks_txt_sha256(path)
+    if err:
+        return True, False, err
+    dpath, derr = _approved_checks_digest_path()
+    if derr:
+        return True, False, derr
+    if not os.path.isfile(dpath):
+        return True, False, (
+            ".factory/checks.txt is not approved (sha256 %s). "
+            "Only the user approves it in their own terminal: factory-checks --approve-checks" % sha[:12]
+        )
+    raw = read(dpath).strip()
+    approved = raw.split()[0] if raw else ""
+    if not re.match(r"^[0-9a-f]{64}$", approved) or approved != sha:
+        return True, False, (
+            ".factory/checks.txt digest mismatch (current %s, approved %s). "
+            "Only the user approves changes in their own terminal: factory-checks --approve-checks"
+            % (sha[:12], (approved[:12] if approved else "invalid"))
+        )
+    return True, True, sha
+
+
+def _saved_opencode_allow():
+    db = os.environ.get(
+        "FACTORY_OPENCODE_DB",
+        os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "opencode", "opencode.db"),
+    )
+    if not os.path.isfile(db):
+        return False
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        try:
+            cur = con.execute(
+                "select count(*) from permission where action = 'shell' and (resource like '%factory-checks%' or resource = '*')"
+            )
+            row = cur.fetchone()
+            return bool(row and row[0] != 0)
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def approve_checks_txt():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.stderr.write("factory-checks: --approve-checks must be run by the user in their own terminal (no terminal here).\n")
+        return 1
+    if _saved_opencode_allow():
+        sys.stderr.write("factory-checks: refused: OpenCode has a saved Always-allow rule for factory-checks.\n")
+        return 1
+    path = ".factory/checks.txt"
+    if not os.path.lexists(path):
+        sys.stderr.write("factory-checks: %s does not exist.\n" % path)
+        return 1
+    sha, err = _checks_txt_sha256(path)
+    if err:
+        sys.stderr.write("factory-checks: %s\n" % err)
+        return 1
+    dpath, derr = _approved_checks_digest_path()
+    if derr:
+        sys.stderr.write("factory-checks: %s\n" % derr)
+        return 1
+    print("=== .factory/checks.txt (sha256: %s) ===" % sha)
+    print(read(path))
+    expected = "approve checks.txt %s" % sha[:12]
+    sys.stdout.write('Type exactly "%s" to approve: ' % expected)
+    sys.stdout.flush()
+    ans = sys.stdin.readline().rstrip("\r\n")
+    if ans != expected:
+        sys.stderr.write("factory-checks: confirmation text did not match. Nothing approved.\n")
+        return 1
+    os.makedirs(os.path.dirname(dpath), exist_ok=True)
+    tmp = dpath + ".tmp.%d" % os.getpid()
+    with factory_lock.safe_open_write(tmp, "w", encoding="utf-8", root=factory_lock.write_root(dpath)) as f:
+        f.write(sha + "\n")
+    os.replace(tmp, dpath)
+    print("factory-checks: approved .factory/checks.txt (sha256 %s) in %s" % (sha[:12], dpath))
+    return 0
+
+
+def custom_checks():
+    present, ok, info = _verify_checks_txt()
+    if not present:
+        return []
+    if not ok:
+        def _refuse(msg=info):
+            return 1, msg + "\n"
+        return [Check("custom", "checks.txt", None, "", func=_refuse)]
+    c = []
+    for n, line in enumerate(read(".factory/checks.txt").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([a-z]+)\s+([A-Za-z0-9._-]+):\s*(.+)$", line)
+        if not m or m.group(1) not in LAYERS:
+            c.append(Check("custom", "checks.txt-line-%d" % n, None, tool=""))
+            continue
+        c.append(Check(m.group(1), m.group(2), m.group(3), shell=True))
+    return c
+
+
+def plan():
+    c, info = [], []
+    if anyf("pyproject.toml", "setup.py", "setup.cfg", "requirements*.txt", "ty.toml", ".ty.toml"):
+        c += python_checks()
+    if os.path.exists("package.json"):
+        c += js_checks()
+    if os.path.exists("go.mod"):
+        c += go_checks()
+    if os.path.exists("Cargo.toml"):
+        c += rust_checks()
+    if anyf("build.gradle*", "settings.gradle*", "pom.xml"):
+        info.append("java: compile, Spotless, ktlint, detekt, PMD and Checkstyle run in factory-gate; ArchUnit rules run as tests")
+    cc, ci = contract_checks()
+    c += cc
+    info += ci
+    c += custom_checks()
+    c += property_checks()
+    c += security_checks()
+    c += complexity_checks()
+    return c, info
+
+
+def first_error(text):
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith(("+", "Found", "Success", "warning: unused")):
+            return s[:160]
+    return ""
+
+
+def run_check(ch, req, logdir):
+    """Return (status, detail)."""
+    if ch.argv is None and not ch.func:
+        return "FAIL", "bad line in .factory/checks.txt (form: LAYER NAME: COMMAND)"
+    if ch.tool:
+        if os.sep in ch.tool:
+            found = os.path.exists(ch.tool)
+        elif ch.pre:
+            found = subprocess.run(ch.pre + ["sh", "-c", "command -v " + ch.tool], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        else:
+            found = shutil.which(ch.tool) is not None
+        if not found:
+            base = os.path.basename(ch.tool)
+            if base in req or ch.name in req:
+                return "FAIL", "required tool %s is not installed" % base
+            return "WARN", "%s is not installed. Skipped. (Add it to .factory/required-tools.txt to make it required.)" % base
+    if ch.func:
+        rc, out = ch.func()
+        pre = {"contracts": "contracts-", "security": "security-"}.get(ch.layer, "")
+        with factory_lock.safe_open_write(os.path.join(logdir, pre + ch.name + ".log"), "w", root=factory_lock.write_root(logdir)) as f:
+            f.write(out)
+        if ch.layer == "complexity":
+            # Version 4.5: the first line of factory-complexity is "complexity: OK|WARN|FAIL text".
+            m = re.match(r"^complexity: (OK|WARN|FAIL) ?(.*)$", (out.splitlines() or [""])[0])
+            st = m.group(1) if m else "FAIL"
+            if (rc == 5 and st != "WARN") or (rc == 1 and st != "FAIL") or (rc == 0 and st != "OK") or rc not in (0, 1, 5):
+                st = "FAIL"
+            if st == "FAIL":
+                news = [l for l in out.splitlines() if l.startswith("NEW ")]
+                return st, ((m.group(2) if m else first_error(out)) + ("; " + news[0] if news else ""))[:300]
+            return st, ("" if st == "OK" else (m.group(2) if m else ""))[:300]
+        if ch.layer == "security":
+            # Version 4.4: the first line of factory-security is "security TOOL: OK|WARN|FAIL text".
+            m = re.match(r"^security \S+: (OK|WARN|FAIL) ?(.*)$", (out.splitlines() or [""])[0])
+            st = m.group(1) if m else ("OK" if rc == 0 else "FAIL")
+            if (rc == 5 and st != "WARN") or (rc == 1 and st != "FAIL") or (rc == 0 and st != "OK") or rc not in (0, 1, 5):
+                st = "FAIL"
+            detail = (m.group(2) if m else first_error(out))[:300]
+            return st, ("" if st == "OK" and detail.startswith("no finding") else detail)
+        if rc == 0:
+            return "OK", ""
+        if ch.layer == "contracts":
+            brc = break_approved(ch.name)
+            if brc:
+                return "OK", "break approved by " + brc
+        return "FAIL", first_error(re.sub(r"(?m)^\$ .*$", "", out)) or ("exit %d" % rc)
+    cmd, use_shell = ch.argv, ch.shell
+    try:
+        p = subprocess.run(cmd, shell=use_shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=TIMEOUT)
+        out, rc = p.stdout, p.returncode
+    except subprocess.TimeoutExpired:
+        out, rc = "timeout after %d s" % TIMEOUT, 124
+    except OSError as e:
+        out, rc = str(e), 127
+    with factory_lock.safe_open_write(os.path.join(logdir, ch.name + ".log"), "w", root=factory_lock.write_root(logdir)) as f:
+        f.write(out)
+    if rc == 0 and ch.empty_ok and out.strip():
+        return "FAIL", "files need formatting: " + out.strip().splitlines()[0][:120]
+    if rc == 0:
+        return "OK", ""
+    miss = re.search(r"(?m)^ui: MISSING (.*)$", out) if rc == 3 else None
+    if miss:
+        # Version 4.3: Bombadil is not set up. The text has the install command; nothing installs.
+        if "bombadil" in req or ch.name in req:
+            return "FAIL", "required tool " + miss.group(1)[:300]
+        return "WARN", miss.group(1)[:300] + " Skipped. (Add bombadil to .factory/required-tools.txt to make it required.)"
+    ask = re.search(r"(?m)^ui: ASK USER (.*)$", out) if rc == 4 else None
+    if ask:
+        # Version 4.3: browser: session, and the user must start or authenticate the factory Chrome.
+        if "bombadil" in req or ch.name in req:
+            return "FAIL", "ASK USER " + ask.group(1)[:300]
+        return "WARN", "ASK USER " + ask.group(1)[:300] + " The web UI properties did not run."
+    return "FAIL", first_error(out) or ("exit %d" % rc)
+
+
+# Version 4.5 (Dec 15, 2026, t240u): the check IDs that factory-gate uses too, so a check that passed on this
+# exact state in one helper is not run again by the other. Other checks use LAYER.NAME and the history kind.
+SHARED_IDS = {"ty": "py.ty", "mypy": "py.mypy", "pyright": "py.pyright", "ruff": "py.ruff.check", "ruff-format": "py.ruff.format",
+              "tsc": "js.types", "eslint": "js.lint", "clippy": "rust.clippy", "cargo-fmt": "rust.fmt",
+              "rule-properties": "props.fast"}
+SHARED_INFRA_SEC = {"hadolint": "security.hadolint", "kube-linter": "security.kube-linter", "trivy": "security.trivy"}
+STATE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-state")
+
+
+class Verify(object):
+    """The record of results (factory-state): saved state at the start, batched reuse, records at the end."""
+
+    def __init__(self):
+        self.fp = self.pend = None
+        self.prefetched = False
+        self.cache = {}
+        if os.environ.get("FACTORY_VERIFY", "1") == "0" or not os.path.exists(STATE) or not os.path.isdir(".factory"):
+            return
+        import tempfile
+        fd, self.fp = tempfile.mkstemp(prefix="factory-state.")
+        os.close(fd)
+        if subprocess.run([sys.executable, STATE, "save", self.fp], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode != 0:
+            os.unlink(self.fp)
+            self.fp = None
+            return
+        fd, self.pend = tempfile.mkstemp(prefix="factory-pend.")
+        os.close(fd)
+
+    @staticmethod
+    def ident(ch):
+        if ch.layer == "complexity" and ch.func:
+            return "complexity", "hist", "-"
+        if ch.layer == "security" and ch.name in SHARED_INFRA_SEC:
+            return SHARED_INFRA_SEC[ch.name], "hist", "-"
+        if ch.name in SHARED_IDS and not ch.shell and (isinstance(ch.argv, list) or ch.name == "rule-properties"):
+            if ch.name == "rule-properties" and read(".factory/property-seed").strip().startswith("random"):
+                return SHARED_IDS[ch.name], "tree", "seed=random"
+            return SHARED_IDS[ch.name], "tree", "-"
+        if ch.shell:
+            # A1: share Bombadil UI and infra security IDs with factory-gate when using the standard commands.
+            cmd = re.sub(r"\s+", " ", str(ch.argv).strip())
+            if re.match(r"^(?:\S+/)?factory-rules --ui$", cmd):
+                return "ui.fast", "tree", "-"
+            if re.match(r"^(?:\S+/)?factory-rules --ui --deep$", cmd):
+                return "ui.deep", "tree", "-"
+            msec = re.match(r"^(?:\S+/)?factory-security --scan (hadolint|kube-linter|trivy)$", cmd)
+            if msec:
+                return SHARED_INFRA_SEC[msec.group(1)], "hist", "-"
+            # A line of .factory/checks.txt: the command is part of the key.
+            return "checks.%s.%s" % (ch.layer, ch.name), "hist", "cmd=" + str(ch.argv)
+        return "checks.%s.%s" % (ch.layer, ch.name), "hist", "-"
+
+    def prefetch(self, checks):
+        """A2: check all candidates in one factory-state check-batch call (1 HMAC chain verify)."""
+        if not self.fp or not checks:
+            return
+        lines = []
+        for ch in checks:
+            cid, kind, params = self.ident(ch)
+            params = re.sub(r"\s+", " ", params or "-").strip() or "-"
+            lines.append("%s\t%s\t%s" % (cid, kind, params))
+        p = subprocess.run([sys.executable, STATE, "check-batch", "--fp-file", self.fp, "--json"],
+                           input="\n".join(lines) + "\n", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True)
+        if p.returncode == 0 and p.stdout.strip():
+            try:
+                self.cache = json.loads(p.stdout)
+                self.prefetched = True
+            except ValueError:
+                self.cache = {}
+
+    def reuse(self, cid, kind, params):
+        if not self.fp:
+            return None
+        norm_p = re.sub(r"\s+", " ", params or "-").strip() or "-"
+        if self.prefetched:
+            hit = self.cache.get("%s\t%s\t%s" % (cid, kind, norm_p))
+            if not hit:
+                return None
+            if self.pend:
+                with factory_lock.safe_open_write(self.pend, "a", root=factory_lock.write_root(self.pend)) as f:
+                    f.write("\t".join([cid, kind, norm_p, "REUSE", "-", hit.get("log") or "-"]) + "\n")
+            return [hit["line"]] + list(hit.get("warns") or [])
+        argv = [sys.executable, STATE, "check", cid, "--kind", kind, "--fp-file", self.fp]
+        if params and params != "-":
+            argv += ["--param", params]
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           universal_newlines=True)
+        return p.stdout.splitlines() if p.returncode == 0 and p.stdout.strip() else None
+
+    def add(self, cid, kind, params, status, log, warn_lines):
+        if not self.pend:
+            return
+        wf = "-"
+        if warn_lines:
+            wf = self.pend + "." + re.sub(r"[^A-Za-z0-9_.-]", "_", cid)
+            with factory_lock.safe_open_write(wf, "w", root=factory_lock.write_root(wf)) as f:
+                f.write("".join("WARN: %s\n" % w for w in warn_lines))
+        with factory_lock.safe_open_write(self.pend, "a", root=factory_lock.write_root(self.pend)) as f:
+            f.write("\t".join([cid, kind, params or "-", status, wf, log if log and os.path.exists(log) else "-"]) + "\n")
+
+    def finish(self):
+        if not self.pend:
+            return
+        p = subprocess.run([sys.executable, STATE, "commit", self.fp, self.pend], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+        if p.stdout.strip():
+            sys.stdout.write(p.stdout)
+        for f in glob.glob(self.pend + "*") + [self.fp]:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+
+
+def checked(ch, req, logdir, ver):
+    """run_check with the record of results: reuse a PASS of this exact state, else run and record."""
+    cid, kind, params = ver.ident(ch)
+    got = ver.reuse(cid, kind, params)
+    if got:
+        head = re.sub(r" \([^()]*\)$", "", got[0])
+        wl = [re.sub(r"^WARN: ?", "", w) for w in got[1:] if w.startswith("WARN")]
+        if wl:
+            return "WARN", "%s (%s)" % (wl[0][:300], head)
+        return "OK", head
+    st, detail = run_check(ch, req, logdir)
+    pre = {"contracts": "contracts-", "security": "security-"}.get(ch.layer, "") if ch.func else ""
+    log = os.path.join(logdir, pre + ch.name + ".log")
+    if st == "FAIL":
+        ver.add(cid, kind, params, "FAIL", log, [])
+    elif st == "OK":
+        ver.add(cid, kind, params, "PASS", log, [])
+    else:
+        # A WARN: the line is kept, and a missing tool or a blocked network is never reused (factory-state).
+        ver.add(cid, kind, params, "PASS", log, ["%s %s: %s" % (ch.layer, ch.name, detail)])
+    return st, detail
+
+
+def load_verifier_rules():
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-verifier-commit")
+    loader = importlib.machinery.SourceFileLoader("factory_verifier_commit_rules", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
+
+
+def pending_size_changes(rules):
+    """Count staged, unstaged, and untracked changes once per path."""
+    root = os.getcwd()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+    def run(args):
+        p = factory_git.run_git(["--no-replace-objects"] + args, cwd=root, base_env=env, text=False, stderr=subprocess.DEVNULL)
+        if p.returncode:
+            raise RuntimeError("git %s failed" % args[0])
+        return p.stdout
+
+    counts = {}
+    for extra in ([], ["--cached"]):
+        raw = run(["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--ignore-submodules=none"] + extra + ["HEAD", "--", ".", ":!.factory"])
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            parts = entry.split(b"\t", 2)
+            if len(parts) != 3:
+                raise RuntimeError("unexpected git diff output")
+            path = os.fsdecode(parts[2])
+            count = 0 if parts[0] == b"-" else int(parts[0]) + int(parts[1])
+            counts[path] = max(counts.get(path, 0), count)
+
+    raw = run(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":!.factory"])
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        path = os.fsdecode(entry)
+        full = os.path.join(root, path)
+        if os.path.islink(full):
+            counts[path] = 1
+        elif os.path.isfile(full):
+            with open(full, "rb") as f:
+                data = f.read()
+            if b"\0" in data[:8000]:
+                counts[path] = 0
+            else:
+                counts[path] = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        else:
+            counts[path] = 0
+    return counts
+
+
+SIZE_LIMIT = 250
+
+
+def task_size_check():
+    """Final check NF-12: the real changed lines of the task under work, after the build. The task, its start commit
+    and the user's allowance come from the trusted request file in the home (through the pointer in the git common
+    folder; a worktree file is not trusted). Only validated verifier commits (acceptance tests) are not counted. Above
+    SIZE_LIMIT lines: FAIL (the verifier gives CHANGES and the orchestrator splits the task), or WARN when the user
+    allowed it (factory-run --allow-size REQ TASK). Returns (status, detail) or (None, None) outside a request."""
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if not br.startswith("factory/"):
+        return None, None
+    req = br[len("factory/"):]
+    _, cdir = git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    ptr = os.path.join(cdir, "factory-homes", req) if cdir else ""
+    home = read(ptr).strip().split("\n")[0] if ptr and os.path.isfile(ptr) else ""
+    rf = os.path.join(home, ".factory", "requests", req) if home else ""
+    if not rf or not os.path.isfile(rf):
+        return None, None
+    kv = {}
+    for l in read(rf).split("\n"):
+        if "=" in l and not l.startswith("#"):
+            k, v = l.split("=", 1)
+            kv.setdefault(k, v)
+    lock = read(os.path.join(home, ".factory", "locks", req)).split()
+    task = lock[0] if lock else ""
+    if not task:
+        return None, None
+    start = kv.get("taskstart_" + task, "")
+    if not start:
+        return None, None
+    rules = None
+    verifier = set()
+    try:
+        rules = load_verifier_rules()
+        verifier = set(rules.validated_verifier_commits(os.getcwd(), start, "HEAD", [home]))
+    except (OSError, RuntimeError, ValueError, ImportError, SystemExit):
+        verifier = set()
+    rc, out = git(["log", "--no-merges", "--numstat", "--format=@%H", "%s..HEAD" % start, "--", ".", ":!.factory"])
+    if rc != 0:
+        return "WARN", "task size: git log %s..HEAD failed" % start[:12]
+    n, cur = 0, ""
+    for l in out.split("\n"):
+        if l.startswith("@"):
+            cur = l[1:]
+            continue
+        f = l.split("\t")
+        if len(f) >= 3 and f[0] != "-" and cur not in verifier:
+            n += int(f[0]) + int(f[1])
+    try:
+        pending = pending_size_changes(rules)
+    except (OSError, RuntimeError, ValueError):
+        return "WARN", "task size: git diff HEAD failed"
+    if pending:
+        active = len(lock) > 1 and lock[1] in ("verify", "repro", "load") and bool(kv.get("runstart"))
+        exempt_pending = False
+        if active and rules is not None:
+            try:
+                exempt_pending = set(pending) <= rules.valid_test_paths(os.getcwd(), pending, [home])
+            except (OSError, RuntimeError, ValueError, SystemExit):
+                exempt_pending = False
+        if not exempt_pending:
+            n += sum(pending.values())
+    if n <= SIZE_LIMIT:
+        return "OK", "task size: %s has %d changed lines (limit %d)" % (task, n, SIZE_LIMIT)
+    if kv.get("sizeok_" + task) == "1":
+        return "WARN", "task size: %s has %d changed lines, above %d; the user allowed it (factory-run --allow-size)" % (task, n, SIZE_LIMIT)
+    return "FAIL", ("task size: %s has %d changed lines, above the limit of %d. The verifier gives CHANGES, and the "
+                    "orchestrator splits the task (factory-run --measure, then --split). Only the user allows a larger task: "
+                    "factory-run --allow-size %s %s in their own terminal." % (task, n, SIZE_LIMIT, req, task))
+
+
+def main(argv):
+    for a in argv:
+        if a not in ("--list", "--json", "-h", "--help", "--contracts-scan", "--fresh", "--approve-checks"):
+            sys.stderr.write("factory-checks: unknown option %s\n" % a)
+            return 2
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    rc, top = git(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        sys.stderr.write("factory-checks: not in a git work tree.\n")
+        return 2
+    os.chdir(top)
+    _, sha = git(["rev-parse", "HEAD"])
+    if "--approve-checks" in argv:
+        return approve_checks_txt()
+    if "--contracts-scan" in argv:
+        for t, pth in contract_scan(fresh="--fresh" in argv):
+            print("%s\t%s" % (t, pth))
+        return 0
+    checks, info = plan()
+    if "--list" in argv:
+        for ch in checks:
+            cmd = ch.argv if isinstance(ch.argv, str) else " ".join(ch.argv or ["?"])
+            print("PLAN %s %s: %s" % (ch.layer, ch.name, "(built in)" if ch.func else cmd))
+        for i in info:
+            print("INFO " + i)
+        return 0
+    logdir = os.path.join(".factory", "checks")
+    os.makedirs(logdir, exist_ok=True)
+    req = required_tools()
+    lines, results = [], []
+    fails = warns = ran = 0
+    ver = Verify()
+    ver.prefetch(checks)
+    for ch in checks:
+        st, detail = checked(ch, req, logdir, ver)
+        ran += st != "WARN"
+        fails += st == "FAIL"
+        warns += st == "WARN"
+        results.append({"layer": ch.layer, "name": ch.name, "status": st, "detail": detail})
+        lines.append("%s %s %s%s" % (st, ch.layer, ch.name, (": " + detail) if detail else ""))
+    st, detail, tinfo = todo_check(logdir)
+    if st:
+        ran += 1
+        fails += st == "FAIL"
+        results.append({"layer": "todo", "name": "todo", "status": st, "detail": detail})
+        lines.append("%s todo%s" % (st, (" " + detail) if detail else ""))
+    if tinfo:
+        lines.append(tinfo)
+    st, detail = task_size_check()
+    if st:
+        ran += 1
+        fails += st == "FAIL"
+        warns += st == "WARN"
+        results.append({"layer": "size", "name": "task-size", "status": st, "detail": detail})
+        lines.append("%s size %s" % (st, detail))
+    used = set(c.layer for c in checks)
+    none = [l for l in LAYERS[:5] if l not in used]
+    if none:
+        lines.append("NONE %s: no tool configured in this repo" % ", ".join(none))
+    for i in info:
+        lines.append("INFO " + i)
+    _, dirty = git(["status", "--porcelain", "--untracked-files=no"])
+    names = ["last"] if dirty else [sha or "nosha", "last"]
+    if dirty:
+        lines.append("INFO uncommitted changes: no record for %s (factory-review needs a clean tip)" % sha[:12])
+    verdict = "FAIL" if fails else "OK"
+    summary = "checks: %s on %s (%d run, %d failed, %d warnings)" % (verdict, sha[:12], ran, fails, warns)
+    lines.append(summary)
+    text = "\n".join(lines) + "\n"
+    for name in names:
+        with factory_lock.safe_open_write(os.path.join(logdir, name + ".txt"), "w", root=os.getcwd()) as f:
+            f.write(text)
+    # Version 4.5: the record of the whole run (an APPROVE needs gate.fast or gate.full and checks.all on the approved
+    # head; the final gate of the request needs gate.full and checks.all on HEAD).
+    if ver.pend:
+        ver.add("checks.all", "hist", "-", "FAIL" if fails else "PASS", os.path.join(logdir, "last.txt"), [])
+        ver.finish()
+    if "--json" in argv:
+        print(json.dumps({"verdict": verdict, "sha": sha, "checks": results, "none": none,
+                          "info": info, "fail": fails, "warn": warns}, sort_keys=True))
+    else:
+        sys.stdout.write(text)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

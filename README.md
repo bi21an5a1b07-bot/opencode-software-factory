@@ -1,121 +1,162 @@
-# OpenCode Software Factory
+<p align="center">
+  <img src="docs/assets/hero-banner.jpg" alt="Software Factory 4.7 architecture banner showing isolated worktrees, multi-agent workflow stages, and deterministic quality and security gates" width="840">
+</p>
 
-A setup kit for a "software factory" on top of [OpenCode](https://opencode.ai). The
-factory is a set of OpenCode agents, commands, skills, and scripts. It splits one
-change request into small tasks. A planner, a builder, a verifier, and reviewers each do
-one part. A gate checks each task. A human approves each step that matters.
+# Software Factory
 
-Version: 3.7 (Dec 6, 2026). This version is for a fresh install only.
+A deterministic multi-agent software engineering workflow for OpenCode and Pi, with isolated Git worktrees, language-aware quality gates, and security scanners.
 
-## What is in this repository
+![Version 4.7](https://img.shields.io/badge/version-4.7-blue)
+![License MIT](https://img.shields.io/badge/license-MIT-green)
+![Runtimes](https://img.shields.io/badge/runtimes-OpenCode%202.3.2%2B%20%7C%20Pi-orange)
+![Python 3.14+](https://img.shields.io/badge/python-3.14%2B-yellow)
 
-| Path | Content |
-|---|---|
-| `factory-setup.md` | The setup file. It is one file, and it has the full procedure and all kit files. Give it to the OpenCode `build` agent. |
-| `install.md` | A short install walkthrough: prerequisites, steps, model table, update, uninstall. |
-| `template.md`, `parts/`, `src/`, `gen.py`, `build.py`, `models36/` | The source. `build.py` makes `factory-setup.md` and the kit from these files. |
-| `tests/` | The tests (Python and bash). |
-| `docs/` | The research record for the model choice (an example, from Dec 2026). |
-| `LICENSE`, `THIRD_PARTY_NOTICES.md` | The MIT license, and the credits and license texts of other authors. |
+The version 3.7 layout stays available at the annotated tag `v3.7.0`.
 
-## Requirements
+## 1. Project Description
 
-- OpenCode 2.3.2 or later.
-- Python 3.9 or later (standard library only).
-- git, jq, bash (the scripts are written for macOS bash 3.2 and BSD tools).
-- Worktrunk (`wt`) 0.83.0 or later. The factory makes every worktree with it.
-- Ghostty 1.4.0 or later (for the terminal file).
-- `glab` for a GitLab remote, or `gh` for a GitHub remote. You log in yourself. The
-  factory stores no token.
-- A list of the models that your OpenCode can reach (see the allow-list step).
+Software Factory is a workflow kit for OpenCode and Pi. It runs a structured engineering pipeline: plan, build, verify, review, and ship. The pipeline uses isolated Git worktrees, strict least-privilege agent permissions, and deterministic Python 3.14+ and shell gates.
 
-## Quick start (fresh install)
+Why Software Factory:
 
-1. Download `factory-setup.md` from this repository.
-2. Start OpenCode in a neutral folder (not in a work project). Use the `build` agent.
-3. Tell the agent: "Do Part 0 of `<path to factory-setup.md>`".
-4. The agent asks you three questions: the path of the file, your model list, and your
-   project folders ("None" is a valid answer).
-5. The agent runs `factory_setup.py` as a dry run. It changes nothing. Read the output.
-   Lines start with `INFO`, `PLAN`, `HAND`, `WARN`, `SKIP`, or `FAIL`.
-6. If the dry run is correct, say yes. The script then backs up each file that it
-   changes, writes the kit to `~/factory-kit`, links it into OpenCode, turns the factory
-   on in each project folder, and runs the checks.
-7. Do the steps of the `HAND` lines: put the kit `bin` folder on your PATH, add the
-   Worktrunk hook and the Ghostty file, quit all OpenCode windows, and run
-   `opencode service restart`. The script does not edit these files.
-8. In a project worktree, start OpenCode. The default agent is `factory-orchestrator`.
-   Run `/factory-status` to check.
+- Strict role separation between the orchestrator, planner, builder, verifier, reviewer, and retro agents.
+- Deterministic Python offload for gates and records (`factory-gate`, `factory-checks`, `factory-security`, `factory-workflows`).
+- Per-language context filtering across 9 stacks.
+- Worktrunk (`wt`) worktree isolation. The factory denies `git worktree`.
+- Protected-path enforcement for CI pipelines, business rules, and factory state.
 
-The script never commits, resets, pushes, fetches, or deletes. In a project it adds only
-files that git ignores (`.git/info/exclude`), plus local git settings.
+## 2. Install Process
 
-`install.md` has more detail. When `install.md` and `factory-setup.md` differ,
-`factory-setup.md` is right.
+### Prerequisites
 
-## The model allow-list step
+- OpenCode 2.3.2 or newer, or Pi
+- Python 3.14 or newer
+- Git, `jq`, and Worktrunk (`wt`)
+- `gh` or `glab` for shipping
 
-The kit does not name a gateway or a provider. Its files have the placeholder
-`PROVIDER/<model name>`. You give the models that you accept, and the script fills in
-the placeholders.
+The installer never installs external tools. If a tool is missing, it prints the install command for you to run.
 
-1. Run `opencode models`.
-2. Write the IDs that you accept into a text file. Use one full `provider/model` ID on
-   each line, exactly as `opencode models` prints it. Do not leave a blank line between
-   two IDs.
-3. Dry run: `python3 ~/factory-kit/bin/factory_models.py allow --file <your file>`.
-   It prints one line for each agent with its main model and its fallback model.
-4. When the table is correct: run the same command with `--apply`. The result is saved
-   in the kit. Nothing goes in your global OpenCode config.
+### Fresh install
 
-The script picks models only from your list. It uses the family rules (the verifier
-and reviewers should come from another model family than the builders). If a preferred
-model is missing, it takes the closest known model by tier. It never picks a deprecated
-model or a model that it does not know. If nothing fits, it prints an `ASK` line and the
-`--set factory-<agent>=<ID>` command to use. Run the step again when your list changes.
+1. Clone this repository to a folder of your choice, for example `~/factory-kit`.
+2. Preview the install, then apply it:
 
-The model names and prices in `docs/` and in the cost table of `install.md` are
-examples from one gateway list in Dec 2026. Check your own list and prices.
-
-## Build and test
-
-Run these commands from the repository root.
-
-```sh
-python3 build.py              # writes factory-setup.md and the kit in .kitout/
-python3 tests/models37.py
-python3 tests/review35.py
-python3 tests/pstack35.py
-python3 tests/install35.py
-bash tests/review35.sh
-bash tests/pstack35.sh
-bash tests/install37.sh
-bash tests/setup33.sh && bash tests/ship34.sh
+```bash
+./install --dry-run
+./install
 ```
 
-- Set `KIT_OUT` to use another output folder than `.kitout/`.
-- The bash tests need Worktrunk. If `wt` is not on your PATH, set `WORKTRUNK_DIR` to the
-  folder that holds the `wt` binary.
-- `PSTACK_DIR` (optional) is a local copy of the pstack sources. `pstack35.py` then
-  also checks that no text is copied from them.
-- The tests use scratch folders in `/tmp` and stub programs for `opencode`, `glab`,
-  `gh`, and `ssh`.
-- `factory-setup.md` is generated. Change the source files, run `build.py`, and commit
-  both.
+See `docs/install.md` for the install options, including `--dry-run` and `--yes`.
 
-## What is not verified
+### Initialize a target repository
 
-- macOS: the scripts are tested on Linux only. The macOS bash 3.2 and BSD tools, and
-  the macOS system `python3`, are not tested. The Python scripts are parsed with the
-  Python 3.9 grammar.
-- A live OpenCode run: the tests use a stub `opencode models` and a stub `wt`. A full
-  run of the agents in OpenCode is not tested.
-- A real model gateway: no real gateway was used. The prices, token counts, and cost
-  numbers are estimates and not from a real bill.
-- The vendor facts about model deprecation in `docs/` come from the research record and
-  can be out of date.
+From the `main` or `master` worktree of a target Git repository, run zero-parameter `factory-init`:
+
+```bash
+factory-init
+```
+
+Then start OpenCode or Pi in that worktree and run `/factory-status`.
+
+### Uninstall
+
+```bash
+factory-uninstall --dry-run
+factory-uninstall
+```
+
+## 3. How to Use the Factory
+
+### Standard pipeline
+
+1. `/factory <request>`: plan the request into a spec and numbered tasks with acceptance criteria.
+2. `/factory-build <request> <task>`: implement the task in an isolated worktree with `factory-builder`, or `factory-builder-strong` for escalation.
+3. `/factory-verify <request> <task>`: run `factory-verifier` with `factory-gate full` and record `APPROVE` or `CHANGES`.
+4. `/factory-review <request>`: run the read-only review specialists against the request diff.
+5. Ship: `factory-orchestrator` runs `factory-ship <request>` only after your explicit approval. There is no `/factory-ship` slash command.
+
+### Standalone build and verify commands
+
+- `/factory-build-standalone`: run `factory-builder` on a prompt or plan with `factory-gate fast`.
+- `/factory-build-strong-standalone`: run `factory-builder-strong` standalone.
+- `/factory-verify-standalone`: run `factory-verifier` standalone with `factory-gate full`.
+
+### User-confirmed protected change flows (BRC and CIC)
+
+Agents cannot edit business rules or CI pipeline files directly.
+
+- Business rule change (`BRC-n`): approve with `factory-approve --brc`, then apply with `factory-run --apply-brc <request> BRC-n`.
+- CI pipeline change (`CIC-n`): approve with `factory-approve --cic`, then apply with `factory-run --apply-cic <request> CIC-n`.
+
+### Architecture
+
+| Agent | Role | Boundary |
+| --- | --- | --- |
+| `factory-orchestrator` | Plans the request and dispatches stages | Coordinates. Ships only after user approval. |
+| `factory-planner` | Writes the spec and tasks | Does not implement code. |
+| `factory-builder` | Implements one task in a worktree | Runs `factory-gate fast`. |
+| `factory-builder-strong` | Handles escalation and merge resolution | Same write boundary as the builder. |
+| `factory-verifier` | Runs acceptance checks | Only this role runs `factory-gate full`. |
+| `factory-reviewer` and `review-rules`, `review-bugs`, `review-history`, `review-score` | Review the request diff | Read-only. |
+| `factory-retro` | Counts repeated failure patterns | Reads local factory records. |
+
+## 4. Project Features
+
+- 10 specialized OpenCode agents and slash commands for the standard pipeline, plus standalone build and verify commands.
+- Hardened least-privilege permissions, including trailing denies against shell chaining, redirection, and dangerous Git flags.
+- Per-language context filtering and best-practices skills for `python`, `java`, `js-ts`, `rust`, `go`, `web-ui`, `docker`, `helm`, and `k8s`.
+- Deterministic quality and security gates: `factory-gate`, `factory-checks`, `factory-integrity`, `factory-security`, and `factory-load`.
+- Worktrunk integration for isolated sibling worktrees, copy of gitignored vendored dependencies, and continued branches (`factory-continue`).
+- `factory-stash`: a worktree-scoped stash wrapper. Direct `git stash` is denied.
+
+### Supported languages and toolchains
+
+| Stack | Default checks |
+| --- | --- |
+| Python | Pyright by default, Ruff, pytest, Hypothesis, mutmut |
+| Java/Kotlin | Maven or Gradle, PMD, Checkstyle, Spotless, PITest, jqwik |
+| JS/TS | `tsc`, ESLint or Biome, Jest or Vitest, StrykerJS, fast-check |
+| Web UI | Playwright and `chrome-devtools-mcp` property checks |
+| Rust | clippy, rustfmt, nextest, cargo-mutants, cargo-deny |
+| Go | `go vet`, golangci-lint, staticcheck, `pgregory.net/rapid` |
+| Docker | Hadolint and Trivy config |
+| Helm | Helm lint and template checks |
+| Kubernetes | kubeconform, kube-linter, and Trivy |
+
+### Security and trust model
+
+- The kit stores no credentials and sends no telemetry.
+- `./install --dry-run` prints planned actions and changes nothing.
+- Protected-path hooks require user confirmation (`BRC-n` and `CIC-n`) before business rules or CI pipelines change.
+- Scanner output uses deterministic secret redaction.
+- Smart-gate selects checks from the changed files. It skips `static.hygiene` for `docs-only` and `static-assets` changes, and runs it for code, test, config, container, infrastructure, and dependency changes.
+- A repository can add a deterministic hygiene hook at `.factory/hygiene.py`. The gate runs it only after a terminal approval with `factory-gate --approve-hygiene`. Exit `0` is pass, exit `5` is warn, and any other exit or a timeout is fail.
+- The design uses agent permissions and isolated worktrees. It does not add a sandbox.
+
+## Documentation
+
+| Guide | Topic |
+| --- | --- |
+| [docs/install.md](docs/install.md) | Install and upgrade |
+| [docs/pi-runtime.md](docs/pi-runtime.md) | Pi runtime |
+| [docs/models.md](docs/models.md) | Model discovery and selection |
+| [docs/worktrunk.md](docs/worktrunk.md) | Worktrunk and project initialization |
+| [docs/lang-context-filter.md](docs/lang-context-filter.md) | Per-language context filtering |
+| [docs/ci-confirm.md](docs/ci-confirm.md) | CI pipeline change confirmation |
+| [docs/branch-continue.md](docs/branch-continue.md) | New request on an existing factory branch |
+| [docs/property-setup.md](docs/property-setup.md) | Guided property-testing setup |
+| [docs/standalone-agents.md](docs/standalone-agents.md) | Standalone build and verify agents |
+| [docs/path.md](docs/path.md) | PATH resolution |
+| [docs/git-stash.md](docs/git-stash.md) | Git stash on factory branches |
+| [docs/wt-copy-ignored.md](docs/wt-copy-ignored.md) | Copy gitignored vendored dependencies |
+| [docs/migration-from-4.5.md](docs/migration-from-4.5.md) | Migration from version 4.5 |
+
+The `tests/` directory contains the verification suites for this kit.
+
+## Attributions
+
+Software Factory includes or adapts work from Matt Pocock (`mattpocock/skills`) and Lauren Tan (`pstack`). It also credits ideas from Andrej Karpathy, the Claude Code `code-review` plugin, and OWASP, without copying their text. OpenCode, Pi, and Worktrunk are external runtimes and tools. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 
-MIT License. See `LICENSE`. Other authors' work and credits: `THIRD_PARTY_NOTICES.md`.
-The Matt Pocock skill files keep their own MIT notice.
+Licensed under the MIT License. See [LICENSE](LICENSE) for the full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and attributions.

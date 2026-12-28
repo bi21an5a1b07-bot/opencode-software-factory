@@ -1,0 +1,177 @@
+#!/bin/bash
+# hygiene:allow-no-errexit reverse verifier inspects multiple git diff and test statuses explicitly
+# ~/factory-kit/bin/factory-reverse [TASK_START]: the reverse test check (version 4.0).
+# The verifier runs it in the request worktree before its verdict. It proves that the new or
+# changed tests of the task fail without the change of the task (a test that passes anyway
+# is vacuous). It makes a short-lived Worktrunk worktree and branch factory-reverse/<REQ>-<TASK>
+# from the request branch (wt switch --create ... --no-hooks), puts the production files back
+# to TASK_START there, runs only those tests, and removes the worktree and its branch with
+# wt remove (also on an error, with a trap). The request worktree and branch never change.
+# It never commits, resets or pushes, and never runs git worktree.
+# Skip: a line "Reverse: skip (reason)" in the approved task file.
+# Scope (version 4.3): only the tests that TASK_START..HEAD adds or changes. TASK_START is the base
+# commit of the task (factory-run writes the approved head of the earlier task), so the tests of
+# earlier tasks are never checked again. factory-reverse --list prints the scope and the tests.
+# Output: one line, "OK reverse: ...", "FAIL reverse: ...", or "SKIP reverse: ...".
+# Exit: 0 OK or SKIP, 1 FAIL, 2 usage or setup error. Works with macOS bash 3.2.
+set -uo pipefail
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+git() { factory_git "$@"; }
+LIST=0; if [ "${1:-}" = --list ]; then LIST=1; shift; fi
+die() { echo "factory-reverse: $*" >&2; exit 2; }
+top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not in a git work tree."
+cd "$top" || exit 2
+[ -f .factory/REQUEST ] || die "run it in the request worktree (no .factory/REQUEST here)."
+[ "$LIST" = 1 ] || for t in wt jq git; do command -v "$t" >/dev/null || die "$t is not installed."; done
+BR=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+case "$BR" in factory/*) REQ=${BR#factory/} ;; *) die "this worktree is not on a factory/* branch." ;; esac
+TASK=$(cat .factory/TASK 2>/dev/null || true)
+[ -n "$TASK" ] || TASK=task
+case "$TASK" in *[!A-Za-z0-9_-]*) die "bad task ID $TASK" ;; esac
+START=${1:-$(cat .factory/TASK_START 2>/dev/null || true)}
+factory_git_validate_ref "$START" && git rev-parse --verify --quiet --end-of-options "$START^{commit}" >/dev/null || die "no valid task start ('$START')."
+TEST_RE='(^|/)(tests?|spec|__tests__|src/[A-Za-z]*[Tt]est)/|(Test|Tests|IT|Spec)\.(java|kt)$|_test\.[a-z]+$|\.(test|spec)\.[cm]?[jt]sx?$|(^|/)test_[^/]*\.py$'
+if [ "$LIST" = 1 ]; then
+  echo "scope: $(git rev-parse --short --end-of-options "$START")..$(git rev-parse --short HEAD) (the base commit of task $TASK to HEAD)"
+  git diff --name-status --no-renames --end-of-options "$START" HEAD | awk -F '\t' '$1 ~ /^[AM]/ {print $2}' | grep -E "$TEST_RE" | grep -vE '(^|/)conftest\.py$' | sed 's/^/test: /' || true
+  exit 0
+fi
+HOMEDIR=$(cat .factory/HOME 2>/dev/null || sed -n 's/^home=//p' .factory/REQUEST | head -n 1)
+[ -n "$HOMEDIR" ] && [ -d "$HOMEDIR" ] || die "no home folder (.factory/HOME)."
+if grep -qiE '^Reverse:[[:space:]]*skip' ".factory/approved/$TASK.md" 2>/dev/null; then
+  echo "SKIP reverse: $(grep -iE '^Reverse:[[:space:]]*skip' ".factory/approved/$TASK.md" | head -n 1 | sed 's/^[^:]*:[[:space:]]*//')"
+  exit 0
+fi
+[ -z "$(git status --porcelain --untracked-files=no)" ] || die "commit the changes first (the check uses the request branch at HEAD)."
+ch=$(git diff --name-status --no-renames --end-of-options "$START" HEAD)
+tests=$(printf '%s\n' "$ch" | awk -F '\t' '$1 ~ /^[AM]/ {print $2}' | grep -E "$TEST_RE" | grep -vE '(^|/)conftest\.py$' || true)
+prod=$(printf '%s\n' "$ch" | RE="$TEST_RE" awk -F '\t' 'BEGIN { re = ENVIRON["RE"] } NF >= 2 && $2 !~ re && $2 !~ /^\.factory\// && $2 !~ /(^|\/)conftest\.py$/ { print $1 "\t" $2 }')
+[ -n "$tests" ] || { echo "SKIP reverse: the task adds or changes no test"; exit 0; }
+[ -n "$prod" ] || { echo "SKIP reverse: the task changes only tests"; exit 0; }
+
+# A5: reuse a recorded PASS for this exact state and task start (FAIL is never cached).
+KIT_BIN=$(cd "$(dirname "$0")" && pwd)
+RSTF=''; RPEND=''
+if [ "${FACTORY_VERIFY:-1}" != 0 ] && [ -d "$top/.factory" ]; then
+  RSTF=$(mktemp "${TMPDIR:-/tmp}/factory-rev-state.XXXXXX")
+  if "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" save "$RSTF" >/dev/null 2>&1; then
+    if rl=$("$KIT_BIN/factory-python" "$KIT_BIN/factory-state" check reverse --kind hist --param "start=$START" --fp-file "$RSTF" 2>/dev/null); then
+      printf '%s\n' "$rl"
+      echo "OK reverse: reused PASS on $(git rev-parse --short HEAD)"
+      rm -f "$RSTF"
+      exit 0
+    fi
+  else
+    rm -f "$RSTF"; RSTF=''
+  fi
+fi
+
+RB="factory-reverse/$REQ-$TASK"
+wt_cleanup() { wt -C "$HOMEDIR" remove "$RB" --force --force-delete --foreground --no-hooks </dev/null >/dev/null 2>&1 || true; }
+cleanup() { wt_cleanup; [ -z "${RSTF:-}" ] || rm -f "$RSTF"; [ -z "${RPEND:-}" ] || rm -f "$RPEND"; }
+trap cleanup EXIT INT TERM
+wt_cleanup
+out=$(wt -C "$HOMEDIR" switch --create "$RB" --base "$BR" --no-cd --no-hooks --format json </dev/null 2>/dev/null) || die "wt switch --create $RB failed."
+P=$(printf '%s\n' "$out" | jq -r '.path // empty')
+[ -n "$P" ] && [ -d "$P" ] || die "no worktree path for $RB in the Worktrunk output."
+# Production files back to the task start: changed files from START, new files removed.
+while IFS="$(printf '\t')" read -r st f; do
+  [ -n "$f" ] || continue
+  case "$st" in
+    A*) rm -f "$P/$f" ;;
+    *) git -C "$P" restore -q --source="$START" --worktree -- "$f" 2>/dev/null || true ;;
+  esac
+done <<EOT
+$prod
+EOT
+LOG="$top/.factory/checks"; mkdir -p "$LOG"; LOG="$LOG/reverse.log"; : > "$LOG"
+runner() { # file -> exit code of the test run in $P
+  local f=$1 rc
+  case "$f" in
+    *.py) (cd "$P" && if [ -f uv.lock ] && command -v uv >/dev/null; then uv run --frozen python -m pytest -q -p no:cacheprovider "$f"; else python3 -m pytest -q -p no:cacheprovider "$f"; fi) >>"$LOG" 2>&1; rc=$? ;;
+    *.go) (cd "$P" && go test "./$(dirname "$f")") >>"$LOG" 2>&1; rc=$? ;;
+    *.rs) (cd "$P" && cargo test --quiet) >>"$LOG" 2>&1; rc=$? ;;
+    *.js|*.jsx|*.ts|*.tsx|*.mjs|*.cjs|*.mts|*.cts)
+      if grep -q '"vitest"' "$P/package.json" 2>/dev/null; then (cd "$P" && npx vitest run "$f") >>"$LOG" 2>&1; rc=$?
+      else (cd "$P" && npx jest "$f") >>"$LOG" 2>&1; rc=$?; fi ;;
+    *) rc=99 ;;
+  esac
+  return $rc
+}
+vac=''; n=0; comp=0; other=''; rs_ran=0; rs_rc=0
+for f in $tests; do
+  echo "== $f" >>"$LOG"
+  case "$f" in
+    *.rs)
+      # A5: run cargo test --quiet once per worktree for Rust (or target integration test binary with --test <stem>).
+      # Only a direct child tests/<stem>.rs (or <crate>/tests/<stem>.rs) or
+      # tests/<dir>/main.rs is a Cargo integration test target. A nested helper
+      # such as tests/common/mod.rs is not, so it runs the full cargo test suite.
+      stem=''
+      case "$f" in
+        tests/*) rest=${f#tests/} ;;
+        */tests/*) rest=${f#*/tests/} ;;
+        *) rest='' ;;
+      esac
+      case "$rest" in
+        '') ;;
+        */main.rs) d=${rest%/main.rs}; case "$d" in */*) ;; *) stem=$d ;; esac ;;
+        */*) ;;
+        *.rs) stem=${rest%.rs} ;;
+      esac
+      if [ -n "$stem" ]; then
+        (cd "$P" && cargo test --quiet --test "$stem") >>"$LOG" 2>&1; rc=$?
+      else
+          if [ "$rs_ran" = 0 ]; then
+            (cd "$P" && cargo test --quiet) >>"$LOG" 2>&1; rs_rc=$?; rs_ran=1
+          fi
+          rc=$rs_rc
+      fi ;;
+    *)
+      runner "$f"; rc=$? ;;
+  esac
+  case "$rc" in
+    0) vac="$vac $f" ;;
+    99) other="$other $f" ;;
+    *) n=$((n + 1)); if [ "$rc" = 2 ] || [ "$rc" = 4 ] || tail -n 30 "$LOG" | grep -qE 'ImportError|ModuleNotFoundError|cannot find|undefined:|error\[E[0-9]+\]|build failed|Cannot find module'; then comp=$((comp + 1)); fi ;;
+  esac
+done
+wt -C "$HOMEDIR" remove "$RB" --force --force-delete --foreground --no-hooks </dev/null >/dev/null 2>&1 || true
+if [ -n "$vac" ]; then
+  if [ -n "$RSTF" ]; then
+    RPEND=$(mktemp "${TMPDIR:-/tmp}/factory-rev-pend.XXXXXX")
+    printf 'reverse\thist\tstart=%s\tFAIL\t-\t%s\n' "$START" "$LOG" > "$RPEND"
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" commit "$RSTF" "$RPEND" >/dev/null 2>&1 || true
+  fi
+  echo "FAIL reverse:$vac passes without the change (vacuous) (log: .factory/checks/reverse.log)"
+  exit 1
+fi
+if [ "$n" = 0 ]; then echo "SKIP reverse: no runner for$other (Java and Kotlin: the verifier checks by reading)"; exit 0; fi
+if [ -n "$RSTF" ]; then
+  RPEND=$(mktemp "${TMPDIR:-/tmp}/factory-rev-pend.XXXXXX")
+  printf 'reverse\thist\tstart=%s\tPASS\t-\t%s\n' "$START" "$LOG" > "$RPEND"
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" commit "$RSTF" "$RPEND" >/dev/null 2>&1 || true
+fi
+if [ "$comp" -gt 0 ]; then echo "OK reverse (compile): $n new or changed test files fail without the change ($comp do not build without it)"
+else echo "OK reverse: $n new or changed test files fail without the change"; fi
+exit 0

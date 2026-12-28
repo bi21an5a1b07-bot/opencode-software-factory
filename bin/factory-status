@@ -1,0 +1,499 @@
+#!/bin/bash
+# hygiene:allow-no-errexit status dashboard accumulates per-worktree status without aborting
+# ~/factory-kit/bin/factory-status: read-only status of each request
+# worktree (branch factory/<REQ>) of this repo. The list comes from Worktrunk.
+# Usage: factory-status                  One tab-separated line per request worktree,
+#                                        with a header line.
+#        factory-status --handoff REQ    Print the handoff files that the builder and
+#                                        verifier wrote back in that worktree.
+#        factory-status --summary        Is this a factory repo? Print the repo, the main
+#                                        checkout, the default branch, what this folder
+#                                        is (home or request worktree), the configured
+#                                        model of each factory agent, then the table.
+#                                        Exit 1 when the factory is not on here. It ends the
+#                                        agent lines with one "models:" line (the local check).
+#        factory-status --models         Check the models of the factory agents (version 3.7):
+#                                        it runs bin/factory_models.py check. A placeholder
+#                                        that is not replaced, a model that "opencode models"
+#                                        does not list, and the families: the verifier must be
+#                                        another family than the builder (FAIL; WARN for the
+#                                        strong builder). Exit 1 on a FAIL line, else 0. The
+#                                        families are provider-agnostic in factory_models.py.
+#                                        The output of "opencode debug agents" is not read.
+#        factory-status --runs [REQ]     Version 4.3 (task size): read .factory/runs.md: for each task the changed lines, files,
+#                                        first verifier verdict, reworks and orchestrator turns; the first-pass APPROVE rate;
+#                                        the tasks that the split on failure rule covers. Older tables are read as is.
+#        factory-status --doctor         Check saved PATH, OpenCode plugin link, repo plugins,
+#                                        and required/optional factory tools (factory-path --check).
+#        factory-status --verify [REQ]   Version 4.5: the record of check results of each request (or of REQ): for
+#                                        each task and check, the fresh runs, the FAIL results, the reused PASS
+#                                        results and the code states. An INFO line names a gate full that ran on
+#                                        more than one state of one task.
+# It never changes a file, a branch, a note or a worktree. One exception (version 4.5): the later-work sync writes .factory/later.db (a copy of the issues and findings).
+set -u
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+if [ "${1:-}" = --doctor ]; then
+  KB="$_script_dir"
+  exec "$KB/factory-python" "$KB/factory-path" --check
+fi
+top=$(git rev-parse --show-toplevel 2>/dev/null || true)
+m=$(git config --get factory.main 2>/dev/null || true)
+if [ -z "$top" ] || [ -z "$m" ]; then
+  if [ "${1:-}" = --status-form ]; then
+    echo "- Active agent: factory-orchestrator (this command always runs on it)"
+    echo "- Configured model: unknown"
+    echo "- Repo: ${top:-$PWD}"
+    echo "- This folder: not a factory repo"
+    echo "- Factory: NOT A FACTORY REPO. Open OpenCode in a worktree of a factory repo, or run /factory-init in the main or master worktree."
+    echo "- Requests: none"
+    exit 1
+  fi
+  echo "factory: NOT A FACTORY REPO (${top:-$PWD}). Open OpenCode in a worktree of a factory repo, or run /factory-init in the main or master worktree."
+  exit 1
+fi
+for t in jq wt; do command -v "$t" >/dev/null || { echo "factory-status: $t is not installed." >&2; exit 1; }; done
+# Version 4.0: the short-lived worktrees of factory-reverse (factory-reverse/*) are not shown.
+items() { wt -C "$top" list --format=json </dev/null | jq -r '.items[] | select(.branch != null and .worktree.path != null) | select(.branch | startswith("factory-reverse/") | not) | [.branch, .worktree.path] | @tsv'; }
+if [ "${1:-}" = --verify ]; then
+  KB="$_script_dir"; n=0
+  while IFS="$(printf '\t')" read -r b p; do
+    case "$b" in factory/*) ;; *) continue ;; esac
+    [ -z "${2:-}" ] || [ "$b" = "factory/$2" ] || continue
+    n=$((n + 1)); echo "== ${b#factory/} ($p)"
+    (cd "$p" && "$KB/factory-python" "$KB/factory-state" report) || true
+  done <<EOF
+$(items)
+EOF
+  [ "$n" -gt 0 ] || echo "factory-status: no request worktree${2:+ for $2}."
+  exit 0
+fi
+
+# --- model check ---------------------------------------------------------------------
+KIT_DIR=$(cd "$_script_dir/.." && pwd -P)
+# models_check ONLINE(0|1): prints FAIL, WARN and OK lines; sets MC_FAIL to 1 when a FAIL
+# line was printed. Version 3.7: the check is in bin/factory_models.py (Python 3.14 or newer since 4.5; 3.9 or
+# later, standard library only); this script is the thin wrapper. The families, the
+# sources of each model and the line texts are in that file.
+models_check() {
+  local py="$KIT_DIR/bin/factory_models.py"
+  MC_FAIL=0
+  if ! "$KIT_DIR/bin/factory-python" -c 'import sys' >/dev/null 2>&1 || [ ! -f "$py" ]; then
+    echo "models: WARN not verified: Python 3.14 or newer or $py is missing, so the models are not checked."
+    return 0
+  fi
+  if [ "$1" = 1 ]; then "$KIT_DIR/bin/factory-python" "$py" check || MC_FAIL=1
+  else "$KIT_DIR/bin/factory-python" "$py" check --offline || MC_FAIL=1; fi
+  return 0
+}
+
+if [ "${1:-}" = --models ]; then
+  models_check 1
+  [ "$MC_FAIL" -eq 0 ] || exit 1
+  exit 0
+fi
+
+if [ "${1:-}" = --summary ]; then
+  b=$(git config --get factory.defaultBranch 2>/dev/null || echo '?')
+  echo "factory: on"
+  echo "repo: $top"
+  echo "main checkout: $m   default branch: $b"
+  if [ -f "$top/.factory/REQUEST" ]; then
+    echo "this folder: request worktree $(sed -n 's/^request=//p' "$top/.factory/REQUEST") (base $(sed -n 's/^base=//p' "$top/.factory/REQUEST"), merge request target $(cat "$top/.factory/BASE" 2>/dev/null))"
+  else
+    _rt_file="${XDG_CONFIG_HOME:-$HOME/.config}/factory/runtime.json"
+  if [ -r "$_rt_file" ]; then
+    _rt_info=$("$KIT/bin/factory-python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("runtimes=" + ",".join(d.get("runtimes",[])) + " default=" + str(d.get("default","")))' "$_rt_file" 2>/dev/null || true)
+    [ -n "$_rt_info" ] && echo "runtime: $_rt_info"
+  fi
+  echo "this folder: home on branch $(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo 'DETACHED') (a new request starts from this branch)"
+  fi
+  ad="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/agents"
+  for a in orchestrator planner builder builder-strong verifier reviewer review-rules review-bugs review-history review-score; do
+    f="$ad/factory-$a.md"
+    if [ -f "$f" ]; then
+      mod=$(sed -n '2,/^---$/s/^model:[[:space:]]*//p' "$f" | tr -d '"' | head -n 1)
+      case "$a" in
+        review-*) echo "agent factory-$a: configured model ${mod:-none (uses the model of the session)}" ;;
+        *) echo "agent factory-$a: configured model ${mod:-?}" ;;
+      esac
+    else
+      echo "agent factory-$a: NOT INSTALLED ($f). Run factory-install."
+    fi
+  done
+  models_check 0
+  # Version 4.5 (Dec 15, 2026, t229u and t231u): the later-work list. It copies the issues and the findings, then prints the
+  # ignored security findings first (the suggestion to resolve each one), then the other open items (10 in all).
+  (cd "$top" && "$KIT_DIR/bin/factory-python" "$KIT_DIR/bin/factory-later" start 2>/dev/null </dev/null) || true
+  shift
+fi
+
+if [ "${1:-}" = --summary-data ]; then
+  r=${2:-}
+  case "$r" in ''|*[!a-z0-9-]*) echo "factory-status: bad request name" >&2; exit 2 ;; esac
+  p=$(items | awk -F '\t' -v b="factory/$r" '$1 == b { print $2; exit }')
+  [ -n "$p" ] && [ -d "$p" ] || { echo "factory-status: no worktree for factory/$r" >&2; exit 1; }
+  "$KIT_DIR/bin/factory-python" - "$top" "$p" "$r" "$KIT_DIR/bin" <<'PYEOF'
+import glob, os, re, subprocess, sys
+
+home, wt, req, kit_bin = sys.argv[1:5]
+
+def run(argv, cwd=None):
+    p = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True)
+    return p.returncode, p.stdout, p.stderr
+
+def rd(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+reqfile = os.path.join(home, ".factory", "requests", req)
+kv = {}
+for line in rd(reqfile).splitlines():
+    if "=" in line and not line.startswith("#"):
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+
+_, head_full, _ = run(["git", "rev-parse", "HEAD"], cwd=wt)
+head_full = head_full.strip()
+head_short = head_full[:12]
+target = kv.get("target") or kv.get("base") or rd(os.path.join(wt, ".factory", "BASE")).strip() or "?"
+upstream = kv.get("upstream") or target
+base_sha = kv.get("base_sha") or ""
+_, mb, _ = run(["git", "merge-base", upstream, "HEAD"], cwd=wt)
+mb = mb.strip() or base_sha
+
+# Final gate status
+f_rc, f_out, _ = run([os.path.join(kit_bin, "factory-python"), os.path.join(kit_bin, "factory-state"), "proof", "--final", "HEAD"], cwd=wt)
+final_status = "PASS" if f_rc == 0 else ("WARN" if f_rc == 3 else "OPEN")
+
+# Tasks & verdicts from notes
+deferred = [x for x in (kv.get("deferred_tasks") or "").split(",") if x]
+spec = kv.get("spec") or ""
+approvals = {}
+_, nl, _ = run(["git", "notes", "--ref=factory", "list"], cwd=wt)
+if nl.strip():
+    rev_range = ["HEAD", "^" + base_sha] if base_sha else ["--max-count=500", "HEAD"]
+    _, revs, _ = run(["git", "rev-list"] + rev_range, cwd=wt)
+    note_map = {}
+    for l in nl.splitlines():
+        parts = l.split()
+        if len(parts) == 2:
+            note_map[parts[1]] = parts[0]
+    for c in revs.splitlines():
+        if c not in note_map:
+            continue
+        _, ntxt, _ = run(["git", "cat-file", "-p", note_map[c]], cwd=wt)
+        if not re.search(r"(?m)^Verdict:\s*APPROVE", ntxt):
+            continue
+        mt = re.search(r"Task:\s*([A-Za-z0-9_-]+)", ntxt)
+        if not mt:
+            continue
+        tk = mt.group(1)
+        if re.match(r"^T-.*-[0-9]+$", tk) and not tk.startswith("T-%s-" % req):
+            continue
+        approvals.setdefault(tk, c[:12])
+
+# Collect approved task files
+approved_dir = os.path.join(home, ".factory", "approved")
+tasks = []
+if os.path.isdir(approved_dir):
+    for fn in sorted(os.listdir(approved_dir)):
+        if not fn.endswith(".md") or fn.startswith("BRC-"):
+            continue
+        tid = fn[:-3]
+        txt = rd(os.path.join(approved_dir, fn))
+        if spec:
+            ms = re.search(r"(?m)^Spec:\s*(\S+)", txt)
+            if not ms or ms.group(1) != spec:
+                continue
+        elif not tid.startswith("T-%s-" % req):
+            continue
+        tasks.append((tid, txt))
+
+# Diff stat
+diff_stat = ""
+if mb:
+    _, ds, _ = run(["git", "diff", "--stat", "%s..HEAD" % mb], cwd=wt)
+    diff_stat = ds.strip()
+
+# Collect Not verified, Assumptions, Blast Radius
+not_verified = []
+assumptions = []
+blast = []
+for src_path in [
+    os.path.join(wt, ".factory", "handoff", "from-verifier.md"),
+    os.path.join(wt, ".factory", "handoff", "from-builder.md"),
+    os.path.join(home, ".factory", "runs", "%s.md" % req),
+]:
+    for line in rd(src_path).splitlines():
+        s = line.strip()
+        if re.match(r"(?i)^[-*]?\s*Not verified:", s):
+            if s not in not_verified:
+                not_verified.append(s)
+        elif re.match(r"(?i)^[-*]?\s*Assumptions?:", s):
+            if s not in assumptions:
+                assumptions.append(s)
+
+for tid, txt in tasks:
+    for line in txt.splitlines():
+        s = line.strip()
+        if re.match(r"(?i)^[-*]?\s*(Blast|Blast Radius|Merge danger):", s):
+            entry = "%s: %s" % (tid, s)
+            if entry not in blast:
+                blast.append(entry)
+
+# Review kept & HIGH DROPPED findings
+rdir = os.path.join(home, ".factory", "review")
+kept_files = sorted(glob.glob(os.path.join(rdir, "%s-kept-*.md" % req)))
+dropped_files = sorted(glob.glob(os.path.join(rdir, "%s-dropped-*.md" % req)))
+kept_items = []
+high_dropped = []
+if kept_files:
+    for line in rd(kept_files[-1]).splitlines():
+        if line.startswith("- "):
+            kept_items.append(line.strip())
+for df in dropped_files:
+    blocks = rd(df).split("\n- ")
+    for blk in blocks[1:]:
+        if "HIGH: yes" in blk:
+            hdr = blk.splitlines()[0].strip()
+            sc = ""
+            for bl in blk.splitlines()[1:]:
+                if bl.strip().startswith("Scorer:"):
+                    sc = bl.strip()
+                    break
+            high_dropped.append("%s | %s (%s)" % (hdr, sc, os.path.basename(df)))
+
+# Rework / escalate counts
+reworks = sum(int(v) for k, v in kv.items() if k.startswith("rework_") and v.isdigit())
+escalates = sum(int(v) for k, v in kv.items() if k.startswith("escalate_") and v.isdigit())
+
+print("REQUEST: %s" % req)
+print("BRANCH: factory/%s" % req)
+print("TARGET: %s" % target)
+print("HEAD: %s (%s)" % (head_short, head_full))
+print("FINAL_GATE: %s" % final_status)
+print("DEFERRED_TASKS: %s" % (", ".join(deferred) if deferred else "none"))
+print("COUNTS: reworks=%d escalations=%d" % (reworks, escalates))
+print("TASKS:")
+if tasks:
+    for tid, _ in tasks:
+        st = "APPROVE (%s)" % approvals[tid] if tid in approvals else ("DEFERRED" if tid in deferred else "OPEN")
+        print("  - %s: %s" % (tid, st))
+elif approvals:
+    for tid, sha in approvals.items():
+        print("  - %s: APPROVE (%s)" % (tid, sha))
+else:
+    print("  - none")
+print("DIFF_STAT:")
+for l in (diff_stat.splitlines() or ["(no diff)"]):
+    print("  %s" % l)
+print("NOT_VERIFIED:")
+for item in (not_verified or ["none"]):
+    print("  %s" % item)
+print("ASSUMPTIONS:")
+for item in (assumptions or ["none"]):
+    print("  %s" % item)
+print("BLAST_RADIUS:")
+for item in (blast or ["none"]):
+    print("  %s" % item)
+print("REVIEW_KEPT:")
+for item in (kept_items or ["none"]):
+    print("  %s" % item)
+rule_ideas = []
+_fdir = os.path.join(home, ".factory")
+_idir = os.path.join(_fdir, "issues")
+if not os.path.islink(_fdir) and not os.path.islink(_idir) and os.path.isdir(_idir):
+    _ifs = [f for f in os.listdir(_idir) if re.match(r"^ISSUE-\d+\.md$", f)]
+    for _fn in sorted(_ifs, key=lambda f: int(re.findall(r"\d+", f)[0])):
+        _ip = os.path.join(_idir, _fn)
+        if os.path.islink(_ip) or not os.path.isfile(_ip):
+            continue
+        _hdr = {}
+        for _line in rd(_ip).splitlines():
+            _m = re.match(r"^([A-Za-z][A-Za-z0-9 -]{0,30}):\s*(.+)$", _line)
+            if _m:
+                _hdr.setdefault(_m.group(1).lower(), _m.group(2).strip())
+        if _hdr.get("rule idea"):
+            rule_ideas.append(
+                "%s  %s  introduced-by:%s  %s (%s)  rule-idea: %s" % (
+                    _fn[:-3],
+                    _hdr.get("severity", "?"),
+                    _hdr.get("introduced by", "unknown") or "unknown",
+                    _hdr.get("title", ""),
+                    _hdr.get("where", ""),
+                    _hdr["rule idea"],
+                )
+            )
+
+print("HIGH_DROPPED:")
+for item in (high_dropped or ["none"]):
+    print("  %s" % item)
+print("RULE_IDEAS:")
+for item in (rule_ideas or ["none"]):
+    print("  %s" % item)
+PYEOF
+  exit 0
+fi
+
+if [ "${1:-}" = --handoff ]; then
+  r=${2:-}
+  case "$r" in ''|*[!a-z0-9-]*) echo "factory-status: bad request name" >&2; exit 2 ;; esac
+  p=$(items | awk -F '\t' -v b="factory/$r" '$1 == b { print $2; exit }')
+  [ -n "$p" ] || { echo "factory-status: no worktree for factory/$r" >&2; exit 1; }
+  # PO-3: refuse symlinks on .factory, TASK, handoff dir, and handoff files; fail closed
+  if [ -L "$p/.factory" ] || [ -L "$p/.factory/TASK" ] || [ -L "$p/.factory/handoff" ]; then
+    echo "factory-status: REFUSED symlink in $p/.factory" >&2
+    exit 1
+  fi
+  echo "task now: $(cat "$p/.factory/TASK" 2>/dev/null || echo none)"
+  found=0
+  for f in "$p"/.factory/handoff/from-*.md; do
+    if [ -L "$f" ]; then
+      echo "factory-status: REFUSED symlink handoff file $f" >&2
+      exit 1
+    fi
+    [ -f "$f" ] || continue
+    found=1
+    printf '===== %s =====\n' "$f"; cat "$f"
+  done
+  [ "$found" -eq 1 ] || echo "factory-status: no handoff back yet in $p/.factory/handoff/"
+  "$KIT_DIR/bin/factory-python" "$KIT_DIR/bin/factory_offload.py" handoff-skills "$p"
+  exit $?
+fi
+
+if [ "${1:-}" = --retro ]; then
+  exec "$KIT_DIR/bin/factory-python" "$KIT_DIR/bin/factory_offload.py" retro "$top"
+fi
+
+if [ "${1:-}" = --ledger ]; then
+  [ -n "${2:-}" ] || { echo "usage: factory-status --ledger T-n" >&2; exit 2; }
+  exec "$KIT_DIR/bin/factory-python" "$KIT_DIR/bin/factory_offload.py" ledger "$top" "$2"
+fi
+
+if [ "${1:-}" = --status-form ]; then
+  _sf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/factory-status-form.XXXXXX")
+  trap 'rm -rf "$_sf_tmp"' EXIT
+  "$0" --summary > "$_sf_tmp/summary" 2>&1 || true
+  "$0" > "$_sf_tmp/table" 2>&1 || true
+  "$KIT_DIR/bin/factory-python" "$KIT_DIR/bin/factory_offload.py" status-form "$_sf_tmp/summary" "$_sf_tmp/table"
+  exit 0
+fi
+# Version 4.3 (task size): the measurement of .factory/runs.md. The table of a request has the columns
+#   | Task | Builder | Verifier | Tier | Rounds | Status | Head | Verdict | Synced | Updated | Lines | Files | First | Reworks | Turns |
+# Lines and Files: the changed lines and files of the task (factory-run --measure). First: the first verifier verdict
+# of the task. Reworks: the rework runs. Turns: the orchestrator turns for the task. An older table without the last
+# five columns is read as is: those cells show "-" and the task is "not measured". Only reads.
+if [ "${1:-}" = --runs ]; then
+  # Version 4.5 (t264u): one run log for each request in .factory/runs/<request>.md; an older .factory/runs.md is
+  # read first.
+  set -- "${2:-}"
+  [ -f "$top/.factory/runs.md" ] && set -- "$@" "$top/.factory/runs.md"
+  for f in "$top"/.factory/runs/*.md; do [ -f "$f" ] && set -- "$@" "$f"; done
+  [ "$#" -gt 1 ] || { echo "factory-status: no $top/.factory/runs/<request>.md and no $top/.factory/runs.md yet."; exit 0; }
+  "$KIT_DIR/bin/factory-python" - "$@" <<'PYEOF'
+import os, re, sys
+want, paths = sys.argv[1], sys.argv[2:]
+req, hdr, rows, out = None, None, [], []
+def flush():
+    if req is None or (want and req != want):
+        return
+    meas = [r for r in rows if r["lines"] is not None]
+    first = [r for r in meas if r["first"] not in ("", "-")]
+    ok = [r for r in first if r["first"].upper().startswith("APPROVE")]
+    print("request %s: %d task(s), %d measured" % (req, len(rows), len(meas)))
+    for r in rows:
+        print("  %-8s lines %-5s files %-3s first %-9s reworks %-3s turns %-4s%s" % (
+            r["task"], "-" if r["lines"] is None else r["lines"], "-" if r["files"] is None else r["files"],
+            r["first"] or "-", "-" if r["reworks"] is None else r["reworks"], "-" if r["turns"] is None else r["turns"],
+            "" if r["lines"] is not None else "  (not measured)"))
+    if first:
+        print("  first-pass APPROVE: %d of %d (%d%%)" % (len(ok), len(first), round(100.0 * len(ok) / len(first))))
+    print("  changed lines: %d, reworks: %d, orchestrator turns: %d" % (
+        sum(r["lines"] or 0 for r in meas), sum(r["reworks"] or 0 for r in rows), sum(r["turns"] or 0 for r in rows)))
+    big = [r["task"] for r in meas if r["lines"] > 250 and r["first"] not in ("", "-") and not r["first"].upper().startswith("APPROVE")]
+    if big:
+        print("  split on failure applies to: %s (more than 250 lines and the first verdict was not APPROVE)" % ", ".join(big))
+    over = [r["task"] for r in meas if r["lines"] > 300]
+    if over:
+        print("  over the size limit of 300 lines: %s" % ", ".join(over))
+def num(v):
+    m = re.match(r"^\s*(\d+)\s*$", v or "")
+    return int(m.group(1)) if m else None
+def lines():
+    global req, hdr, rows
+    for path in paths:
+        flush()
+        req, hdr, rows = None, None, []
+        if os.path.basename(os.path.dirname(path)) == "runs":
+            req = os.path.basename(path)[:-3]   # runs/<request>.md; a "Request:" line in it names the same request
+        for line in open(path, errors="replace"):
+            yield line
+for line in lines():
+    line = line.rstrip("\n")
+    m = re.match(r"^Request:\s*(\S+)", line)
+    if m:
+        flush()
+        req, hdr, rows = m.group(1), None, []
+        continue
+    if not line.startswith("|") or req is None:
+        continue
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    if cells and cells[0].lower() == "task":
+        hdr = [c.lower() for c in cells]
+        continue
+    if hdr is None or set(cells[0]) <= set("-: ") or not cells[0]:
+        continue
+    get = lambda k: cells[hdr.index(k)] if k in hdr and hdr.index(k) < len(cells) else ""
+    rows.append({"task": cells[0], "lines": num(get("lines")), "files": num(get("files")), "first": get("first"),
+                 "reworks": num(get("reworks")), "turns": num(get("turns"))})
+flush()
+PYEOF
+  exit 0
+fi
+[ -z "${1:-}" ] || { echo "usage: factory-status [--summary | --status-form | --models | --doctor | --handoff REQ | --runs [REQ] | --verify [REQ] | --retro | --ledger T-n]" >&2; exit 2; }
+
+printf 'REQUEST\tBRANCH\tTARGET\tTASK\tHEAD\tAHEAD\tDIRTY\tLOCK\tLAST_COMMIT\tVERDICT\tPATH\n'
+items | while IFS="$(printf '\t')" read -r branch path; do
+  case "$branch" in factory/*) ;; *) continue ;; esac
+  req=${branch#factory/}
+  if [ ! -d "$path" ]; then
+    printf '%s\t%s\t-\t-\t-\t-\t-\t-\t-\tMISSING\t%s\n' "$req" "$branch" "$path"; continue
+  fi
+  base=$(cat "$path/.factory/BASE" 2>/dev/null || echo '?')
+  task=$(cat "$path/.factory/TASK" 2>/dev/null || echo '-')
+  head=$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo '-')
+  ahead=$(git -C "$path" rev-list --count "$base..HEAD" 2>/dev/null || echo '-')
+  if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then dirty=yes; else dirty=no; fi
+  if [ -f "$path/.factory/ACTIVE" ]; then lock=$(cut -d' ' -f1-2 "$path/.factory/ACTIVE" | tr ' ' ':'); else lock=no; fi
+  if [ "$ahead" = 0 ]; then subject='-'; else subject=$(git -C "$path" log -1 --format=%s 2>/dev/null | cut -c1-60); fi
+  verdict=$(git -C "$path" notes --ref=factory show HEAD 2>/dev/null | sed -n 's/^Verdict: *//p' | head -n 1)
+  [ -n "$verdict" ] || verdict=none
+  # A verdict counts only for the SHA it names. Uncommitted changes make it stale.
+  if [ "$verdict" != none ] && [ "$dirty" = yes ]; then verdict="$verdict(stale:dirty)"; fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$req" "$branch" "$base" "$task" "$head" "$ahead" "$dirty" "$lock" "$subject" "$verdict" "$path"
+done
+exit 0

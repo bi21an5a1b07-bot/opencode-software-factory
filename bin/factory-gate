@@ -1,0 +1,2531 @@
+#!/bin/bash
+# hygiene:allow-no-errexit gate runner accumulates check failures across stages
+# ~/factory-kit/bin/factory-gate fast|full
+# The factory floor. It runs on the Mac, in the pre-commit hook and in the agents.
+# There is no CI copy: the work repo gets no factory files.
+# It finds each stack by its files and runs the checks for it.
+# It never contacts a cluster or a registry, and it never deploys or pushes.
+# A missing tool is a WARN, unless .factory/required-tools.txt lists it.
+# Version 4.1: the rule properties run after the linked tests (FACTORY_PROPERTIES=0 skips them).
+# Version 4.3: with .factory/bombadil.txt, the Bombadil web UI specs run in full after the rule
+# properties (factory-rules --ui; FACTORY_UI=0 skips them). A violation fails the gate.
+# Version 4.3: with .factory/load.txt, full runs factory-load when a hot path changed (the end of
+# the gate, after the build and the tests). fast never runs load.
+# Optional slow checks: FACTORY_MUTATION=1 (PIT, mutmut, Stryker),
+# FACTORY_SCAN=1 (trivy config; it downloads its check data). Version 4.4: grype runs in the security layer of factory-checks.
+# Version 4.5 (Dec 15, 2026, t240u): no check runs two times on the same code state. factory-state saves the
+# state once at the start; each check that passed on this exact state before is reused ("reused PASS from <time>,
+# state <hash>", with its WARN lines again); any change of an input runs it again; a FAIL is never reused. The
+# results are recorded at the end, only when the state did not change during the gate. FACTORY_FRESH=1 runs all.
+# Version 4.5: hadolint, kube-linter and trivy config run through factory-security (stable fingerprints, NEW, PRE,
+# OLD and ignored findings: the same pattern as the other security tools).
+# factory-gate full --no-fail-fast: run every stage (no fail fast; the order of 4.4).
+# factory-gate --report ac: the result of each acceptance test (ac_*, abuse_*) of the last full run.
+# Works with macOS bash 3.2 and BSD tools.
+set -uo pipefail
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+_fp_dir="$_script_dir"
+# shellcheck source=/dev/null
+[ -r "$_fp_dir/factory-env.sh" ] && . "$_fp_dir/factory-env.sh"
+git() { factory_git "$@"; }
+if [ "${1:-}" = --approve-hygiene ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "usage: $0 fast|full [--no-fail-fast] [--all|--no-smart|--explain [--json]] | --report ac | --approve-hygiene"
+    exit 2
+  fi
+  exec "$_script_dir/factory-python" "$_script_dir/factory_hygiene.py" approve
+fi
+NOFF=0; ALL_FLAG=0; NO_SMART_FLAG=0; EXPLAIN_FLAG=0; JSON_FLAG=0; A1=""; A2=""
+for a in "$@"; do
+  case "$a" in
+    --no-fail-fast) NOFF=1 ;;
+    --all) ALL_FLAG=1 ;;
+    --no-smart) NO_SMART_FLAG=1 ;;
+    --explain) EXPLAIN_FLAG=1 ;;
+    --json) JSON_FLAG=1 ;;
+    --report)
+      if [ -z "$A1" ]; then A1=$a; else echo "usage: $0 fast|full [--no-fail-fast] [--all|--no-smart|--explain [--json]] | --report ac | --approve-hygiene"; exit 2; fi ;;
+    -*)
+      echo "usage: $0 fast|full [--no-fail-fast] [--all|--no-smart|--explain [--json]] | --report ac | --approve-hygiene"; exit 2 ;;
+    *)
+      if [ -z "$A1" ]; then A1=$a
+      elif [ -z "$A2" ]; then A2=$a
+      else echo "usage: $0 fast|full [--no-fail-fast] [--all|--no-smart|--explain [--json]] | --report ac | --approve-hygiene"; exit 2
+      fi ;;
+  esac
+done
+MODE="${A1:-full}"
+if { [ -n "$A2" ] && ! { [ "$MODE" = --report ] && [ "$A2" = ac ]; }; } || { { [ "$NOFF" = 1 ] || [ "$ALL_FLAG" = 1 ] || [ "$NO_SMART_FLAG" = 1 ] || [ "$EXPLAIN_FLAG" = 1 ] || [ "$JSON_FLAG" = 1 ]; } && [ "$MODE" != full ]; }; then echo "usage: $0 fast|full [--no-fail-fast] [--all|--no-smart|--explain [--json]] | --report ac | --approve-hygiene"; exit 2; fi
+if [ "$ALL_FLAG" = 1 ] || [ "$NO_SMART_FLAG" = 1 ]; then export FACTORY_GATE_ALL=1; fi
+if [ "$MODE" = --report ]; then
+  # Version 4.5 (t240u): the acceptance tests ran inside factory-gate full. Print their result from its JUnit file,
+  # so that the verifier does not run them again on the same code.
+  [ "${2:-}" = ac ] || { echo "usage: $0 --report ac"; exit 2; }
+  REPO_TOP="$(git rev-parse --show-toplevel)" || exit 2
+  cd "$REPO_TOP" || exit 2
+  KB="$_script_dir"
+  if [ -L .factory ] || [ -L .factory/gate ]; then echo "report: refused symlinked .factory or .factory/gate directory."; exit 1; fi
+  if [ -L .factory/gate/tests-skipped-smart ] || [ -L .factory/gate/tests-not-run ] || [ -L .factory/gate/junit-pytest.xml ]; then echo "report: refused symlinked gate marker or JUnit file."; exit 1; fi
+  if [ -f .factory/gate/tests-skipped-smart ]; then
+    sk_data=$("$KB/factory-python" "$KB/factory_diff_classify.py" --safe-read "$REPO_TOP" ".factory/gate/tests-skipped-smart") || { echo "report: refused unsafe .factory/gate/tests-skipped-smart."; exit 1; }
+    sk_head=$(printf '%s
+' "$sk_data" | sed -n 's/^head=//p' | head -n 1)
+    sk_cls=$(printf '%s
+' "$sk_data" | sed -n 's/^classes=//p' | head -n 1)
+    cur_head=$(git rev-parse HEAD 2>/dev/null || true)
+    if [ -n "$sk_head" ] && [ "$sk_head" = "$cur_head" ]; then
+      echo "report: acceptance tests skipped by smart gate (reason: ${sk_cls:-smart-gate})"
+      exit 0
+    fi
+    echo "report: stale tests-skipped-smart marker (recorded ${sk_head:-none}, HEAD ${cur_head:-none}). Run factory-gate full again."
+    exit 1
+  fi
+  j=.factory/gate/junit-pytest.xml
+  if [ -f .factory/gate/tests-not-run ]; then echo "report: the last factory-gate full stopped before the tests stage (fail fast after a FAIL in an earlier stage). The acceptance tests did not run on this code: fix the FAIL and run factory-gate full again."; exit 1; fi
+  [ -f "$j" ] || { echo "report: no JUnit file of a full gate run ($j). Run factory-gate full first (a stack without a JUnit file: run the acceptance tests one time)."; exit 1; }
+  exec "$KB/factory-python" - "$j" <<'PY'
+import sys, xml.etree.ElementTree as ET
+n = bad = 0
+for tc in ET.parse(sys.argv[1]).iter("testcase"):
+    name = tc.get("name", "")
+    if not (name.startswith("test_ac_") or name.startswith("ac_") or name.startswith("test_abuse_") or name.startswith("abuse_")):
+        continue
+    n += 1
+    st = "FAIL" if (tc.find("failure") is not None or tc.find("error") is not None) else ("SKIP" if tc.find("skipped") is not None else "PASS")
+    bad += st != "PASS"
+    print("%s %s::%s" % (st, tc.get("classname", ""), name))
+print("report: %d acceptance test(s), %d not passed" % (n, bad))
+sys.exit(1 if bad or not n else 0)
+PY
+fi
+case "$MODE" in fast|full) ;; *) echo "usage: $0 fast|full [--no-fail-fast] | --report ac"; exit 2 ;; esac
+# The base: .factory/BASE (in a request worktree the upstream of its base branch, for
+# example origin/dev; elsewhere the default branch), else factory.defaultBranch.
+BASE=$(cat "$(git rev-parse --show-toplevel)/.factory/BASE" 2>/dev/null || true)
+[ -n "$BASE" ] || BASE=$(git config --get factory.defaultBranch 2>/dev/null || true)
+factory_git_validate_ref "$BASE" && git rev-parse --verify --quiet --end-of-options "$BASE^{commit}" >/dev/null || { echo "factory: no valid base ('$BASE'). Run factory-init in this worktree." >&2; exit 1; }
+# Version 4.6 (branch continue): on a factory branch with a new request cycle, the changed files and the
+# mutation diff start at the request base (request_base in the request file copy .factory/REQUEST).
+SCOPE_BASE=$(git merge-base --end-of-options "$BASE" HEAD)
+RB=$(sed -n 's/^request_base=//p' "$(git rev-parse --show-toplevel)/.factory/REQUEST" 2>/dev/null | head -n 1)
+if [ -n "$RB" ] && factory_git_validate_ref "$RB" && git merge-base --is-ancestor --end-of-options "$RB" HEAD 2>/dev/null; then SCOPE_BASE=$(git rev-parse --end-of-options "$RB")
+elif [ -n "$RB" ]; then echo "WARN: request_base $(factory_git_validate_ref "$RB" && git rev-parse --short --end-of-options "$RB" 2>/dev/null || printf %s "$RB") is not an ancestor of HEAD (a rebase or a reset?). The base branch is used instead." >&2; fi
+REQ_FILE=".factory/required-tools.txt"
+KIT_BIN="$_script_dir"
+fail=0
+warns=0
+cd "$(git rev-parse --show-toplevel)" || exit 2
+
+# Short output (version 3.8): one line for each check that passes. For a check that fails,
+# the last lines of its output and the path of the full log. The agents read less text.
+# FACTORY_GATE_VERBOSE=1 prints the full output; FACTORY_GATE_TAIL sets the lines (20).
+REPO_TOP="$(pwd -P)"
+if [ -L .factory ] || [ -L .factory/gate ]; then echo "FAIL: refused symlinked .factory or .factory/gate directory." >&2; exit 1; fi
+if [ -d .factory ] && mkdir -p .factory/gate 2>/dev/null; then LOGDIR=.factory/gate
+else LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-gate.XXXXXX"); fi
+
+# Version 4.7: Diff-aware smart execution for factory-gate full (pure deterministic Python, fail-closed).
+SMART_ACTIVE=0
+SMART_STEPS_RUN=""
+SMART_SKIPS=""
+SMART_PARAMS=""
+SMART_CLASSES=""
+SMART_HEAD=""
+smart_need() {
+  [ "$SMART_ACTIVE" = 1 ] || return 0
+  case " $SMART_STEPS_RUN " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
+smart_reason() {
+  printf '%s
+' "$SMART_SKIPS" | awk -F'	' -v s="$1" '$1==s {print $2; exit}'
+}
+smart_skip() {
+  echo "SKIP $1 (reason: $(smart_reason "$1"))"
+}
+smart_any() {
+  local _s
+  for _s in "$@"; do
+    if smart_need "$_s"; then return 0; fi
+  done
+  return 1
+}
+_is_final_task() {
+  if [ "${FACTORY_FINAL_TASK:-0}" = 1 ] || [ "${FACTORY_RUN_ROLE:-}" = final ]; then return 0; fi
+  local _br _cdir _rh _lk
+  _br=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  case "$_br" in
+    factory/*)
+      _cdir=$(git rev-parse --git-common-dir 2>/dev/null || true)
+      case "$_cdir" in /*) ;; ?*) _cdir="$(pwd -P)/$_cdir" ;; esac
+      if [ -n "$_cdir" ] && [ ! -L "$_cdir/factory-homes" ] && [ -f "$_cdir/factory-homes/${_br#factory/}" ] && [ ! -L "$_cdir/factory-homes/${_br#factory/}" ]; then
+        _rh=$(head -n 1 "$_cdir/factory-homes/${_br#factory/}")
+        if [ -n "$_rh" ] && [ -f "$_rh/.factory/locks/${_br#factory/}" ] && [ ! -L "$_rh/.factory/locks/${_br#factory/}" ]; then
+          _lk=$(awk '{print $2; exit}' "$_rh/.factory/locks/${_br#factory/}" 2>/dev/null || true)
+          [ "$_lk" = final ] && return 0
+        fi
+      fi ;;
+  esac
+  if [ -f .factory/handoff/to-verifier.md ] && [ ! -L .factory/handoff/to-verifier.md ]; then
+    if grep -qE '^Last task:[[:space:]]*yes[[:space:]]*$' .factory/handoff/to-verifier.md 2>/dev/null; then return 0; fi
+  fi
+  return 1
+}
+if [ "$MODE" = full ]; then
+  _final_flag=""
+  if _is_final_task; then _final_flag="--final-task"; fi
+  if [ "$EXPLAIN_FLAG" = 1 ]; then
+    _ex_args="--base $SCOPE_BASE --explain"
+    [ "$JSON_FLAG" = 1 ] && _ex_args="$_ex_args --json"
+    [ -n "$_final_flag" ] && _ex_args="$_ex_args $_final_flag"
+    # shellcheck disable=SC2086
+    exec "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" $_ex_args
+  fi
+  SMART_OVERRIDE=""
+  if [ "$ALL_FLAG" = 1 ]; then SMART_OVERRIDE="all-flag"
+  elif [ "$NO_SMART_FLAG" = 1 ]; then SMART_OVERRIDE="no-smart-flag"
+  elif [ "${FACTORY_GATE_ALL:-0}" = 1 ] || [ "${FACTORY_GATE_SMART:-1}" = 0 ]; then SMART_OVERRIDE="env"
+  elif [ -f .factory/config ] && [ ! -L .factory/config ] && grep -qE '^[[:space:]]*gate_smart[[:space:]]*=[[:space:]]*false[[:space:]]*$' .factory/config 2>/dev/null; then SMART_OVERRIDE="config"
+  fi
+  if [ -n "$SMART_OVERRIDE" ]; then
+    SMART_ACTIVE=0
+    SMART_PARAMS="smart=0 reason=$SMART_OVERRIDE base=$(printf '%s' "$SCOPE_BASE" | cut -c1-12)"
+    if [ "$LOGDIR" = .factory/gate ]; then
+      _ov_json=$(printf '{"base_sha":"%s","fallback_reason":"%s","smart_mode":false}
+' "$SCOPE_BASE" "$SMART_OVERRIDE")
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --safe-write "$REPO_TOP" ".factory/gate/smart-plan.json" "$_ov_json" || { echo "FAIL: refused unsafe .factory/gate/smart-plan.json" >&2; exit 1; }
+    fi
+  else
+    _wp_args=""
+    [ "$LOGDIR" = .factory/gate ] && _wp_args="--write-plan .factory/gate/smart-plan.json"
+    # shellcheck disable=SC2086
+    _plan_out=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --base "$SCOPE_BASE" --gate-plan $_final_flag $_wp_args)
+    _plan_rc=$?
+    if [ "$_plan_rc" -ne 0 ]; then
+      if [ -L .factory ] || [ -L .factory/gate ] || [ -L .factory/gate/smart-plan.json ]; then
+        echo "FAIL: refused symlinked .factory/gate path" >&2; exit 1
+      fi
+      SMART_ACTIVE=0
+      SMART_PARAMS="smart=0 reason=classifier-error base=$(printf '%s' "$SCOPE_BASE" | cut -c1-12)"
+    else
+      _sm_mode=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="SMART_MODE"{print $2; exit}')
+      _sm_base=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="BASE_SHA"{print $2; exit}')
+      SMART_HEAD=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="HEAD_SHA"{print $2; exit}')
+      _sm_cnt=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="FILES_COUNT"{print $2; exit}')
+      SMART_CLASSES=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="CLASSES"{print $2; exit}')
+      _sm_fb=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="FALLBACK_REASON"{print $2; exit}')
+      SMART_PARAMS=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="PARAMS"{print $2; exit}')
+      SMART_STEPS_RUN=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="STEPS_RUN"{print $2; exit}')
+      SMART_SKIPS=$(printf '%s
+' "$_plan_out" | awk -F'	' '$1=="SKIP"{print $2 "	" $3}')
+      if [ "$_sm_mode" = 1 ]; then
+        SMART_ACTIVE=1
+        echo "smart-gate: base=$(printf '%s' "$_sm_base" | cut -c1-8) head=$(printf '%s' "$SMART_HEAD" | cut -c1-8) classes=$SMART_CLASSES ($_sm_cnt files)"
+      else
+        SMART_ACTIVE=0
+        [ -n "$_sm_fb" ] && echo "smart-gate: full-fallback (reason: $_sm_fb)"
+      fi
+    fi
+  fi
+fi
+# Version 4.2: a short result file for factory-feedback: one "ok|FAIL TOOL" line for each check
+# (the tool name only, no arguments and no output), then the gate line. .factory/gate/last.txt.
+SUMMARY="$LOGDIR/last.txt.part"; : > "$SUMMARY" 2>/dev/null || SUMMARY=/dev/null
+# Version 4.5 (t240u): the state of this run and the results to record (see the header).
+STATEF=""; PENDING=""; GWARN=/dev/null
+if [ "${FACTORY_VERIFY:-1}" != 0 ] && [ -d .factory ]; then
+  STATEF=$(mktemp "${TMPDIR:-/tmp}/factory-state.XXXXXX") && PENDING=$(mktemp "${TMPDIR:-/tmp}/factory-pend.XXXXXX") && GWARN=$(mktemp "${TMPDIR:-/tmp}/factory-gwarn.XXXXXX") || STATEF=""
+  if [ -n "$STATEF" ] && ! "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" save "$STATEF" >/dev/null 2>&1; then rm -f "$STATEF" "$PENDING" "$GWARN"; STATEF=""; PENDING=""; GWARN=/dev/null; fi
+fi
+[ -n "$STATEF" ] && export FACTORY_STATE_FILE="$STATEF"
+st_cleanup() { [ -n "$STATEF" ] && rm -f "$STATEF" "$PENDING" "$GWARN"; return 0; }
+# st_check ID KIND PARAM: print the reuse lines and return 0 when this check passed on this state before.
+st_check() {
+  [ -n "$STATEF" ] || return 1
+  if [ -n "${3:-}" ]; then "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" check "$1" --kind "$2" --param "$3" --fp-file "$STATEF" 2>/dev/null
+  else "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" check "$1" --kind "$2" --fp-file "$STATEF" 2>/dev/null; fi
+}
+# st_pend ID KIND PARAM STATUS LOG [WARNFILE]: one result to record at the end.
+st_pend() { [ -n "$PENDING" ] && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "${3:--}" "$4" "${6:--}" "${5:--}" >> "$PENDING"; return 0; }
+# The shared check IDs (the same IDs as factory-checks), so a check that one helper ran is not run again by the other.
+check_id() {
+  local a="$*"
+  a=${a#py }
+  case "$a" in
+    "ruff check ."|"ruff check --quiet .") echo py.ruff.check ;;
+    "ruff format --check ."|"ruff format --check --quiet .") echo py.ruff.format ;;
+    "ty check") echo py.ty ;;
+    "mypy .") echo py.mypy ;;
+    pyright) echo py.pyright ;;
+    "go vet ./...") echo go.vet ;;
+    "gofmt -l .") echo go.fmt ;;
+    "pytest -q --junitxml="*) echo tests.py ;;
+    "npm run lint"|"pnpm run lint"|"yarn run lint"|"bun run lint"|"node_modules/.bin/eslint .") echo js.lint ;;
+    "npm run typecheck"|"pnpm run typecheck"|"yarn run typecheck"|"bun run typecheck"|"npm run type-check"|"pnpm run type-check"|"yarn run type-check"|"bun run type-check"|"node_modules/.bin/tsc --noEmit") echo js.types ;;
+    "cargo fmt --all --check") echo rust.fmt ;;
+    "cargo clippy --all-targets -- -D warnings") echo rust.clippy ;;
+    "$KIT_BIN/factory-integrity "*) echo nocache ;;
+    *"/factory-rules --properties --deep") echo props.deep ;;
+    *"/factory-rules --properties") echo props.fast ;;
+    *) echo cmd ;;
+  esac
+}
+note() { printf '%s %s\n' "$1" "$(basename "$2" | tr -c 'A-Za-z0-9_.\n-' '_')" >> "$SUMMARY" 2>/dev/null || true; }
+nrun=0
+# Version 4.3: the gate runs the tests, build and lint commands of the project directly.
+# "py" is a shell function of the Python section.
+run() {
+  local tool=$1 plain=$* cid kind=tree cparam="" rl
+  [ "$1" = py ] && tool=$2
+  cid=$(check_id "$@")
+  case "$cid" in nocache) ;; cmd) cparam="cmd=$plain"; kind=hist ;; props.*) grep -qs '^random' .factory/property-seed && cparam="seed=random" ;; esac
+  # factory-integrity reuses and records its own result (with the state that this gate saved).
+  if [ "$cid" != nocache ] && rl=$(st_check "$cid" "$kind" "$cparam"); then
+    nrun=$((nrun + 1))
+    local rlog
+    rlog="$LOGDIR/$nrun-$(basename "$tool" | tr -c 'A-Za-z0-9_.\n-' '_').log"
+    printf '%s\n' "$rl" > "$rlog" 2>/dev/null || true
+    echo "ok   ($(printf '%s\n' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) $plain"; note ok "$tool"
+    printf '%s\n' "$rl" | sed -n '2,$p' | sed 's/^/  | /'
+    return
+  fi
+  if [ -n "${FACTORY_GATE_VERBOSE:-}" ]; then
+    echo "+ $plain"; if ! "$@"; then echo "FAIL: $plain"; fail=1; note FAIL "$tool"; else note ok "$tool"; fi; return
+  fi
+  nrun=$((nrun + 1))
+  local log
+  log="$LOGDIR/$nrun-$(basename "$tool" | tr -c 'A-Za-z0-9_.\n-' '_').log"
+  if "$@" >"$log" 2>&1 </dev/null; then echo "ok   $plain"; note ok "$tool"; [ "$cid" = nocache ] || st_pend "$cid" "$kind" "$cparam" PASS "$log"
+  else
+    note FAIL "$tool"; [ "$cid" = nocache ] || st_pend "$cid" "$kind" "$cparam" FAIL "$log"
+    echo "FAIL: $plain"; tail -n "${FACTORY_GATE_TAIL:-20}" "$log" | sed 's/^/  | /'
+    echo "  (full output: $log)"; fail=1
+  fi
+}
+warn() { echo "WARN: $*"; warns=$((warns + 1)); echo "WARN: $*" >> "$GWARN" 2>/dev/null || true; }
+have() { command -v "$1" >/dev/null 2>&1; }
+required() {
+  [ -f "$REQ_FILE" ] || return 1
+  grep -qxF -- "$1" <<<"$(sed -e 's/#.*//' "$REQ_FILE" | tr -d ' \t\r')"
+}
+# need TOOL: true when TOOL is on PATH. Otherwise WARN, or FAIL when required.
+need() {
+  if have "$1"; then return 0; fi
+  if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+  else warn "$1 is not installed. Skipped. (Add it to $REQ_FILE to make it required.)"; fi
+  return 1
+}
+# anyf PATTERN...: true when at least one file exists (call with unquoted globs).
+anyf() { for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
+section() { echo; echo "== $* =="; }
+# Find files, but skip build output, dependencies and git data.
+findf() {
+  find . \( -name .git -o -name node_modules -o -name target -o -name build \
+    -o -name dist -o -name .venv -o -name venv -o -name .gradle -o -name .tox \) -prune \
+    -o -type f \( "$@" \) -print 2>/dev/null | sed 's#^\./##' | sort
+}
+
+# Version 4.5 (t240u): the role of this run (the lock of the request in the home), for the INFO line.
+GROLE=-
+if [ -f .factory/HOME ]; then
+  ghome=$(head -n 1 .factory/HOME 2>/dev/null || true); greq=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true); greq=${greq#factory/}
+  if [ -n "$ghome" ] && [ -f "$ghome/.factory/locks/$greq" ]; then read -r _ GROLE _ < "$ghome/.factory/locks/$greq" || true; fi
+fi
+if [ "$GROLE" = - ] && [ -f .factory/ACTIVE ]; then read -r _ GROLE _ < .factory/ACTIVE || true; fi
+# Version 4.5 (Dec 15, 2026, t244u): only the verifier runs factory-gate full. The agent permissions deny it to
+# every other agent; this refusal also stops a just recipe or a wrapper script while a builder run holds the lock.
+# The user can run it by hand: FACTORY_GATE_FULL_BY_USER=1 factory-gate full (no agent may use that text).
+if [ "$MODE" = full ] && [ "${FACTORY_GATE_FULL_BY_USER:-}" != 1 ]; then
+  case "$GROLE" in build|rework|escalate|resolve)
+    st_cleanup
+    echo "factory-gate: REFUSED full during a $GROLE run. Only the verifier runs factory-gate full (Dec 15, 2026). The builder runs factory-gate fast. The user can run it by hand: FACTORY_GATE_FULL_BY_USER=1 factory-gate full"
+    exit 2 ;;
+  esac
+fi
+# Version 4.4 (gate history, the metrics review G1): one line for each gate run in the events file of the request in
+# the home (<home>/.factory/events/REQ.tsv, the 5 fields of factory-run: epoch, time, task, role, event). The event is
+# gate-MODE-OK or gate-MODE-FAIL:TOOL,TOOL. Only in a request worktree (.factory/HOME and a factory/REQ branch);
+# it only appends, and a write error never changes the gate result. last.txt is still overwritten.
+gate_event() { # RESULT
+  local home req task role tools
+  [ -f .factory/HOME ] || return 0
+  home=$(head -n 1 .factory/HOME 2>/dev/null || true); [ -n "$home" ] && [ -d "$home/.factory" ] || return 0
+  req=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  case "$req" in factory/*) req=${req#factory/} ;; *) return 0 ;; esac
+  case "$req" in ''|*[!a-z0-9-]*) return 0 ;; esac
+  task=-; role=-
+  if [ -f "$home/.factory/locks/$req" ]; then read -r task role _ < "$home/.factory/locks/$req" || true
+  elif [ -f .factory/ACTIVE ]; then read -r task role _ < .factory/ACTIVE || true; fi
+  case "${task:--}" in *[!A-Za-z0-9-]*) task=- ;; esac; case "${role:--}" in *[!a-z-]*) role=- ;; esac
+  tools=''
+  [ "$1" = FAIL ] && [ -f "$SUMMARY" ] && tools=$(sed -n 's/^FAIL //p' "$SUMMARY" | tr -c 'A-Za-z0-9_.\n-' '_' | tr '\n' ',' | sed 's/,$//' | cut -c1-120)
+  mkdir -p "$home/.factory/events" 2>/dev/null && printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%s')" "$(date '+%Y-%m-%d %H:%M %Z')" "${task:--}" "${role:--}" "gate-$MODE-$1${tools:+:$tools}" >> "$home/.factory/events/$req.tsv" 2>/dev/null || true
+}
+# The whole gate: the same mode passed on this exact state (with the same history) before, so nothing runs again.
+# FACTORY_GATE_VERBOSE=1 shows each command, so the whole-gate reuse is off (each check can still be reused).
+if [ -z "${FACTORY_GATE_VERBOSE:-}" ] && rl=$(st_check "gate.$MODE" hist ""); then
+  printf '%s\n' "$rl" | sed -n '2,$p'
+  warns=$(printf '%s\n' "$rl" | sed -n '2,$p' | grep -c '^WARN' || true)
+  echo "ok   factory-gate $MODE ($(printf '%s\n' "$rl" | head -n 1 | sed 's/ ([^()]*)$//'))"
+  echo "ok factory-gate-$MODE-reused" >> "$SUMMARY" 2>/dev/null
+  echo "gate ($MODE): OK ($warns warnings)" >> "$SUMMARY" 2>/dev/null && mv -f "$SUMMARY" "$LOGDIR/last.txt" 2>/dev/null
+  gate_event OK   # a reused gate is still one gate run in the events file (metrics)
+  st_cleanup
+  echo "gate ($MODE): OK on $(git rev-parse --short HEAD) ($warns warnings)"
+  exit 0
+fi
+
+# Version 4.5 (Dec 15, 2026, t236u and t240u): hadolint, kube-linter and trivy config run through factory-security:
+# each finding has a stable fingerprint; a NEW finding (a line or file of this request) is a FAIL, a PRE finding is a
+# WARN (record it with factory-issue add), an OLD finding (the baseline) passes, and a finding that the user ignored
+# (factory-security --ignore, their own terminal) is a WARN until it is fixed or closed.
+secscan() { # TOOL TARGET...
+  local t=$1 out src log; shift
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-security-$t.log"
+  if rl=$(st_check "security.$t" hist "targets=$*"); then
+    printf '%s\n' "$rl" > "$log"; echo "ok   ($(printf '%s\n' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) factory-security --scan $t $*"; note ok "$t"
+    printf '%s\n' "$rl" | sed -n '2,$p' | while IFS= read -r l; do case "$l" in WARN*) echo "$l" ;; esac; done
+    return
+  fi
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-security" --scan "$t" "$@" >"$log" 2>&1 </dev/null; src=$?
+  case "$src" in
+    0) echo "ok   factory-security --scan $t $*"; note ok "$t"; st_pend "security.$t" hist "targets=$*" PASS "$log" ;;
+    5) note ok "$t"; warn "$(head -n 1 "$log")"; grep -E '^(PRE|NEW|IGN|WARN ignored)' "$log" | head -n 10 | sed 's/^/  | /'
+       echo "WARN: $(head -n 1 "$log")" > "$log.warn"; st_pend "security.$t" hist "targets=$*" PASS "$log" "$log.warn" ;;
+    *) note FAIL "$t"; echo "FAIL: $(head -n 1 "$log")"; sed -n '2,$p' "$log" | head -n "${FACTORY_GATE_TAIL:-20}" | sed 's/^/  | /'
+       echo "  (full output: $log)"; fail=1; st_pend "security.$t" hist "targets=$*" FAIL "$log" ;;
+  esac
+}
+
+# ---------- Version 4.5 (Dec 16, 2026, t262u): optional coverage-guided fuzzing, opt-in ----------
+# Off by default. Opt in with ".factory/fuzz.txt" that has the line "fuzz: on" (only the user writes it), or with
+# FACTORY_FUZZ=1. Only gate full runs it, in the stage "fuzz" after the tests stage. Time box: "time: 20s" in
+# .factory/fuzz.txt (default 20s for each target). Tools: Go native fuzzing (go test -fuzz), cargo-fuzz (Rust),
+# Atheris (Python), Jazzer (Java, Kotlin), Jazzer.js (JavaScript, TypeScript). A crash is a FAIL with the path of the
+# reproducer. A missing tool is a WARN with the install command (a FAIL when required-tools.txt names it). The
+# factory never installs a tool. Targets: Go FuzzXxx functions in *_test.go; fuzz/fuzz_targets/*.rs; fuzz_*.py or
+# *_fuzz.py; Java or Kotlin classes named *Fuzz* or *FuzzTest*; *.fuzz.js or *.fuzz.ts.
+fuzz_on() {
+  [ "${FACTORY_FUZZ:-}" = 1 ] && return 0
+  [ -f .factory/fuzz.txt ] && grep -qiE '^[[:space:]]*fuzz:[[:space:]]*(on|yes|true)[[:space:]]*$' .factory/fuzz.txt
+}
+fuzz_time() {
+  local t; t=$(sed -n 's/^[[:space:]]*time:[[:space:]]*\([0-9][0-9]*s\{0,1\}\)[[:space:]]*$/\1/p' .factory/fuzz.txt 2>/dev/null | head -n 1)
+  [ -n "$t" ] || t=20s; case "$t" in *s) ;; *) t="${t}s" ;; esac; printf '%s' "$t"
+}
+fuzz_secs() { local t; t=$(fuzz_time); printf '%s' "${t%s}"; }
+fuzz_missing() { # TOOL INSTALL
+  if required "$1"; then echo "FAIL: required tool $1 is not installed. Suggested install (run it yourself): $2"; fail=1; note FAIL "$1"
+  else warn "$1 is not installed. Fuzzing skipped. (Add it to $REQ_FILE to make it required.) Suggested install (run it yourself): $2"; fi
+}
+fuzz_run() { # NAME REPRO_HINT CMD...
+  local name=$1 hint=$2 log rc; shift 2
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-fuzz-$name.log"
+  if "$@" >"$log" 2>&1 </dev/null; then echo "ok   fuzz $name ($*)"; note ok "fuzz-$name"
+  else
+    rc=$?; note FAIL "fuzz-$name"; fail=1
+    echo "FAIL: fuzz $name found a crash or did not finish (exit $rc): $*"
+    tail -n "${FACTORY_GATE_TAIL:-20}" "$log" | sed 's/^/  | /'
+    echo "  reproducer: $hint"
+    case "$hint" in */testdata/fuzz/*/|fuzz/artifacts/*/) [ -d "$hint" ] && find "$hint" -type f 2>/dev/null | sort | head -n 5 | sed 's/^/  reproducer file: /' ;; esac
+    grep -oE '(testdata/fuzz/[^ :]+|crash-[0-9a-f]+|crash-[^ :]+|artifacts/[^ :]+|\.cifuzz-corpus/[^ :]+)' "$log" | sort -u | head -n 5 | sed 's/^/  reproducer file: /'
+    echo "  (full output: $log)"
+  fi
+}
+fuzz_stage() {
+  local ft secs f t pkg
+  ft=$(fuzz_time); secs=$(fuzz_secs)
+  section "fuzz (coverage-guided, opt-in, $ft for each target)"
+  # Go: native fuzzing
+  if [ -f go.mod ] && [ -n "$(findf -name '*_test.go' | while IFS= read -r gf; do grep -lE '^func Fuzz[A-Za-z0-9_]*\(' "$gf" 2>/dev/null; done | head -n 1)" ]; then
+    if need go; then
+      for f in $(findf -name '*_test.go' | while IFS= read -r gf; do grep -lE '^func Fuzz[A-Za-z0-9_]*\(' "$gf" 2>/dev/null; done | sort); do
+        pkg="./$(dirname "$f")"
+        for t in $(grep -oE '^func Fuzz[A-Za-z0-9_]*\(' "$f" | sed 's/^func //; s/($//'); do
+          fuzz_run "go-$t" "${pkg#./}/testdata/fuzz/$t/" go test "$pkg" -run '^$' -fuzz "^${t}$" -fuzztime "$ft"
+        done
+      done
+    fi
+  fi
+  # Rust: cargo-fuzz
+  if [ -d fuzz/fuzz_targets ]; then
+    if have cargo-fuzz; then
+      for f in fuzz/fuzz_targets/*.rs; do
+        [ -f "$f" ] || continue; t=$(basename "$f" .rs)
+        # cargo-fuzz needs the nightly compiler. Use it when rustup has it and cargo is the rustup proxy.
+        if cargo --version >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^nightly'; then
+          fuzz_run "rust-$t" "fuzz/artifacts/$t/" cargo +nightly fuzz run "$t" -- -max_total_time="$secs"
+        else
+          fuzz_run "rust-$t" "fuzz/artifacts/$t/" cargo fuzz run "$t" -- -max_total_time="$secs"
+        fi
+      done
+    else fuzz_missing cargo-fuzz "cargo install cargo-fuzz"; fi
+  fi
+  # Python: Atheris
+  local pyf; pyf=$(findf -name 'fuzz_*.py' -o -name '*_fuzz.py' | sort)
+  if [ -n "$pyf" ]; then
+    if python3 -c 'import atheris' >/dev/null 2>&1; then
+      while read -r f; do [ -n "$f" ] && fuzz_run "py-$(basename "$f" .py)" "crash-<sha1> in the repo root, or the input that the log prints" python3 "$f" -max_total_time="$secs" -print_final_stats=0; done <<PYFUZZ_EOF
+$pyf
+PYFUZZ_EOF
+    else fuzz_missing atheris "pipx install atheris   (or: uv pip install atheris)"; fi
+  fi
+  # Java and Kotlin: Jazzer
+  local jf; jf=$(findf -name '*Fuzz*.java' -o -name '*Fuzz*.kt' | sort)
+  if [ -n "$jf" ]; then
+    if have jazzer; then
+      while read -r f; do
+        [ -n "$f" ] || continue; t=$(basename "$f"); t=${t%.*}
+        fuzz_run "jvm-$t" "crash-<sha1> in the repo root" jazzer --target_class="$t" --cp="${JAZZER_CP:-build/classes:target/classes:target/test-classes:build/classes/java/main:build/classes/kotlin/main}" -max_total_time="$secs"
+      done <<JVMFUZZ_EOF
+$jf
+JVMFUZZ_EOF
+    else fuzz_missing jazzer "download Jazzer from https://github.com/CodeIntelligenceTesting/jazzer/releases and put jazzer on PATH"; fi
+  fi
+  # JavaScript and TypeScript: Jazzer.js
+  local jsf; jsf=$(findf -name '*.fuzz.js' -o -name '*.fuzz.ts' -o -name '*.fuzz.mjs' | sort)
+  if [ -n "$jsf" ]; then
+    if [ -x node_modules/.bin/jazzer ] || have jazzer; then
+      local jz=node_modules/.bin/jazzer; [ -x "$jz" ] || jz=jazzer
+      while read -r f; do [ -n "$f" ] && fuzz_run "js-$(basename "$f")" "crash-<sha1> in the repo root" "$jz" "$f" --sync -- -max_total_time="$secs"; done <<JSFUZZ_EOF
+$jsf
+JSFUZZ_EOF
+    else fuzz_missing jazzer.js "npm install --save-dev @jazzer.js/core"; fi
+  fi
+}
+
+# ---------- Version 4.5 (Dec 15, 2026, t261u): fail fast in factory-gate full ----------
+# Stages run from cheapest to most expensive: integrity, static (lint, format, types, compile, complexity, Helm,
+# Docker, Kubernetes), tests (the full test suite of each stack and the linked tests), properties (rule properties),
+# ui (Bombadil), mutation (only FACTORY_MUTATION=1), load (factory-load). After the first stage with a FAIL, each later
+# stage does not run and prints "SKIP <stage>: fail fast after FAIL in <stage>". Inside the tests stage the whole test
+# suite runs to the end, so one run reports every failing test. A skipped stage records nothing (never a PASS).
+# --no-fail-fast runs every stage in the order of 4.4. gate fast does not change.
+FF=0
+if [ "$MODE" = full ] && [ "$NOFF" = 0 ]; then FF=1; fi
+if [ "$FF" = 1 ]; then GPART=static; else GPART=all; fi
+ST_FF=""
+ff_begin() { # STAGE
+  GSTAGE=$1
+  if [ "$FF" = 1 ] && [ -n "$ST_FF" ]; then
+    echo; echo "SKIP $1: fail fast after FAIL in $ST_FF"; return 1
+  fi
+  GSTAGE_FAIL=$fail; return 0
+}
+ff_end() {
+  if [ "$FF" = 1 ] && [ -z "$ST_FF" ] && [ "$fail" -gt "$GSTAGE_FAIL" ]; then ST_FF=$GSTAGE; fi
+  return 0
+}
+
+# ---------- Language quality helpers (4.6) ----------
+run_py_typecheck() {
+  local has_ty_cfg=0 has_mypy_cfg=0 has_mypy_strict=0 has_pyright_cfg=0
+  if pycfg '^\[tool\.ty' || [ -f ty.toml ] || [ -f .ty.toml ]; then has_ty_cfg=1; fi
+  if pycfg '^\[(tool\.)?mypy' || [ -f mypy.ini ] || [ -f .mypy.ini ]; then has_mypy_cfg=1; fi
+  # Strict mypy counts only inside [tool.mypy] (pyproject.toml) or [mypy] (setup.cfg, tox.ini, mypy.ini, .mypy.ini).
+  if [ "$has_mypy_cfg" = 1 ] && "$KIT_BIN/factory-python" -c '
+import configparser, os, sys, tomllib
+def truthy(v):
+    return v is True or (isinstance(v, str) and v.strip().lower() in ("true", "1", "yes", "on"))
+ok = False
+if os.path.isfile("pyproject.toml"):
+    try:
+        with open("pyproject.toml", "rb") as f:
+            data = tomllib.load(f)
+        m = (data.get("tool") or {}).get("mypy")
+        ok = isinstance(m, dict) and truthy(m.get("strict"))
+    except (tomllib.TOMLDecodeError, OSError):
+        ok = False
+for p in ("setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini"):
+    if ok or not os.path.isfile(p):
+        continue
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read(p, encoding="utf-8")
+    except configparser.Error:
+        continue
+    if cp.has_section("mypy") and cp.has_option("mypy", "strict"):
+        ok = truthy(cp.get("mypy", "strict"))
+sys.exit(0 if ok else 1)
+'; then
+    has_mypy_strict=1
+  fi
+  if pycfg '^\[tool\.pyright' || [ -f pyrightconfig.json ]; then has_pyright_cfg=1; fi
+
+  if [ "$has_ty_cfg" = 1 ]; then
+    if pyneed ty; then run py ty check; fi
+    if [ "$has_mypy_cfg" = 1 ] && [ "$has_mypy_strict" = 1 ]; then
+      if pyneed mypy; then run py mypy .; fi
+    fi
+  elif [ "$has_mypy_cfg" = 1 ]; then
+    if pyneed mypy; then run py mypy .; fi
+  elif [ "$has_pyright_cfg" = 1 ]; then
+    if pyneed pyright; then run py pyright; fi
+  elif pyhave pyright; then
+    # pyright is the default Python type checker when no ty, mypy, or pyright config exists.
+    run py pyright
+  else
+    warn "no ty, mypy or pyright config found and pyright (the default type checker) is not installed. Type check skipped."
+  fi
+}
+
+suggest_py_ruff_reliability() {
+  [ "$GPART" = static ] || [ "$GPART" = all ] || return 0
+  local rtxt="" rf
+  for rf in pyproject.toml ruff.toml .ruff.toml; do
+    [ -f "$rf" ] && rtxt="$rtxt$(cat "$rf" 2>/dev/null || true)"$'\n'
+  done
+  if grep -qE '"S"' <<<"$rtxt" && grep -qE '"B"' <<<"$rtxt" && grep -qE '"BLE"' <<<"$rtxt" && grep -qE '"TRY"' <<<"$rtxt" && grep -qE '"RET"' <<<"$rtxt" && grep -qE '"ASYNC"' <<<"$rtxt"; then
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-py-ruff >/dev/null 2>&1 || true
+    return 0
+  fi
+  local rsug="suggest (pyproject.toml, [tool.ruff.lint]): extend-select = [\"S\", \"B\", \"BLE\", \"TRY\", \"RET\", \"ASYNC\"] (do not add ANN rules)."
+  rsug="$rsug"$'\n'"The factory changes config only in an approved config task."
+  printf '%s\n' "$rsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-py-ruff CFG-py-ruff-reliability python "pyproject.toml" "Ruff reliability groups S, B, BLE, TRY, RET, ASYNC not all configured" >/dev/null 2>&1 || true
+}
+
+suggest_jvm_werror() { # TOOL BUILDFILE TEXT
+  [ "$GPART" = static ] || [ "$GPART" = all ] || return 0
+  local kind=$1 bf=$2 txt=$3
+  if grep -qE '(-Werror|allWarningsAsErrors)' <<<"$txt"; then
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear "gate-jvm-werror-$kind" >/dev/null 2>&1 || true
+    return 0
+  fi
+  local wsug="suggest ($bf): enable compiler warnings as errors via an approved config task: Java javac -Xlint:all -Werror; Kotlin compilerOptions { allWarningsAsErrors.set(true) } (Kotlin 2.5.0 makes the unused-return-value checker stable)."
+  printf '%s\n' "$wsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record "gate-jvm-werror-$kind" "CFG-jvm-werror-$kind" java "$bf" "compiler warnings as errors (-Xlint:all -Werror / allWarningsAsErrors) not configured" >/dev/null 2>&1 || true
+}
+
+suggest_rust_clippy_reliability() {
+  [ "$GPART" = static ] || [ "$GPART" = all ] || return 0
+  if grep -qE 'unwrap_used' Cargo.toml 2>/dev/null && grep -qE 'expect_used' Cargo.toml 2>/dev/null && grep -qE 'dbg_macro' Cargo.toml 2>/dev/null; then
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-rust-clippy >/dev/null 2>&1 || true
+    return 0
+  fi
+  local csug="suggest (Cargo.toml, [lints.clippy]): unwrap_used = \"deny\", expect_used = \"deny\", panic = \"deny\", todo = \"deny\", unimplemented = \"deny\", dbg_macro = \"deny\" (allow in tests)."
+  csug="$csug"$'\n'"The factory changes config only in an approved config task."
+  printf '%s\n' "$csug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-rust-clippy CFG-rust-clippy-reliability rust "Cargo.toml" "Clippy reliability lints (unwrap_used, expect_used, panic, todo, unimplemented, dbg_macro) not configured" >/dev/null 2>&1 || true
+}
+
+run_go_stack() {
+  [ -f go.mod ] || return 0
+  if [ "$GPART" = static ] && ! smart_need static.go; then smart_skip static.go; return 0; fi
+  if [ "$GPART" = tests ] && ! smart_need tests.go; then smart_skip tests.go; return 0; fi
+  if [ "$GPART" = all ] && ! smart_need static.go && ! smart_need tests.go; then smart_skip static.go; smart_skip tests.go; return 0; fi
+  [ "$GPART" = mutation ] || section "Go"
+  if ! need go; then return 0; fi
+  if { [ "$GPART" = static ] || [ "$GPART" = all ]; } && smart_need static.go; then
+    run go build ./...
+    run go vet ./...
+    if need gofmt; then
+      local gfmt_out
+      gfmt_out=$(gofmt -l . 2>&1 || true)
+      nrun=$((nrun + 1))
+      if [ -n "$gfmt_out" ]; then
+        echo "+ gofmt -l ."
+        printf '%s\n' "$gfmt_out"
+        echo "FAIL: gofmt found unformatted Go files"
+        fail=1
+      else
+        echo "+ gofmt -l . (OK)"
+      fi
+    fi
+    if ! anyf .golangci.yml .golangci.yaml .golangci.toml .golangci.json; then
+      local glsug="suggest (.golangci.yml): golangci-lint v2 (version: \"2\") with reliability linters: errcheck, govet, ineffassign, staticcheck, unused, bodyclose, sqlclosecheck, errorlint, nilerr, exhaustive."
+      glsug="$glsug"$'\n'"The factory changes config only in an approved config task."
+      printf '%s\n' "$glsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-go-lint CFG-go-lint-v2 go ".golangci.yml" "no golangci-lint v2 config found" >/dev/null 2>&1 || true
+    else
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-go-lint >/dev/null 2>&1 || true
+    fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; } && smart_need tests.go; then
+    run go mod verify
+    run go test -count=1 ./...
+    if [ "${FACTORY_GO_RACE:-1}" = 0 ]; then
+      echo "INFO: go test -race skipped (FACTORY_GO_RACE=0)"
+    else
+      local cgo_en cc_bin
+      cgo_en=$(go env CGO_ENABLED 2>/dev/null || echo 0)
+      cc_bin=$(go env CC 2>/dev/null || echo cc)
+      if [ "$cgo_en" != 1 ] || ! command -v "$cc_bin" >/dev/null 2>&1; then
+        warn "go test -race skipped (CGO_ENABLED=$cgo_en, C compiler '$cc_bin' unavailable). Set FACTORY_GO_RACE=0 to silence."
+      else
+        run go test -race -count=1 ./...
+      fi
+    fi
+  fi
+}
+
+run_kubeconform_check() { # LABEL TARGET (TARGET is "-" for stdin or a file path)
+  local label=$1 target=$2 kc_out kc_rc kc_report kc_verdict kc_line had_e=0
+  case "$-" in *e*) had_e=1 ;; esac
+  nrun=$((nrun + 1))
+  set +e
+  kc_out=$(kubeconform -strict -summary "$target" 2>&1)
+  kc_rc=$?
+  [ "$had_e" = 1 ] && set -e
+  [ -n "$kc_out" ] && printf '%s\n' "$kc_out"
+  # Parse kubeconform output line by line. "Summary: ... Invalid: 0 ... Skipped: 0" is never a finding.
+  kc_report=$(printf '%s\n' "$kc_out" | "$KIT_BIN/factory-python" -c '
+import re, sys
+missing, hard = [], []
+sum_invalid = sum_skipped = 0
+have_summary = False
+miss_re = re.compile(r"could not find schema|no schema found|missing schema|\s-\s*skipped\b|\bskipped:", re.I)
+hard_re = re.compile(r"\s-\s*invalid\b|\binvalid:|\s-\s*error\b|\berror:", re.I)
+for raw in sys.stdin.read().splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    if re.match(r"(?i)^summary:", line):
+        have_summary = True
+        m = re.search(r"(?i)\binvalid:\s*(\d+)", line)
+        if m:
+            sum_invalid = int(m.group(1))
+        m = re.search(r"(?i)\bskipped:\s*(\d+)", line)
+        if m:
+            sum_skipped = int(m.group(1))
+        continue
+    if miss_re.search(line):
+        missing.append(line)
+    elif hard_re.search(line):
+        hard.append(line)
+for l in missing:
+    print("WARN " + l)
+if sum_skipped > 0 and not missing:
+    print("WARN kubeconform skipped %d resource(s) whose schema is missing" % sum_skipped)
+rc = int(sys.argv[1])
+verdict = "CLEAN"
+if sum_invalid > 0 or hard:
+    verdict = "INVALID"
+elif missing or sum_skipped > 0:
+    verdict = "MISSING"
+elif rc != 0:
+    verdict = "INVALID"
+print("VERDICT " + verdict)
+' "$kc_rc")
+  while IFS= read -r kc_line; do
+    case "$kc_line" in
+      "WARN "*) warn "kubeconform missing schema ($label): ${kc_line#WARN }" ;;
+    esac
+  done <<KC_REPORT_EOF
+$kc_report
+KC_REPORT_EOF
+  kc_verdict=$(printf '%s\n' "$kc_report" | sed -n 's/^VERDICT //p' | tail -n 1)
+  case "$kc_verdict" in
+    CLEAN) ;;
+    MISSING)
+      if [ "${FACTORY_KUBECONFORM_ALLOW_MISSING_SCHEMAS:-0}" = 1 ]; then
+        warn "kubeconform allowed missing-schema resource(s) on $label (FACTORY_KUBECONFORM_ALLOW_MISSING_SCHEMAS=1)"
+      else
+        echo "FAIL: kubeconform on $label (missing schema; set FACTORY_KUBECONFORM_ALLOW_MISSING_SCHEMAS=1 to allow with a WARN)"
+        fail=1
+      fi ;;
+    *)
+      echo "FAIL: kubeconform on $label"
+      fail=1 ;;
+  esac
+}
+
+
+if [ "$MODE" != full ] || [ "$FF" = 0 ]; then
+GPART=all
+
+section "test integrity"
+run "$KIT_BIN/factory-integrity" "$BASE"
+# Version 4.5 (Dec 15, 2026, t227u): a new lint suppression that the user allowed ("Suppress: allowed <file>" in
+# the approved task) is a gate WARN: it stays in the gate output, the warning count of last.txt and the log.
+if [ -z "${FACTORY_GATE_VERBOSE:-}" ] && [ -f "$LOGDIR/$nrun-factory-integrity.log" ]; then
+  while IFS= read -r l; do [ -n "$l" ] && warn "${l#WARN: }"; done <<EOF
+$(grep '^WARN: lint suppression allowed by the user' "$LOGDIR/$nrun-factory-integrity.log" || true)
+EOF
+fi
+
+# ---------- Version 4.0: the tests linked to business rules, first ----------
+# factory-rules --tests prints the tests of the rules whose paths match the changed files.
+if [ -f business-rules/RULES.md ]; then
+  if ! smart_need tests.linked-rules; then smart_skip tests.linked-rules
+  else
+  chg=$(git diff --name-only "$SCOPE_BASE" 2>/dev/null || true)
+  if [ -n "$chg" ]; then
+    # shellcheck disable=SC2086
+    ids=$(set -f; "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --tests $chg 2>/dev/null | sort -u)
+    # Version 4.5 (Dec 15, 2026, decision 6): in full mode the full test suite of the stack runs later in this
+    # gate and runs these tests too, so they do not run first a second time. Go has no full suite in the gate: its
+    # linked tests still run here.
+    if [ -n "$ids" ] && [ "$MODE" = full ]; then
+      skipped=''
+      if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then ids=$(printf '%s\n' "$ids" | grep -vE '\.py(::|$)' || true); skipped="$skipped Python"; fi
+      if [ -f package.json ] && grep -q '"test"[[:space:]]*:' package.json; then ids=$(printf '%s\n' "$ids" | grep -vE '\.[cm]?[jt]sx?(::|$)' || true); skipped="$skipped JavaScript"; fi
+      if [ -f Cargo.toml ]; then ids=$(printf '%s\n' "$ids" | grep -vE '\.rs(::|$)' || true); skipped="$skipped Rust"; fi
+      [ -n "$skipped" ] && echo "skip linked tests first ($skipped): the full suite of this gate runs them (decision 6)."
+    fi
+    if [ -n "$ids" ]; then
+      section "business rules (linked tests first)"
+      py=$(printf '%s\n' "$ids" | grep -E '\.py(::|$)' || true)
+      gor=$(printf '%s\n' "$ids" | grep -E '\.go(::|$)' || true)
+      rs=$(printf '%s\n' "$ids" | grep -E '\.rs(::|$)' || true)
+      js=$(printf '%s\n' "$ids" | grep -E '\.[cm]?[jt]sx?(::|$)' || true)
+      other=$(printf '%s\n' "$ids" | grep -vE '\.(py|go|rs|[cm]?[jt]sx?)(::|$)' || true)
+      # shellcheck disable=SC2086
+      if [ -n "$py" ]; then
+        if [ -f uv.lock ] && have uv; then set -f; run uv run --frozen python -m pytest -q $py; set +f
+        elif have python3; then set -f; run python3 -m pytest -q $py; set +f; fi
+      fi
+      if [ -n "$gor" ] && need go; then
+        for t in $gor; do f=${t%%::*}; n=${t#*::}; [ "$n" = "$t" ] && n='.'; run go test -run "^${n}$" "./$(dirname "$f")"; done
+      fi
+      if [ -n "$rs" ] && need cargo; then
+        for t in $rs; do n=${t#*::}; [ "$n" = "$t" ] && continue; run cargo test --quiet "$n"; done
+      fi
+      if [ -n "$js" ]; then
+        _js_files=()
+        while IFS= read -r _jf; do
+          [ -n "$_jf" ] && _js_files+=("$_jf")
+        done <<JS_EOF
+$(printf '%s\n' "$js" | sed 's/::.*//' | sort -u)
+JS_EOF
+        if [ "${#_js_files[@]}" -gt 0 ]; then
+          if [ -f package.json ] && grep -q '"vitest"' package.json; then run npx vitest run "${_js_files[@]}"
+          elif [ -f package.json ] && grep -q '"jest"' package.json; then run npx jest "${_js_files[@]}"
+          else warn "linked JavaScript tests found, but no vitest or jest in package.json; they run with the normal tests"; fi
+        fi
+      fi
+      if [ -n "$other" ]; then echo "INFO: linked tests that run with the normal tests: $(printf '%s ' $other)"; fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Version 4.1: the rule properties of the approved rules ----------
+# factory-rules --properties: a fixed seed, 100 cases (fast) or 1000 cases (full). It runs only
+# the property tests, reads the source and installs nothing. FACTORY_PROPERTIES=0 skips it.
+# Version 4.6: the property status of the project. A missing property library or Bombadil is a
+# WARN only; it never fails the gate. NEEDS_SETUP is a note for planning, not a gate result.
+if [ "${FACTORY_PROPERTIES:-1}" != 0 ]; then
+  pbt_status=$("$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --libs 2>/dev/null | grep '^WARN: property status MISSING ' || true)
+  if [ -n "$pbt_status" ]; then
+    printf '%s\n' "$pbt_status"
+    warns=$((warns + $(printf '%s\n' "$pbt_status" | grep -c .)))
+  fi
+fi
+if [ -f business-rules/RULES.md ] && [ "${FACTORY_PROPERTIES:-1}" != 0 ]; then
+  if ! smart_need properties; then smart_skip properties
+  else
+  if "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --list 2>/dev/null | grep -q '^PLAN '; then
+    section "business rules (rule properties)"
+    if [ "$MODE" = fast ]; then run "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties
+    else run "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --deep; fi
+  fi
+  fi
+fi
+
+# ---------- Version 4.3: the web UI properties (Bombadil) ----------
+# Only when the user wrote .factory/bombadil.txt (the app URL). factory-rules --ui runs each spec
+# in a headless browser (fast: time 20s, full: time 2m). Bombadil, the browser or the setup file
+# missing (exit 3): WARN with the printed install command, or FAIL when required-tools.txt names
+# bombadil. Nothing installs. browser: session needs the user (exit 4: no factory Chrome, no tab, or
+# a certificate or login error in the tab): WARN "ASK USER", or FAIL when bombadil is required.
+if [ -f .factory/bombadil.txt ] && [ "${FACTORY_UI:-1}" != 0 ]; then
+  if ! smart_need ui.bombadil; then smart_skip ui.bombadil
+  else
+  section "web UI properties (Bombadil)"
+  uiargs="--ui"; [ "$MODE" = full ] && uiargs="--ui --deep"
+  nrun=$((nrun + 1)); uilog="$LOGDIR/$nrun-factory-rules-ui.log"
+  uiid=ui.fast; [ "$MODE" = full ] && uiid=ui.deep
+  if rl=$(st_check "$uiid" tree ""); then printf '%s\n' "$rl" > "$uilog"; uirc=reused
+  else
+  # shellcheck disable=SC2086
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" $uiargs >"$uilog" 2>&1 </dev/null; uirc=$?
+  if [ "$uirc" = 0 ]; then st_pend "$uiid" tree "" PASS "$uilog"; elif [ "$uirc" = 1 ]; then st_pend "$uiid" tree "" FAIL "$uilog"; fi
+  fi
+  if [ "$uirc" = reused ]; then echo "ok   ($(head -n 1 "$uilog" | sed 's/ ([^()]*)$//')) factory-rules $uiargs"; note ok factory-rules-ui
+  elif [ "$uirc" = 0 ]; then echo "ok   factory-rules $uiargs"; note ok factory-rules-ui
+  elif [ "$uirc" = 3 ]; then
+    uimsg=$(sed -n 's/^ui: MISSING //p' "$uilog" | head -n 1)
+    # Version 4.6: a missing Bombadil or browser is always a WARN, also when required-tools.txt names it.
+    warn "$uimsg Skipped. Run factory-init --properties to set up the web UI properties."
+  elif [ "$uirc" = 2 ] && grep -q '^ui: CONFIG ' "$uilog"; then
+    # Version 4.3: a wrong .factory/bombadil.txt stops the gate (never a WARN, never a guess).
+    note FAIL factory-rules-ui
+    echo "FAIL: .factory/bombadil.txt is wrong. ASK USER (only the user edits it):"; sed 's/^/  | /' "$uilog"; fail=1
+  elif [ "$uirc" = 4 ]; then
+    # browser: session and the user must act (start the factory Chrome, or open and authenticate the tab).
+    uimsg=$(sed -n 's/^ui: ASK USER //p' "$uilog" | head -n 1)
+    if required bombadil; then echo "FAIL: ASK USER $uimsg"; sed -n '2,$p' "$uilog" | sed 's/^/  | /'; fail=1; note FAIL factory-rules-ui
+    else warn "ASK USER $uimsg The web UI properties did not run (factory-rules --ui --preflight prints the Chrome command)."; fi
+  else
+    note FAIL factory-rules-ui
+    echo "FAIL: factory-rules $uiargs"; tail -n "${FACTORY_GATE_TAIL:-20}" "$uilog" | sed 's/^/  | /'
+    echo "  (full output: $uilog)"; fail=1
+  fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Gradle ----------
+if anyf build.gradle build.gradle.kts settings.gradle settings.gradle.kts; then
+  if ! smart_need static.gradle && ! smart_need tests.gradle && ! smart_need mutation; then smart_skip static.gradle; smart_skip tests.gradle
+  else
+  [ "$GPART" = mutation ] || section "Gradle (Java/Kotlin)"
+  if [ -x ./gradlew ]; then GRADLE=./gradlew
+  elif need gradle; then GRADLE=gradle
+  else GRADLE=""; fi
+  if [ -n "$GRADLE" ]; then
+    gfiles=$(findf -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml')
+    gtext=$(printf '%s\n' "$gfiles" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    # A here-string, not a pipe: with pipefail, grep -q can make a pipe fail.
+    gplugin() { grep -qE "$1" <<<"$gtext"; }
+    lint=""
+    if gplugin 'com\.diffplug\.spotless|spotless'; then lint="$lint spotlessCheck"; fi
+    if gplugin 'org\.jlleitschuh\.gradle\.ktlint|ktlint'; then lint="$lint ktlintCheck"; fi
+    if gplugin 'io\.gitlab\.arturbosch\.detekt|detekt'; then lint="$lint detekt"; fi
+    if [ -z "$lint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then warn "no Spotless, ktlint or detekt plugin found in the Gradle build"; fi
+    # Version 4.5 (Dec 15, 2026, t256u, t257u): the Java linter. PMD and Checkstyle run in gate fast; in gate full,
+    # build runs check, and check runs them, so they are not added again (no duplicate task run).
+    jlint=""
+    if gplugin "id[ (]*['\"]pmd['\"]|apply plugin: *['\"]pmd['\"]|^[[:space:]]*pmd[[:space:]]*[{]"; then jlint="$jlint pmdMain pmdTest"; fi
+    if gplugin "id[ (]*['\"]checkstyle['\"]|apply plugin: *['\"]checkstyle['\"]|^[[:space:]]*checkstyle[[:space:]]*[{]"; then jlint="$jlint checkstyleMain checkstyleTest"; fi
+    if [ -z "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      gwarn_j="no Java linter (PMD or Checkstyle) configured in the Gradle build"
+      warn "$gwarn_j"
+      if grep -q 'build.gradle.kts' <<<"$gfiles"; then
+        gbf=build.gradle.kts
+        gsug="suggest (build.gradle.kts): plugins { id(\"pmd\") }  and  pmd { toolVersion = \"7.31.0\"; ruleSetFiles = files(\"config/pmd/ruleset.xml\"); ruleSets = listOf() }"
+      else
+        gbf=build.gradle
+        gsug="suggest (build.gradle): plugins { id 'pmd' }  and  pmd { toolVersion = '7.31.0'; ruleSetFiles = files('config/pmd/ruleset.xml'); ruleSets = [] }"
+      fi
+      gsug="$gsug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      gsug="$gsug"$'\n'"or Checkstyle: plugins { id(\"checkstyle\") } with config/checkstyle/checkstyle.xml (CyclomaticComplexity max 15)."
+      gsug="$gsug"$'\n'"Gradle downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      gsug="$gsug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$gsug" | sed 's/^/  | /'
+      printf '%s\n' "$gsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-gradle CFG-java-lint-gradle java "$gbf config/pmd/ruleset.xml" "$gwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-gradle >/dev/null 2>&1 || true
+    fi
+    suggest_jvm_werror gradle "$(grep -q 'build.gradle.kts' <<<"$gfiles" && echo build.gradle.kts || echo build.gradle)" "$gtext"
+    if [ "$MODE" = fast ]; then
+      # shellcheck disable=SC2086
+      run "$GRADLE" --quiet $lint $jlint classes testClasses
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # build = compile + test + check (check includes the lint tasks of the plugins above).
+      # shellcheck disable=SC2086
+      run "$GRADLE" build $lint
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if gplugin 'info\.solidsoft\.pitest'; then run "$GRADLE" pitest
+        else warn "FACTORY_MUTATION=1 but the Gradle PIT plugin (info.solidsoft.pitest) is not configured"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Maven ----------
+if [ -f pom.xml ]; then
+  if ! smart_need static.maven && ! smart_need tests.maven && ! smart_need mutation; then smart_skip static.maven; smart_skip tests.maven
+  else
+  [ "$GPART" = mutation ] || section "Maven (Java/Kotlin)"
+  if [ -x ./mvnw ]; then MVN=./mvnw
+  elif need mvn; then MVN=mvn
+  else MVN=""; fi
+  if [ -n "$MVN" ]; then
+    poms=$(findf -name pom.xml)
+    mtext=$(printf '%s\n' "$poms" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    mplugin() { grep -qE "$1" <<<"$mtext"; }
+    # Version 4.5 (t256u, t257u): the Java linter (maven-pmd-plugin, maven-checkstyle-plugin). Gate fast runs pmd:check and
+    # checkstyle:check. Gate full runs verify; a check goal that the pom binds runs there, else the gate adds it (one time).
+    mbound() { awk -v a="$1" 'index($0, "<artifactId>" a "</artifactId>") {p=1} p && /<goal>check<\/goal>/ {f=1} p && /<\/plugin>/ {p=0} END {exit !f}' <<<"$mtext"; }
+    mlint=""; mlint_full=""
+    if mplugin 'maven-pmd-plugin'; then mlint="$mlint pmd:check"; mbound maven-pmd-plugin || mlint_full="$mlint_full pmd:check"; fi
+    if mplugin 'maven-checkstyle-plugin'; then mlint="$mlint checkstyle:check"; mbound maven-checkstyle-plugin || mlint_full="$mlint_full checkstyle:check"; fi
+    if mplugin 'spotless-maven-plugin'; then mbound spotless-maven-plugin || mlint_full="$mlint_full spotless:check"; fi
+    if mplugin 'detekt-maven-plugin'; then mlint="$mlint detekt:check"; mbound detekt-maven-plugin || mlint_full="$mlint_full detekt:check"; fi
+    if mplugin 'ktlint-maven-plugin'; then mlint="$mlint ktlint:check"; mbound ktlint-maven-plugin || mlint_full="$mlint_full ktlint:check"; fi
+    suggest_jvm_werror maven pom.xml "$mtext"
+    if [ -z "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      mwarn_j="no Java linter (PMD or Checkstyle) configured in pom.xml"
+      warn "$mwarn_j"
+      msug="suggest (pom.xml, build/plugins): <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-pmd-plugin</artifactId><version>3.26.0</version>"
+      msug="$msug"$'\n'"  <configuration><rulesets><ruleset>config/pmd/ruleset.xml</ruleset></rulesets></configuration><executions><execution><goals><goal>check</goal></goals></execution></executions></plugin>"
+      msug="$msug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      msug="$msug"$'\n'"or Checkstyle: maven-checkstyle-plugin with the check goal and CyclomaticComplexity max 15."
+      msug="$msug"$'\n'"Maven downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      msug="$msug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$msug" | sed 's/^/  | /'
+      printf '%s\n' "$msug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-maven CFG-java-lint-maven java "pom.xml config/pmd/ruleset.xml" "$mwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-maven >/dev/null 2>&1 || true
+    fi
+    if [ "$MODE" = fast ]; then
+      if mplugin 'spotless-maven-plugin'; then run "$MVN" --batch-mode --no-transfer-progress --quiet spotless:check; fi
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress --quiet test-compile $mlint
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # verify = compile + unit tests (surefire) + integration tests (failsafe) + bound checks.
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress verify $mlint_full
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if mplugin 'pitest-maven'; then run "$MVN" --batch-mode --no-transfer-progress org.pitest:pitest-maven:mutationCoverage
+        else warn "FACTORY_MUTATION=1 but pitest-maven is not configured in pom.xml"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Python ----------
+if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then
+  if ! smart_need static.python && ! smart_need tests.python && ! smart_need mutation; then smart_skip static.python; smart_skip tests.python
+  else
+  [ "$GPART" = mutation ] || section "Python"
+  PYMODE=plain
+  if [ -f uv.lock ] && have uv; then PYMODE=uv
+  elif [ -f poetry.lock ] && have poetry; then PYMODE=poetry
+  elif [ -f uv.lock ]; then need uv || true
+  elif [ -f poetry.lock ]; then need poetry || true
+  fi
+    py() {
+    case "$PYMODE" in
+      uv) uv run --frozen --no-sync "$@" ;;   # 4.2: --no-sync, the gate never installs or updates the venv
+      poetry) poetry run "$@" ;;
+      *) "$@" ;;
+    esac
+  }
+  pyhint() {   # 4.2: the install command for the project manager (printed, never run)
+    case "$PYMODE" in
+      uv) printf ' Suggested install (run it yourself): uv add --dev %s' "$1" ;;
+      poetry) printf ' Suggested install (run it yourself): poetry add --group dev %s' "$1" ;;
+    esac
+  }
+  pyhave() { py sh -c 'command -v "$1"' _ "$1" >/dev/null 2>&1; }
+  pyneed() {
+    if pyhave "$1"; then return 0; fi
+    if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+    else warn "$1 is not installed ($PYMODE). Skipped. (Add it to $REQ_FILE to make it required.)$(pyhint "$1")"; fi
+    return 1
+  }
+  pycfg() { grep -qsE "$1" pyproject.toml setup.cfg tox.ini 2>/dev/null; }
+  if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+  if pyneed ruff; then
+    run py ruff check .
+    if pycfg '^\[tool\.ruff' || [ -f ruff.toml ] || [ -f .ruff.toml ]; then run py ruff format --check .; fi
+  fi
+  run_py_typecheck
+  suggest_py_ruff_reliability
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+    # Version 4.5 (t240u): a JUnit file, so that factory-gate --report ac shows the acceptance tests of this run.
+    if pyneed pytest; then run py pytest -q "--junitxml=$LOGDIR/junit-pytest.xml"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+    if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+      if pycfg '^\[(tool\.)?mutmut'; then
+        if pyneed mutmut; then run py mutmut run; fi
+      else warn "FACTORY_MUTATION=1 but mutmut is not configured"; fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- JavaScript and TypeScript ----------
+if [ -f package.json ]; then
+  if ! smart_need static.js-ts && ! smart_need tests.js-ts && ! smart_need mutation; then smart_skip static.js-ts; smart_skip tests.js-ts
+  else
+  [ "$GPART" = mutation ] || section "JavaScript/TypeScript"
+  if [ -f pnpm-lock.yaml ]; then PM=pnpm
+  elif [ -f yarn.lock ]; then PM=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+  else PM=npm; fi
+  if need node && need "$PM"; then
+    hasscript() { node -e 'const s=(require("./package.json").scripts||{}); process.exit(s[process.argv[1]] ? 0 : 1)' "$1"; }
+    bin() { [ -x "node_modules/.bin/$1" ]; }
+    if [ ! -d node_modules ]; then warn "node_modules is missing. Run '$PM install' first. Local tools are skipped."; fi
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    if hasscript lint; then run "$PM" run lint
+    elif anyf eslint.config.* .eslintrc*; then
+      if bin eslint; then run node_modules/.bin/eslint .
+      elif required eslint; then echo "FAIL: required tool eslint is not installed"; fail=1
+      else warn "eslint config found, but eslint is not installed. Skipped."; fi
+    else warn "no lint script and no eslint config"; fi
+    if [ -f tsconfig.json ]; then
+      if hasscript typecheck; then run "$PM" run typecheck
+      elif hasscript type-check; then run "$PM" run type-check
+      elif bin tsc; then run node_modules/.bin/tsc --noEmit
+      elif required tsc; then echo "FAIL: required tool tsc is not installed"; fail=1
+      else warn "tsconfig.json found, but tsc is not installed. Skipped."; fi
+    fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if hasscript test; then run "$PM" run test
+      else warn "package.json has no test script"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if anyf stryker.conf.* stryker.config.* && bin stryker; then
+          run node_modules/.bin/stryker run --incremental
+        else warn "FACTORY_MUTATION=1 but Stryker is not configured or not installed"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Rust ----------
+if [ -f Cargo.toml ]; then
+  if ! smart_need static.rust && ! smart_need tests.rust && ! smart_need mutation; then smart_skip static.rust; smart_skip tests.rust
+  else
+  [ "$GPART" = mutation ] || section "Rust"
+  if need cargo; then
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    run cargo fmt --all --check
+    run cargo clippy --all-targets -- -D warnings
+    suggest_rust_clippy_reliability
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-nextest; then
+        # The factory profile is a tool config: the repo's own .config/nextest.toml wins.
+        if [ -f .factory/nextest.toml ]; then run cargo nextest run --tool-config-file "factory:$PWD/.factory/nextest.toml"
+        else run cargo nextest run; fi
+      else run cargo test; fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if need cargo-mutants; then
+        git diff "$SCOPE_BASE" > "${TMPDIR:-/tmp}/factory-pr.diff"
+        run cargo mutants --in-diff "${TMPDIR:-/tmp}/factory-pr.diff"
+      fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-deny; then run cargo deny check; fi
+      if grep -rqE 'unsafe[[:space:]]*(\{|fn|impl|trait)' --include='*.rs' --exclude-dir=target . 2>/dev/null; then
+        if cargo +nightly miri --version >/dev/null 2>&1; then run cargo +nightly miri test
+        elif required miri; then echo "FAIL: required tool miri is not installed"; fail=1
+        else warn "unsafe code found, but Miri is not installed. Skipped."; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Go ----------
+run_go_stack
+
+# ---------- Version 4.5: complexity (Dec 15, 2026, t254u, t255u, t257u) ----------
+# factory-complexity: a function that this request adds or makes go over the threshold (15, cognitive) is a FAIL; a
+# function already over on the base is one INFO line. The same check ID as factory-checks (no second run on one state).
+cxscan() {
+  local log src
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-complexity.log"
+  if rl=$(st_check complexity hist ""); then
+    printf '%s
+' "$rl" > "$log"; echo "ok   ($(printf '%s
+' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) factory-complexity"; note ok complexity
+    printf '%s
+' "$rl" | sed -n '2,$p' | while IFS= read -r l; do case "$l" in WARN*) echo "$l" ;; esac; done
+    return
+  fi
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" >"$log" 2>&1 </dev/null; src=$?
+  case "$src" in
+    0) echo "ok   factory-complexity"; note ok complexity; grep -E '^(INFO|SUGGEST|  )' "$log" | head -n 12; st_pend complexity hist "" PASS "$log" ;;
+    5) note ok complexity
+       while IFS= read -r l; do warn "$l"; done < <(grep '^WARN ' "$log" | sed 's/^WARN //')
+       grep -E '^(INFO|SUGGEST|  )' "$log" | head -n 30 | sed 's/^/  | /'
+       grep '^WARN ' "$log" | sed 's/^WARN /WARN: /' > "$log.warn"; st_pend complexity hist "" PASS "$log" "$log.warn" ;;
+    *) note FAIL complexity; echo "FAIL: $(head -n 1 "$log")"; sed -n '2,$p' "$log" | head -n "${FACTORY_GATE_TAIL:-20}" | sed 's/^/  | /'
+       echo "  (full output: $log)"; fail=1; st_pend complexity hist "" FAIL "$log" ;;
+  esac
+}
+if [ -x "$KIT_BIN/factory-complexity" ] && [ "${FACTORY_COMPLEXITY:-1}" != 0 ]; then
+  if smart_need static.complexity; then section "complexity"; cxscan
+  else smart_skip static.complexity; fi
+fi
+
+hygscan() {
+  local log src rl l hyg_sha hyg_rc
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-hygiene.log"
+  hyg_sha=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_hygiene.py" check-approval --repo "$REPO_TOP" 2>&1); hyg_rc=$?
+  if [ "$hyg_rc" -eq 3 ]; then
+    return 0
+  fi
+  if [ "$hyg_rc" -ne 0 ]; then
+    printf '%s\n' "$hyg_sha" > "$log"
+    note FAIL hygiene
+    printf '%s\n' "$hyg_sha"
+    echo "  (full output: $log)"
+    fail=1
+    st_pend hygiene hist "sha256=unapproved" FAIL "$log"
+    return
+  fi
+  if rl=$(st_check hygiene hist "sha256=$hyg_sha"); then
+    printf '%s\n' "$rl" > "$log"
+    echo "ok   ($(printf '%s\n' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) factory-hygiene"
+    note ok hygiene
+    while IFS= read -r l; do
+      case "$l" in WARN*) warn "${l#WARN: }" ;; esac
+    done < <(printf '%s\n' "$rl" | sed -n '2,$p')
+    return
+  fi
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory_hygiene.py" run --repo "$REPO_TOP" --base "$SCOPE_BASE" >"$log" 2>&1 </dev/null; src=$?
+  case "$src" in
+    0) echo "ok   factory-hygiene"; note ok hygiene; st_pend hygiene hist "sha256=$hyg_sha" PASS "$log" ;;
+    5) note ok hygiene
+       : > "$log.warn"
+       if [ -s "$log" ]; then
+         while IFS= read -r l; do
+           [ -n "$l" ] || continue
+           warn "factory-hygiene: $l"
+           printf 'WARN: factory-hygiene: %s\n' "$l" >> "$log.warn"
+         done < <(head -n "${FACTORY_GATE_TAIL:-20}" "$log")
+       else
+         warn "factory-hygiene exited 5 (warning)"
+         printf 'WARN: factory-hygiene exited 5 (warning)\n' >> "$log.warn"
+       fi
+       st_pend hygiene hist "sha256=$hyg_sha" PASS "$log" "$log.warn" ;;
+    *) note FAIL hygiene
+       echo "FAIL: factory-hygiene"
+       head -n "${FACTORY_GATE_TAIL:-20}" "$log" | sed 's/^/  | /'
+       echo "  (full output: $log)"; fail=1
+       st_pend hygiene hist "sha256=$hyg_sha" FAIL "$log" ;;
+  esac
+}
+if [ "$MODE" = full ] && [ -f "$KIT_BIN/factory_hygiene.py" ] && { [ -L .factory ] || [ -e .factory/hygiene.py ] || [ -L .factory/hygiene.py ]; }; then
+  if smart_need static.hygiene; then section "hygiene"; hygscan
+  else smart_skip static.hygiene; fi
+fi
+
+# ---------- Helm ----------
+charts=$(findf -name Chart.yaml | grep -v '/charts/' | sed 's#/\{0,1\}Chart\.yaml$##' | sed 's#^$#.#')
+if [ -n "$charts" ]; then
+  if ! smart_need static.helm; then smart_skip static.helm
+  else
+  section "Helm"
+  if need helm; then
+    have kubeconform || need kubeconform || true
+    while read -r c; do
+      [ -z "$c" ] && continue
+      if [ "${FACTORY_HELM_STRICT:-1}" = 0 ]; then
+        echo "INFO: helm lint --strict disabled (FACTORY_HELM_STRICT=0)"
+        run helm lint "$c"
+      else
+        run helm lint --strict "$c"
+      fi
+      if grep -qE '^dependencies:' "$c/Chart.yaml" && ! anyf "$c"/charts/*.tgz; then
+        warn "$c has chart dependencies that are not downloaded. helm template skipped. (Run 'helm dependency build $c' yourself.)"
+        continue
+      fi
+      vals=$(cd "$c" && ls values*.yaml values*.yml 2>/dev/null || true)
+      [ -z "$vals" ] && vals="-"
+      for v in $vals; do
+        if [ "$v" = "-" ]; then vflag=""; else vflag="$c/$v"; fi
+        echo "+ helm template factory-gate $c ${vflag:+-f $vflag} | kubeconform"
+        # helm template renders locally. Never add --validate: it contacts the cluster.
+        if [ -n "$vflag" ]; then out=$(helm template factory-gate "$c" -f "$vflag" 2>&1)
+        else out=$(helm template factory-gate "$c" 2>&1); fi
+        # shellcheck disable=SC2181
+        if [ $? -ne 0 ]; then echo "$out"; echo "FAIL: helm template $c $v"; fail=1; continue; fi
+        if have kubeconform; then
+          run_kubeconform_check "$c $v" - <<<"$out"
+        fi
+      done
+      if have kube-linter; then secscan kube-linter "$c"; fi
+    done <<HELM_EOF
+$charts
+HELM_EOF
+    if ! have kube-linter && ! have conftest; then need kube-linter || true; fi
+  fi
+  fi
+fi
+
+# ---------- Docker ----------
+dockerfiles=$(findf -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' -o -name 'Containerfile')
+if [ -n "$dockerfiles" ]; then
+  if [ "$MODE" = full ]; then _iac_trivy_needed=1; fi
+  if ! smart_need static.docker; then smart_skip static.docker
+  else
+  section "Docker"
+  if need hadolint; then
+    # shellcheck disable=SC2086
+    secscan hadolint $dockerfiles
+  fi
+  if [ "$MODE" = full ]; then
+    _iac_trivy_needed=1
+  fi
+  fi
+fi
+
+# ---------- Kubernetes manifests (outside Helm charts) ----------
+# A manifest is a YAML file with apiVersion: and kind: lines. Helm templates are skipped.
+k8s=""
+while read -r y; do
+  [ -z "$y" ] && continue
+  case "$y" in */templates/*|.github/*|*/.github/*) continue ;; esac
+  if grep -qE '^apiVersion:' "$y" && grep -qE '^kind:' "$y"; then k8s="$k8s$y
+"; fi
+done <<YAML_EOF
+$(findf -name '*.yaml' -o -name '*.yml')
+YAML_EOF
+if [ -n "$k8s" ]; then
+  if ! smart_need static.k8s; then smart_skip static.k8s
+  else
+  section "Kubernetes manifests"
+  if need kubeconform; then
+    while read -r m; do
+      [ -n "$m" ] && run_kubeconform_check "$m" "$m"
+    done <<K8S_EOF
+$k8s
+K8S_EOF
+  fi
+  if [ -d policy ] && have conftest; then
+    while read -r m; do [ -n "$m" ] && run conftest test "$m"; done <<K8S_EOF
+$k8s
+K8S_EOF
+  elif have kube-linter; then
+    # shellcheck disable=SC2086
+    secscan kube-linter $k8s
+  else
+    need kube-linter || true
+  fi
+  fi
+fi
+
+if [ "$MODE" = full ] && fuzz_on; then
+  if smart_need fuzz; then fuzz_stage; else smart_skip fuzz; fi
+fi
+
+
+# ---------- Infrastructure config scan (Trivy) ----------
+# Version 4.6 (SF46-H6): run trivy config by default in full mode when trivy is installed
+# and Docker, Kubernetes, Helm, or Terraform files exist. Missing trivy is a WARN (never auto-installed).
+if [ "$MODE" = full ]; then
+  tf_files=$(findf -name '*.tf')
+  if [ -n "${_iac_trivy_needed:-}" ] || [ -n "${charts:-}" ] || [ -n "${k8s:-}" ] || [ -n "$tf_files" ]; then
+    if smart_need static.trivy; then
+      section "Infrastructure config scan (Trivy)"
+      if have trivy; then
+        secscan trivy .
+      else
+        need trivy || true
+      fi
+    else
+      smart_skip static.trivy
+    fi
+  fi
+fi
+# ---------- Version 4.3: load (only full, only on a hot path) ----------
+# Only when the user wrote .factory/load.txt. factory-load --needed: a changed path is a hot path
+# (hot-paths:, or the paths of the rules in the check: lines). Then factory-load runs the load tool,
+# the thresholds and the business rule invariants. The fast gate never runs load (it must stay
+# fast). The small lane has no exception: a hot path in a small task runs load here too.
+# FACTORY_LOAD=always runs it on each full gate. Each result except PASS fails the gate: a wrong
+# load.txt (2), a missing tool (3, with the install command) and ASK USER (4: remote target or
+# an auth variable not set). Before review and ship, the verifier runs factory-load on the tip
+# (LOAD MODE), and factory-ship needs that PASS.
+if [ "$MODE" = full ] && [ -f .factory/load.txt ]; then
+  if ! smart_need load; then smart_skip load
+  else
+  section "Load and business rule invariants (factory-load)"
+  if [ "${FACTORY_LOAD:-}" = always ] || "$KIT_BIN/factory-python" "$KIT_BIN/factory-load" --needed >/dev/null 2>&1 </dev/null; then
+    nrun=$((nrun + 1)); ldlog="$LOGDIR/$nrun-factory-load.log"
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-load" >"$ldlog" 2>&1 </dev/null; ldrc=$?
+    if [ "$ldrc" = 0 ]; then echo "ok   factory-load ($(sed -n 's/^load: OK (\(.*\))$/\1/p' "$ldlog" | head -n 1))"; note ok factory-load
+    else
+      note FAIL factory-load
+      case "$ldrc" in 2) why="the load setup file is wrong" ;; 3) why="the load tool is missing" ;; 4) why="ASK USER" ;; *) why="a threshold or a business rule invariant failed" ;; esac
+      echo "FAIL: factory-load ($why)"; tail -n "${FACTORY_GATE_TAIL:-20}" "$ldlog" | sed 's/^/  | /'
+      echo "  (full output: $ldlog)"; fail=1
+    fi
+  else
+    echo "skip factory-load: $("$KIT_BIN/factory-python" "$KIT_BIN/factory-load" --needed 2>/dev/null </dev/null | head -n 1)"
+  fi
+  fi
+fi
+else
+# fail fast (t261u): the stages in order, cheapest first
+if ff_begin integrity; then
+section "test integrity"
+run "$KIT_BIN/factory-integrity" "$BASE"
+# Version 4.5 (Dec 15, 2026, t227u): a new lint suppression that the user allowed ("Suppress: allowed <file>" in
+# the approved task) is a gate WARN: it stays in the gate output, the warning count of last.txt and the log.
+if [ -z "${FACTORY_GATE_VERBOSE:-}" ] && [ -f "$LOGDIR/$nrun-factory-integrity.log" ]; then
+  while IFS= read -r l; do [ -n "$l" ] && warn "${l#WARN: }"; done <<EOF
+$(grep '^WARN: lint suppression allowed by the user' "$LOGDIR/$nrun-factory-integrity.log" || true)
+EOF
+fi
+  ff_end
+fi
+
+if ! smart_any static.gradle static.maven static.python static.js-ts static.rust static.go static.complexity static.hygiene static.helm static.docker static.trivy static.k8s; then
+  echo "SKIP static (reason: ${SMART_CLASSES:-smart-gate})"
+elif ff_begin static; then
+GPART=static
+# ---------- Java and Kotlin: Gradle ----------
+if anyf build.gradle build.gradle.kts settings.gradle settings.gradle.kts; then
+  if ! smart_need static.gradle; then smart_skip static.gradle
+  else
+  [ "$GPART" = mutation ] || section "Gradle (Java/Kotlin)"
+  if [ -x ./gradlew ]; then GRADLE=./gradlew
+  elif need gradle; then GRADLE=gradle
+  else GRADLE=""; fi
+  if [ -n "$GRADLE" ]; then
+    gfiles=$(findf -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml')
+    gtext=$(printf '%s\n' "$gfiles" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    # A here-string, not a pipe: with pipefail, grep -q can make a pipe fail.
+    gplugin() { grep -qE "$1" <<<"$gtext"; }
+    lint=""
+    if gplugin 'com\.diffplug\.spotless|spotless'; then lint="$lint spotlessCheck"; fi
+    if gplugin 'org\.jlleitschuh\.gradle\.ktlint|ktlint'; then lint="$lint ktlintCheck"; fi
+    if gplugin 'io\.gitlab\.arturbosch\.detekt|detekt'; then lint="$lint detekt"; fi
+    if [ -z "$lint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then warn "no Spotless, ktlint or detekt plugin found in the Gradle build"; fi
+    # Version 4.5 (Dec 15, 2026, t256u, t257u): the Java linter. PMD and Checkstyle run in gate fast; in gate full,
+    # build runs check, and check runs them, so they are not added again (no duplicate task run).
+    jlint=""
+    if gplugin "id[ (]*['\"]pmd['\"]|apply plugin: *['\"]pmd['\"]|^[[:space:]]*pmd[[:space:]]*[{]"; then jlint="$jlint pmdMain pmdTest"; fi
+    if gplugin "id[ (]*['\"]checkstyle['\"]|apply plugin: *['\"]checkstyle['\"]|^[[:space:]]*checkstyle[[:space:]]*[{]"; then jlint="$jlint checkstyleMain checkstyleTest"; fi
+    if [ -z "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      gwarn_j="no Java linter (PMD or Checkstyle) configured in the Gradle build"
+      warn "$gwarn_j"
+      if grep -q 'build.gradle.kts' <<<"$gfiles"; then
+        gbf=build.gradle.kts
+        gsug="suggest (build.gradle.kts): plugins { id(\"pmd\") }  and  pmd { toolVersion = \"7.31.0\"; ruleSetFiles = files(\"config/pmd/ruleset.xml\"); ruleSets = listOf() }"
+      else
+        gbf=build.gradle
+        gsug="suggest (build.gradle): plugins { id 'pmd' }  and  pmd { toolVersion = '7.31.0'; ruleSetFiles = files('config/pmd/ruleset.xml'); ruleSets = [] }"
+      fi
+      gsug="$gsug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      gsug="$gsug"$'\n'"or Checkstyle: plugins { id(\"checkstyle\") } with config/checkstyle/checkstyle.xml (CyclomaticComplexity max 15)."
+      gsug="$gsug"$'\n'"Gradle downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      gsug="$gsug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$gsug" | sed 's/^/  | /'
+      printf '%s\n' "$gsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-gradle CFG-java-lint-gradle java "$gbf config/pmd/ruleset.xml" "$gwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-gradle >/dev/null 2>&1 || true
+    fi
+    suggest_jvm_werror gradle "$(grep -q 'build.gradle.kts' <<<"$gfiles" && echo build.gradle.kts || echo build.gradle)" "$gtext"
+    if [ "$MODE" = fast ]; then
+      # shellcheck disable=SC2086
+      run "$GRADLE" --quiet $lint $jlint classes testClasses
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # build = compile + test + check (check includes the lint tasks of the plugins above).
+      # shellcheck disable=SC2086
+      run "$GRADLE" build $lint
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if gplugin 'info\.solidsoft\.pitest'; then run "$GRADLE" pitest
+        else warn "FACTORY_MUTATION=1 but the Gradle PIT plugin (info.solidsoft.pitest) is not configured"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Maven ----------
+if [ -f pom.xml ]; then
+  if ! smart_need static.maven; then smart_skip static.maven
+  else
+  [ "$GPART" = mutation ] || section "Maven (Java/Kotlin)"
+  if [ -x ./mvnw ]; then MVN=./mvnw
+  elif need mvn; then MVN=mvn
+  else MVN=""; fi
+  if [ -n "$MVN" ]; then
+    poms=$(findf -name pom.xml)
+    mtext=$(printf '%s\n' "$poms" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    mplugin() { grep -qE "$1" <<<"$mtext"; }
+    # Version 4.5 (t256u, t257u): the Java linter (maven-pmd-plugin, maven-checkstyle-plugin). Gate fast runs pmd:check and
+    # checkstyle:check. Gate full runs verify; a check goal that the pom binds runs there, else the gate adds it (one time).
+    mbound() { awk -v a="$1" 'index($0, "<artifactId>" a "</artifactId>") {p=1} p && /<goal>check<\/goal>/ {f=1} p && /<\/plugin>/ {p=0} END {exit !f}' <<<"$mtext"; }
+    mlint=""; mlint_full=""
+    if mplugin 'maven-pmd-plugin'; then mlint="$mlint pmd:check"; mbound maven-pmd-plugin || mlint_full="$mlint_full pmd:check"; fi
+    if mplugin 'maven-checkstyle-plugin'; then mlint="$mlint checkstyle:check"; mbound maven-checkstyle-plugin || mlint_full="$mlint_full checkstyle:check"; fi
+    if mplugin 'spotless-maven-plugin'; then mbound spotless-maven-plugin || mlint_full="$mlint_full spotless:check"; fi
+    if mplugin 'detekt-maven-plugin'; then mlint="$mlint detekt:check"; mbound detekt-maven-plugin || mlint_full="$mlint_full detekt:check"; fi
+    if mplugin 'ktlint-maven-plugin'; then mlint="$mlint ktlint:check"; mbound ktlint-maven-plugin || mlint_full="$mlint_full ktlint:check"; fi
+    suggest_jvm_werror maven pom.xml "$mtext"
+    if [ -z "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      mwarn_j="no Java linter (PMD or Checkstyle) configured in pom.xml"
+      warn "$mwarn_j"
+      msug="suggest (pom.xml, build/plugins): <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-pmd-plugin</artifactId><version>3.26.0</version>"
+      msug="$msug"$'\n'"  <configuration><rulesets><ruleset>config/pmd/ruleset.xml</ruleset></rulesets></configuration><executions><execution><goals><goal>check</goal></goals></execution></executions></plugin>"
+      msug="$msug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      msug="$msug"$'\n'"or Checkstyle: maven-checkstyle-plugin with the check goal and CyclomaticComplexity max 15."
+      msug="$msug"$'\n'"Maven downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      msug="$msug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$msug" | sed 's/^/  | /'
+      printf '%s\n' "$msug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-maven CFG-java-lint-maven java "pom.xml config/pmd/ruleset.xml" "$mwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-maven >/dev/null 2>&1 || true
+    fi
+    if [ "$MODE" = fast ]; then
+      if mplugin 'spotless-maven-plugin'; then run "$MVN" --batch-mode --no-transfer-progress --quiet spotless:check; fi
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress --quiet test-compile $mlint
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # verify = compile + unit tests (surefire) + integration tests (failsafe) + bound checks.
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress verify $mlint_full
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if mplugin 'pitest-maven'; then run "$MVN" --batch-mode --no-transfer-progress org.pitest:pitest-maven:mutationCoverage
+        else warn "FACTORY_MUTATION=1 but pitest-maven is not configured in pom.xml"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Python ----------
+if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then
+  if ! smart_need static.python; then smart_skip static.python
+  else
+  [ "$GPART" = mutation ] || section "Python"
+  PYMODE=plain
+  if [ -f uv.lock ] && have uv; then PYMODE=uv
+  elif [ -f poetry.lock ] && have poetry; then PYMODE=poetry
+  elif [ -f uv.lock ]; then need uv || true
+  elif [ -f poetry.lock ]; then need poetry || true
+  fi
+    py() {
+    case "$PYMODE" in
+      uv) uv run --frozen --no-sync "$@" ;;   # 4.2: --no-sync, the gate never installs or updates the venv
+      poetry) poetry run "$@" ;;
+      *) "$@" ;;
+    esac
+  }
+  pyhint() {   # 4.2: the install command for the project manager (printed, never run)
+    case "$PYMODE" in
+      uv) printf ' Suggested install (run it yourself): uv add --dev %s' "$1" ;;
+      poetry) printf ' Suggested install (run it yourself): poetry add --group dev %s' "$1" ;;
+    esac
+  }
+  pyhave() { py sh -c 'command -v "$1"' _ "$1" >/dev/null 2>&1; }
+  pyneed() {
+    if pyhave "$1"; then return 0; fi
+    if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+    else warn "$1 is not installed ($PYMODE). Skipped. (Add it to $REQ_FILE to make it required.)$(pyhint "$1")"; fi
+    return 1
+  }
+  pycfg() { grep -qsE "$1" pyproject.toml setup.cfg tox.ini 2>/dev/null; }
+  if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+  if pyneed ruff; then
+    run py ruff check .
+    if pycfg '^\[tool\.ruff' || [ -f ruff.toml ] || [ -f .ruff.toml ]; then run py ruff format --check .; fi
+  fi
+  run_py_typecheck
+  suggest_py_ruff_reliability
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+    # Version 4.5 (t240u): a JUnit file, so that factory-gate --report ac shows the acceptance tests of this run.
+    if pyneed pytest; then run py pytest -q "--junitxml=$LOGDIR/junit-pytest.xml"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+    if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+      if pycfg '^\[(tool\.)?mutmut'; then
+        if pyneed mutmut; then run py mutmut run; fi
+      else warn "FACTORY_MUTATION=1 but mutmut is not configured"; fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- JavaScript and TypeScript ----------
+if [ -f package.json ]; then
+  if ! smart_need static.js-ts; then smart_skip static.js-ts
+  else
+  [ "$GPART" = mutation ] || section "JavaScript/TypeScript"
+  if [ -f pnpm-lock.yaml ]; then PM=pnpm
+  elif [ -f yarn.lock ]; then PM=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+  else PM=npm; fi
+  if need node && need "$PM"; then
+    hasscript() { node -e 'const s=(require("./package.json").scripts||{}); process.exit(s[process.argv[1]] ? 0 : 1)' "$1"; }
+    bin() { [ -x "node_modules/.bin/$1" ]; }
+    if [ ! -d node_modules ]; then warn "node_modules is missing. Run '$PM install' first. Local tools are skipped."; fi
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    if hasscript lint; then run "$PM" run lint
+    elif anyf eslint.config.* .eslintrc*; then
+      if bin eslint; then run node_modules/.bin/eslint .
+      elif required eslint; then echo "FAIL: required tool eslint is not installed"; fail=1
+      else warn "eslint config found, but eslint is not installed. Skipped."; fi
+    else warn "no lint script and no eslint config"; fi
+    if [ -f tsconfig.json ]; then
+      if hasscript typecheck; then run "$PM" run typecheck
+      elif hasscript type-check; then run "$PM" run type-check
+      elif bin tsc; then run node_modules/.bin/tsc --noEmit
+      elif required tsc; then echo "FAIL: required tool tsc is not installed"; fail=1
+      else warn "tsconfig.json found, but tsc is not installed. Skipped."; fi
+    fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if hasscript test; then run "$PM" run test
+      else warn "package.json has no test script"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if anyf stryker.conf.* stryker.config.* && bin stryker; then
+          run node_modules/.bin/stryker run --incremental
+        else warn "FACTORY_MUTATION=1 but Stryker is not configured or not installed"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Rust ----------
+if [ -f Cargo.toml ]; then
+  if ! smart_need static.rust; then smart_skip static.rust
+  else
+  [ "$GPART" = mutation ] || section "Rust"
+  if need cargo; then
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    run cargo fmt --all --check
+    run cargo clippy --all-targets -- -D warnings
+    suggest_rust_clippy_reliability
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-nextest; then
+        # The factory profile is a tool config: the repo's own .config/nextest.toml wins.
+        if [ -f .factory/nextest.toml ]; then run cargo nextest run --tool-config-file "factory:$PWD/.factory/nextest.toml"
+        else run cargo nextest run; fi
+      else run cargo test; fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if need cargo-mutants; then
+        git diff "$SCOPE_BASE" > "${TMPDIR:-/tmp}/factory-pr.diff"
+        run cargo mutants --in-diff "${TMPDIR:-/tmp}/factory-pr.diff"
+      fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-deny; then run cargo deny check; fi
+      if grep -rqE 'unsafe[[:space:]]*(\{|fn|impl|trait)' --include='*.rs' --exclude-dir=target . 2>/dev/null; then
+        if cargo +nightly miri --version >/dev/null 2>&1; then run cargo +nightly miri test
+        elif required miri; then echo "FAIL: required tool miri is not installed"; fail=1
+        else warn "unsafe code found, but Miri is not installed. Skipped."; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Go ----------
+run_go_stack
+
+# ---------- Version 4.5: complexity (Dec 15, 2026, t254u, t255u, t257u) ----------
+# factory-complexity: a function that this request adds or makes go over the threshold (15, cognitive) is a FAIL; a
+# function already over on the base is one INFO line. The same check ID as factory-checks (no second run on one state).
+cxscan() {
+  local log src
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-complexity.log"
+  if rl=$(st_check complexity hist ""); then
+    printf '%s
+' "$rl" > "$log"; echo "ok   ($(printf '%s
+' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) factory-complexity"; note ok complexity
+    printf '%s
+' "$rl" | sed -n '2,$p' | while IFS= read -r l; do case "$l" in WARN*) echo "$l" ;; esac; done
+    return
+  fi
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" >"$log" 2>&1 </dev/null; src=$?
+  case "$src" in
+    0) echo "ok   factory-complexity"; note ok complexity; grep -E '^(INFO|SUGGEST|  )' "$log" | head -n 12; st_pend complexity hist "" PASS "$log" ;;
+    5) note ok complexity
+       while IFS= read -r l; do warn "$l"; done < <(grep '^WARN ' "$log" | sed 's/^WARN //')
+       grep -E '^(INFO|SUGGEST|  )' "$log" | head -n 30 | sed 's/^/  | /'
+       grep '^WARN ' "$log" | sed 's/^WARN /WARN: /' > "$log.warn"; st_pend complexity hist "" PASS "$log" "$log.warn" ;;
+    *) note FAIL complexity; echo "FAIL: $(head -n 1 "$log")"; sed -n '2,$p' "$log" | head -n "${FACTORY_GATE_TAIL:-20}" | sed 's/^/  | /'
+       echo "  (full output: $log)"; fail=1; st_pend complexity hist "" FAIL "$log" ;;
+  esac
+}
+if [ -x "$KIT_BIN/factory-complexity" ] && [ "${FACTORY_COMPLEXITY:-1}" != 0 ]; then
+  if smart_need static.complexity; then section "complexity"; cxscan
+  else smart_skip static.complexity; fi
+fi
+
+hygscan() {
+  local log src rl l hyg_sha hyg_rc
+  nrun=$((nrun + 1)); log="$LOGDIR/$nrun-hygiene.log"
+  hyg_sha=$("$KIT_BIN/factory-python" "$KIT_BIN/factory_hygiene.py" check-approval --repo "$REPO_TOP" 2>&1); hyg_rc=$?
+  if [ "$hyg_rc" -eq 3 ]; then
+    return 0
+  fi
+  if [ "$hyg_rc" -ne 0 ]; then
+    printf '%s\n' "$hyg_sha" > "$log"
+    note FAIL hygiene
+    printf '%s\n' "$hyg_sha"
+    echo "  (full output: $log)"
+    fail=1
+    st_pend hygiene hist "sha256=unapproved" FAIL "$log"
+    return
+  fi
+  if rl=$(st_check hygiene hist "sha256=$hyg_sha"); then
+    printf '%s\n' "$rl" > "$log"
+    echo "ok   ($(printf '%s\n' "$rl" | head -n 1 | sed 's/ ([^()]*)$//')) factory-hygiene"
+    note ok hygiene
+    while IFS= read -r l; do
+      case "$l" in WARN*) warn "${l#WARN: }" ;; esac
+    done < <(printf '%s\n' "$rl" | sed -n '2,$p')
+    return
+  fi
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory_hygiene.py" run --repo "$REPO_TOP" --base "$SCOPE_BASE" >"$log" 2>&1 </dev/null; src=$?
+  case "$src" in
+    0) echo "ok   factory-hygiene"; note ok hygiene; st_pend hygiene hist "sha256=$hyg_sha" PASS "$log" ;;
+    5) note ok hygiene
+       : > "$log.warn"
+       if [ -s "$log" ]; then
+         while IFS= read -r l; do
+           [ -n "$l" ] || continue
+           warn "factory-hygiene: $l"
+           printf 'WARN: factory-hygiene: %s\n' "$l" >> "$log.warn"
+         done < <(head -n "${FACTORY_GATE_TAIL:-20}" "$log")
+       else
+         warn "factory-hygiene exited 5 (warning)"
+         printf 'WARN: factory-hygiene exited 5 (warning)\n' >> "$log.warn"
+       fi
+       st_pend hygiene hist "sha256=$hyg_sha" PASS "$log" "$log.warn" ;;
+    *) note FAIL hygiene
+       echo "FAIL: factory-hygiene"
+       head -n "${FACTORY_GATE_TAIL:-20}" "$log" | sed 's/^/  | /'
+       echo "  (full output: $log)"; fail=1
+       st_pend hygiene hist "sha256=$hyg_sha" FAIL "$log" ;;
+  esac
+}
+if [ "$MODE" = full ] && [ -f "$KIT_BIN/factory_hygiene.py" ] && { [ -L .factory ] || [ -e .factory/hygiene.py ] || [ -L .factory/hygiene.py ]; }; then
+  if smart_need static.hygiene; then section "hygiene"; hygscan
+  else smart_skip static.hygiene; fi
+fi
+
+# ---------- Helm ----------
+charts=$(findf -name Chart.yaml | grep -v '/charts/' | sed 's#/\{0,1\}Chart\.yaml$##' | sed 's#^$#.#')
+if [ -n "$charts" ]; then
+  if ! smart_need static.helm; then smart_skip static.helm
+  else
+  section "Helm"
+  if need helm; then
+    have kubeconform || need kubeconform || true
+    while read -r c; do
+      [ -z "$c" ] && continue
+      if [ "${FACTORY_HELM_STRICT:-1}" = 0 ]; then
+        echo "INFO: helm lint --strict disabled (FACTORY_HELM_STRICT=0)"
+        run helm lint "$c"
+      else
+        run helm lint --strict "$c"
+      fi
+      if grep -qE '^dependencies:' "$c/Chart.yaml" && ! anyf "$c"/charts/*.tgz; then
+        warn "$c has chart dependencies that are not downloaded. helm template skipped. (Run 'helm dependency build $c' yourself.)"
+        continue
+      fi
+      vals=$(cd "$c" && ls values*.yaml values*.yml 2>/dev/null || true)
+      [ -z "$vals" ] && vals="-"
+      for v in $vals; do
+        if [ "$v" = "-" ]; then vflag=""; else vflag="$c/$v"; fi
+        echo "+ helm template factory-gate $c ${vflag:+-f $vflag} | kubeconform"
+        # helm template renders locally. Never add --validate: it contacts the cluster.
+        if [ -n "$vflag" ]; then out=$(helm template factory-gate "$c" -f "$vflag" 2>&1)
+        else out=$(helm template factory-gate "$c" 2>&1); fi
+        # shellcheck disable=SC2181
+        if [ $? -ne 0 ]; then echo "$out"; echo "FAIL: helm template $c $v"; fail=1; continue; fi
+        if have kubeconform; then
+          run_kubeconform_check "$c $v" - <<<"$out"
+        fi
+      done
+      if have kube-linter; then secscan kube-linter "$c"; fi
+    done <<HELM_EOF
+$charts
+HELM_EOF
+    if ! have kube-linter && ! have conftest; then need kube-linter || true; fi
+  fi
+  fi
+fi
+
+# ---------- Docker ----------
+dockerfiles=$(findf -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' -o -name 'Containerfile')
+if [ -n "$dockerfiles" ]; then
+  if [ "$MODE" = full ]; then _iac_trivy_needed=1; fi
+  if ! smart_need static.docker; then smart_skip static.docker
+  else
+  section "Docker"
+  if need hadolint; then
+    # shellcheck disable=SC2086
+    secscan hadolint $dockerfiles
+  fi
+  fi
+fi
+
+# ---------- Kubernetes manifests (outside Helm charts) ----------
+# A manifest is a YAML file with apiVersion: and kind: lines. Helm templates are skipped.
+k8s=""
+while read -r y; do
+  [ -z "$y" ] && continue
+  case "$y" in */templates/*|.github/*|*/.github/*) continue ;; esac
+  if grep -qE '^apiVersion:' "$y" && grep -qE '^kind:' "$y"; then k8s="$k8s$y
+"; fi
+done <<YAML_EOF
+$(findf -name '*.yaml' -o -name '*.yml')
+YAML_EOF
+if [ -n "$k8s" ]; then
+  if ! smart_need static.k8s; then smart_skip static.k8s
+  else
+  section "Kubernetes manifests"
+  if need kubeconform; then
+    while read -r m; do
+      [ -n "$m" ] && run_kubeconform_check "$m" "$m"
+    done <<K8S_EOF
+$k8s
+K8S_EOF
+  fi
+  if [ -d policy ] && have conftest; then
+    while read -r m; do [ -n "$m" ] && run conftest test "$m"; done <<K8S_EOF
+$k8s
+K8S_EOF
+  elif have kube-linter; then
+    # shellcheck disable=SC2086
+    secscan kube-linter $k8s
+  else
+    need kube-linter || true
+  fi
+  fi
+fi
+
+# ---------- Infrastructure config scan (Trivy) ----------
+# Version 4.7: aligned with FF=0 (SF46-H6) so static.trivy runs on container-only, helm-k8s-only, and full-fallback.
+if [ "$MODE" = full ]; then
+  tf_files=$(findf -name '*.tf')
+  if [ -n "${_iac_trivy_needed:-}" ] || [ -n "${charts:-}" ] || [ -n "${k8s:-}" ] || [ -n "$tf_files" ]; then
+    if smart_need static.trivy; then
+      section "Infrastructure config scan (Trivy)"
+      if have trivy; then
+        secscan trivy .
+      else
+        need trivy || true
+      fi
+    else
+      smart_skip static.trivy
+    fi
+  fi
+fi
+  ff_end
+fi
+
+if ! smart_any tests.linked-rules tests.gradle tests.maven tests.python tests.js-ts tests.rust tests.go; then
+  echo "SKIP tests (reason: ${SMART_CLASSES:-smart-gate})"
+elif ff_begin tests; then
+GPART=tests
+# ---------- Version 4.0: the tests linked to business rules, first ----------
+# factory-rules --tests prints the tests of the rules whose paths match the changed files.
+if [ -f business-rules/RULES.md ]; then
+  if ! smart_need tests.linked-rules; then smart_skip tests.linked-rules
+  else
+  chg=$(git diff --name-only "$SCOPE_BASE" 2>/dev/null || true)
+  if [ -n "$chg" ]; then
+    # shellcheck disable=SC2086
+    ids=$(set -f; "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --tests $chg 2>/dev/null | sort -u)
+    # Version 4.5 (Dec 15, 2026, decision 6): in full mode the full test suite of the stack runs later in this
+    # gate and runs these tests too, so they do not run first a second time. Go has no full suite in the gate: its
+    # linked tests still run here.
+    if [ -n "$ids" ] && [ "$MODE" = full ]; then
+      skipped=''
+      if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then ids=$(printf '%s\n' "$ids" | grep -vE '\.py(::|$)' || true); skipped="$skipped Python"; fi
+      if [ -f package.json ] && grep -q '"test"[[:space:]]*:' package.json; then ids=$(printf '%s\n' "$ids" | grep -vE '\.[cm]?[jt]sx?(::|$)' || true); skipped="$skipped JavaScript"; fi
+      if [ -f Cargo.toml ]; then ids=$(printf '%s\n' "$ids" | grep -vE '\.rs(::|$)' || true); skipped="$skipped Rust"; fi
+      [ -n "$skipped" ] && echo "skip linked tests first ($skipped): the full suite of this gate runs them (decision 6)."
+    fi
+    if [ -n "$ids" ]; then
+      section "business rules (linked tests first)"
+      py=$(printf '%s\n' "$ids" | grep -E '\.py(::|$)' || true)
+      gor=$(printf '%s\n' "$ids" | grep -E '\.go(::|$)' || true)
+      rs=$(printf '%s\n' "$ids" | grep -E '\.rs(::|$)' || true)
+      js=$(printf '%s\n' "$ids" | grep -E '\.[cm]?[jt]sx?(::|$)' || true)
+      other=$(printf '%s\n' "$ids" | grep -vE '\.(py|go|rs|[cm]?[jt]sx?)(::|$)' || true)
+      # shellcheck disable=SC2086
+      if [ -n "$py" ]; then
+        if [ -f uv.lock ] && have uv; then set -f; run uv run --frozen python -m pytest -q $py; set +f
+        elif have python3; then set -f; run python3 -m pytest -q $py; set +f; fi
+      fi
+      if [ -n "$gor" ] && need go; then
+        for t in $gor; do f=${t%%::*}; n=${t#*::}; [ "$n" = "$t" ] && n='.'; run go test -run "^${n}$" "./$(dirname "$f")"; done
+      fi
+      if [ -n "$rs" ] && need cargo; then
+        for t in $rs; do n=${t#*::}; [ "$n" = "$t" ] && continue; run cargo test --quiet "$n"; done
+      fi
+      if [ -n "$js" ]; then
+        _js_files=()
+        while IFS= read -r _jf; do
+          [ -n "$_jf" ] && _js_files+=("$_jf")
+        done <<JS_EOF
+$(printf '%s\n' "$js" | sed 's/::.*//' | sort -u)
+JS_EOF
+        if [ "${#_js_files[@]}" -gt 0 ]; then
+          if [ -f package.json ] && grep -q '"vitest"' package.json; then run npx vitest run "${_js_files[@]}"
+          elif [ -f package.json ] && grep -q '"jest"' package.json; then run npx jest "${_js_files[@]}"
+          else warn "linked JavaScript tests found, but no vitest or jest in package.json; they run with the normal tests"; fi
+        fi
+      fi
+      if [ -n "$other" ]; then echo "INFO: linked tests that run with the normal tests: $(printf '%s ' $other)"; fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Gradle ----------
+if anyf build.gradle build.gradle.kts settings.gradle settings.gradle.kts; then
+  if ! smart_need tests.gradle; then smart_skip tests.gradle
+  else
+  [ "$GPART" = mutation ] || section "Gradle (Java/Kotlin)"
+  if [ -x ./gradlew ]; then GRADLE=./gradlew
+  elif need gradle; then GRADLE=gradle
+  else GRADLE=""; fi
+  if [ -n "$GRADLE" ]; then
+    gfiles=$(findf -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml')
+    gtext=$(printf '%s\n' "$gfiles" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    # A here-string, not a pipe: with pipefail, grep -q can make a pipe fail.
+    gplugin() { grep -qE "$1" <<<"$gtext"; }
+    lint=""
+    if gplugin 'com\.diffplug\.spotless|spotless'; then lint="$lint spotlessCheck"; fi
+    if gplugin 'org\.jlleitschuh\.gradle\.ktlint|ktlint'; then lint="$lint ktlintCheck"; fi
+    if gplugin 'io\.gitlab\.arturbosch\.detekt|detekt'; then lint="$lint detekt"; fi
+    if [ -z "$lint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then warn "no Spotless, ktlint or detekt plugin found in the Gradle build"; fi
+    # Version 4.5 (Dec 15, 2026, t256u, t257u): the Java linter. PMD and Checkstyle run in gate fast; in gate full,
+    # build runs check, and check runs them, so they are not added again (no duplicate task run).
+    jlint=""
+    if gplugin "id[ (]*['\"]pmd['\"]|apply plugin: *['\"]pmd['\"]|^[[:space:]]*pmd[[:space:]]*[{]"; then jlint="$jlint pmdMain pmdTest"; fi
+    if gplugin "id[ (]*['\"]checkstyle['\"]|apply plugin: *['\"]checkstyle['\"]|^[[:space:]]*checkstyle[[:space:]]*[{]"; then jlint="$jlint checkstyleMain checkstyleTest"; fi
+    if [ -z "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      gwarn_j="no Java linter (PMD or Checkstyle) configured in the Gradle build"
+      warn "$gwarn_j"
+      if grep -q 'build.gradle.kts' <<<"$gfiles"; then
+        gbf=build.gradle.kts
+        gsug="suggest (build.gradle.kts): plugins { id(\"pmd\") }  and  pmd { toolVersion = \"7.31.0\"; ruleSetFiles = files(\"config/pmd/ruleset.xml\"); ruleSets = listOf() }"
+      else
+        gbf=build.gradle
+        gsug="suggest (build.gradle): plugins { id 'pmd' }  and  pmd { toolVersion = '7.31.0'; ruleSetFiles = files('config/pmd/ruleset.xml'); ruleSets = [] }"
+      fi
+      gsug="$gsug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      gsug="$gsug"$'\n'"or Checkstyle: plugins { id(\"checkstyle\") } with config/checkstyle/checkstyle.xml (CyclomaticComplexity max 15)."
+      gsug="$gsug"$'\n'"Gradle downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      gsug="$gsug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$gsug" | sed 's/^/  | /'
+      printf '%s\n' "$gsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-gradle CFG-java-lint-gradle java "$gbf config/pmd/ruleset.xml" "$gwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-gradle >/dev/null 2>&1 || true
+    fi
+    suggest_jvm_werror gradle "$(grep -q 'build.gradle.kts' <<<"$gfiles" && echo build.gradle.kts || echo build.gradle)" "$gtext"
+    if [ "$MODE" = fast ]; then
+      # shellcheck disable=SC2086
+      run "$GRADLE" --quiet $lint $jlint classes testClasses
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # build = compile + test + check (check includes the lint tasks of the plugins above).
+      # shellcheck disable=SC2086
+      run "$GRADLE" build $lint
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if gplugin 'info\.solidsoft\.pitest'; then run "$GRADLE" pitest
+        else warn "FACTORY_MUTATION=1 but the Gradle PIT plugin (info.solidsoft.pitest) is not configured"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Maven ----------
+if [ -f pom.xml ]; then
+  if ! smart_need tests.maven; then smart_skip tests.maven
+  else
+  [ "$GPART" = mutation ] || section "Maven (Java/Kotlin)"
+  if [ -x ./mvnw ]; then MVN=./mvnw
+  elif need mvn; then MVN=mvn
+  else MVN=""; fi
+  if [ -n "$MVN" ]; then
+    poms=$(findf -name pom.xml)
+    mtext=$(printf '%s\n' "$poms" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    mplugin() { grep -qE "$1" <<<"$mtext"; }
+    # Version 4.5 (t256u, t257u): the Java linter (maven-pmd-plugin, maven-checkstyle-plugin). Gate fast runs pmd:check and
+    # checkstyle:check. Gate full runs verify; a check goal that the pom binds runs there, else the gate adds it (one time).
+    mbound() { awk -v a="$1" 'index($0, "<artifactId>" a "</artifactId>") {p=1} p && /<goal>check<\/goal>/ {f=1} p && /<\/plugin>/ {p=0} END {exit !f}' <<<"$mtext"; }
+    mlint=""; mlint_full=""
+    if mplugin 'maven-pmd-plugin'; then mlint="$mlint pmd:check"; mbound maven-pmd-plugin || mlint_full="$mlint_full pmd:check"; fi
+    if mplugin 'maven-checkstyle-plugin'; then mlint="$mlint checkstyle:check"; mbound maven-checkstyle-plugin || mlint_full="$mlint_full checkstyle:check"; fi
+    if mplugin 'spotless-maven-plugin'; then mbound spotless-maven-plugin || mlint_full="$mlint_full spotless:check"; fi
+    if mplugin 'detekt-maven-plugin'; then mlint="$mlint detekt:check"; mbound detekt-maven-plugin || mlint_full="$mlint_full detekt:check"; fi
+    if mplugin 'ktlint-maven-plugin'; then mlint="$mlint ktlint:check"; mbound ktlint-maven-plugin || mlint_full="$mlint_full ktlint:check"; fi
+    suggest_jvm_werror maven pom.xml "$mtext"
+    if [ -z "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      mwarn_j="no Java linter (PMD or Checkstyle) configured in pom.xml"
+      warn "$mwarn_j"
+      msug="suggest (pom.xml, build/plugins): <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-pmd-plugin</artifactId><version>3.26.0</version>"
+      msug="$msug"$'\n'"  <configuration><rulesets><ruleset>config/pmd/ruleset.xml</ruleset></rulesets></configuration><executions><execution><goals><goal>check</goal></goals></execution></executions></plugin>"
+      msug="$msug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      msug="$msug"$'\n'"or Checkstyle: maven-checkstyle-plugin with the check goal and CyclomaticComplexity max 15."
+      msug="$msug"$'\n'"Maven downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      msug="$msug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$msug" | sed 's/^/  | /'
+      printf '%s\n' "$msug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-maven CFG-java-lint-maven java "pom.xml config/pmd/ruleset.xml" "$mwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-maven >/dev/null 2>&1 || true
+    fi
+    if [ "$MODE" = fast ]; then
+      if mplugin 'spotless-maven-plugin'; then run "$MVN" --batch-mode --no-transfer-progress --quiet spotless:check; fi
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress --quiet test-compile $mlint
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # verify = compile + unit tests (surefire) + integration tests (failsafe) + bound checks.
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress verify $mlint_full
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if mplugin 'pitest-maven'; then run "$MVN" --batch-mode --no-transfer-progress org.pitest:pitest-maven:mutationCoverage
+        else warn "FACTORY_MUTATION=1 but pitest-maven is not configured in pom.xml"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Python ----------
+if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then
+  if ! smart_need tests.python; then smart_skip tests.python
+  else
+  [ "$GPART" = mutation ] || section "Python"
+  PYMODE=plain
+  if [ -f uv.lock ] && have uv; then PYMODE=uv
+  elif [ -f poetry.lock ] && have poetry; then PYMODE=poetry
+  elif [ -f uv.lock ]; then need uv || true
+  elif [ -f poetry.lock ]; then need poetry || true
+  fi
+    py() {
+    case "$PYMODE" in
+      uv) uv run --frozen --no-sync "$@" ;;   # 4.2: --no-sync, the gate never installs or updates the venv
+      poetry) poetry run "$@" ;;
+      *) "$@" ;;
+    esac
+  }
+  pyhint() {   # 4.2: the install command for the project manager (printed, never run)
+    case "$PYMODE" in
+      uv) printf ' Suggested install (run it yourself): uv add --dev %s' "$1" ;;
+      poetry) printf ' Suggested install (run it yourself): poetry add --group dev %s' "$1" ;;
+    esac
+  }
+  pyhave() { py sh -c 'command -v "$1"' _ "$1" >/dev/null 2>&1; }
+  pyneed() {
+    if pyhave "$1"; then return 0; fi
+    if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+    else warn "$1 is not installed ($PYMODE). Skipped. (Add it to $REQ_FILE to make it required.)$(pyhint "$1")"; fi
+    return 1
+  }
+  pycfg() { grep -qsE "$1" pyproject.toml setup.cfg tox.ini 2>/dev/null; }
+  if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+  if pyneed ruff; then
+    run py ruff check .
+    if pycfg '^\[tool\.ruff' || [ -f ruff.toml ] || [ -f .ruff.toml ]; then run py ruff format --check .; fi
+  fi
+  run_py_typecheck
+  suggest_py_ruff_reliability
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+    # Version 4.5 (t240u): a JUnit file, so that factory-gate --report ac shows the acceptance tests of this run.
+    if pyneed pytest; then run py pytest -q "--junitxml=$LOGDIR/junit-pytest.xml"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+    if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+      if pycfg '^\[(tool\.)?mutmut'; then
+        if pyneed mutmut; then run py mutmut run; fi
+      else warn "FACTORY_MUTATION=1 but mutmut is not configured"; fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- JavaScript and TypeScript ----------
+if [ -f package.json ]; then
+  if ! smart_need tests.js-ts; then smart_skip tests.js-ts
+  else
+  [ "$GPART" = mutation ] || section "JavaScript/TypeScript"
+  if [ -f pnpm-lock.yaml ]; then PM=pnpm
+  elif [ -f yarn.lock ]; then PM=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+  else PM=npm; fi
+  if need node && need "$PM"; then
+    hasscript() { node -e 'const s=(require("./package.json").scripts||{}); process.exit(s[process.argv[1]] ? 0 : 1)' "$1"; }
+    bin() { [ -x "node_modules/.bin/$1" ]; }
+    if [ ! -d node_modules ]; then warn "node_modules is missing. Run '$PM install' first. Local tools are skipped."; fi
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    if hasscript lint; then run "$PM" run lint
+    elif anyf eslint.config.* .eslintrc*; then
+      if bin eslint; then run node_modules/.bin/eslint .
+      elif required eslint; then echo "FAIL: required tool eslint is not installed"; fail=1
+      else warn "eslint config found, but eslint is not installed. Skipped."; fi
+    else warn "no lint script and no eslint config"; fi
+    if [ -f tsconfig.json ]; then
+      if hasscript typecheck; then run "$PM" run typecheck
+      elif hasscript type-check; then run "$PM" run type-check
+      elif bin tsc; then run node_modules/.bin/tsc --noEmit
+      elif required tsc; then echo "FAIL: required tool tsc is not installed"; fail=1
+      else warn "tsconfig.json found, but tsc is not installed. Skipped."; fi
+    fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if hasscript test; then run "$PM" run test
+      else warn "package.json has no test script"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if anyf stryker.conf.* stryker.config.* && bin stryker; then
+          run node_modules/.bin/stryker run --incremental
+        else warn "FACTORY_MUTATION=1 but Stryker is not configured or not installed"; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Rust ----------
+if [ -f Cargo.toml ]; then
+  if ! smart_need tests.rust; then smart_skip tests.rust
+  else
+  [ "$GPART" = mutation ] || section "Rust"
+  if need cargo; then
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    run cargo fmt --all --check
+    run cargo clippy --all-targets -- -D warnings
+    suggest_rust_clippy_reliability
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-nextest; then
+        # The factory profile is a tool config: the repo's own .config/nextest.toml wins.
+        if [ -f .factory/nextest.toml ]; then run cargo nextest run --tool-config-file "factory:$PWD/.factory/nextest.toml"
+        else run cargo nextest run; fi
+      else run cargo test; fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if need cargo-mutants; then
+        git diff "$SCOPE_BASE" > "${TMPDIR:-/tmp}/factory-pr.diff"
+        run cargo mutants --in-diff "${TMPDIR:-/tmp}/factory-pr.diff"
+      fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-deny; then run cargo deny check; fi
+      if grep -rqE 'unsafe[[:space:]]*(\{|fn|impl|trait)' --include='*.rs' --exclude-dir=target . 2>/dev/null; then
+        if cargo +nightly miri --version >/dev/null 2>&1; then run cargo +nightly miri test
+        elif required miri; then echo "FAIL: required tool miri is not installed"; fail=1
+        else warn "unsafe code found, but Miri is not installed. Skipped."; fi
+      fi
+    fi
+  fi
+  fi
+fi
+
+# ---------- Go ----------
+run_go_stack
+  ff_end
+fi
+
+if fuzz_on; then
+  if ! smart_need fuzz; then smart_skip fuzz
+  elif ff_begin fuzz; then
+    fuzz_stage
+    ff_end
+  fi
+fi
+if ! smart_need properties; then
+  [ -f business-rules/RULES.md ] && [ "${FACTORY_PROPERTIES:-1}" != 0 ] && smart_skip properties
+elif ff_begin properties; then
+# ---------- Version 4.1: the rule properties of the approved rules ----------
+# factory-rules --properties: a fixed seed, 100 cases (fast) or 1000 cases (full). It runs only
+# the property tests, reads the source and installs nothing. FACTORY_PROPERTIES=0 skips it.
+# Version 4.6: the property status of the project. A missing property library or Bombadil is a
+# WARN only; it never fails the gate. NEEDS_SETUP is a note for planning, not a gate result.
+if [ "${FACTORY_PROPERTIES:-1}" != 0 ]; then
+  pbt_status=$("$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --libs 2>/dev/null | grep '^WARN: property status MISSING ' || true)
+  if [ -n "$pbt_status" ]; then
+    printf '%s\n' "$pbt_status"
+    warns=$((warns + $(printf '%s\n' "$pbt_status" | grep -c .)))
+  fi
+fi
+if [ -f business-rules/RULES.md ] && [ "${FACTORY_PROPERTIES:-1}" != 0 ]; then
+  if "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --list 2>/dev/null | grep -q '^PLAN '; then
+    section "business rules (rule properties)"
+    if [ "$MODE" = fast ]; then run "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties
+    else run "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" --properties --deep; fi
+  fi
+fi
+  ff_end
+fi
+
+if ! smart_need ui.bombadil; then
+  [ -f .factory/bombadil.txt ] && [ "${FACTORY_UI:-1}" != 0 ] && smart_skip ui.bombadil
+elif ff_begin ui; then
+# ---------- Version 4.3: the web UI properties (Bombadil) ----------
+# Only when the user wrote .factory/bombadil.txt (the app URL). factory-rules --ui runs each spec
+# in a headless browser (fast: time 20s, full: time 2m). Bombadil, the browser or the setup file
+# missing (exit 3): WARN with the printed install command, or FAIL when required-tools.txt names
+# bombadil. Nothing installs. browser: session needs the user (exit 4: no factory Chrome, no tab, or
+# a certificate or login error in the tab): WARN "ASK USER", or FAIL when bombadil is required.
+if [ -f .factory/bombadil.txt ] && [ "${FACTORY_UI:-1}" != 0 ]; then
+  section "web UI properties (Bombadil)"
+  uiargs="--ui"; [ "$MODE" = full ] && uiargs="--ui --deep"
+  nrun=$((nrun + 1)); uilog="$LOGDIR/$nrun-factory-rules-ui.log"
+  uiid=ui.fast; [ "$MODE" = full ] && uiid=ui.deep
+  if rl=$(st_check "$uiid" tree ""); then printf '%s\n' "$rl" > "$uilog"; uirc=reused
+  else
+  # shellcheck disable=SC2086
+  "$KIT_BIN/factory-python" "$KIT_BIN/factory-rules" $uiargs >"$uilog" 2>&1 </dev/null; uirc=$?
+  if [ "$uirc" = 0 ]; then st_pend "$uiid" tree "" PASS "$uilog"; elif [ "$uirc" = 1 ]; then st_pend "$uiid" tree "" FAIL "$uilog"; fi
+  fi
+  if [ "$uirc" = reused ]; then echo "ok   ($(head -n 1 "$uilog" | sed 's/ ([^()]*)$//')) factory-rules $uiargs"; note ok factory-rules-ui
+  elif [ "$uirc" = 0 ]; then echo "ok   factory-rules $uiargs"; note ok factory-rules-ui
+  elif [ "$uirc" = 3 ]; then
+    uimsg=$(sed -n 's/^ui: MISSING //p' "$uilog" | head -n 1)
+    # Version 4.6: a missing Bombadil or browser is always a WARN, also when required-tools.txt names it.
+    warn "$uimsg Skipped. Run factory-init --properties to set up the web UI properties."
+  elif [ "$uirc" = 2 ] && grep -q '^ui: CONFIG ' "$uilog"; then
+    # Version 4.3: a wrong .factory/bombadil.txt stops the gate (never a WARN, never a guess).
+    note FAIL factory-rules-ui
+    echo "FAIL: .factory/bombadil.txt is wrong. ASK USER (only the user edits it):"; sed 's/^/  | /' "$uilog"; fail=1
+  elif [ "$uirc" = 4 ]; then
+    # browser: session and the user must act (start the factory Chrome, or open and authenticate the tab).
+    uimsg=$(sed -n 's/^ui: ASK USER //p' "$uilog" | head -n 1)
+    if required bombadil; then echo "FAIL: ASK USER $uimsg"; sed -n '2,$p' "$uilog" | sed 's/^/  | /'; fail=1; note FAIL factory-rules-ui
+    else warn "ASK USER $uimsg The web UI properties did not run (factory-rules --ui --preflight prints the Chrome command)."; fi
+  else
+    note FAIL factory-rules-ui
+    echo "FAIL: factory-rules $uiargs"; tail -n "${FACTORY_GATE_TAIL:-20}" "$uilog" | sed 's/^/  | /'
+    echo "  (full output: $uilog)"; fail=1
+  fi
+fi
+  ff_end
+fi
+
+if ! smart_need mutation; then
+  [ "${FACTORY_MUTATION:-0}" = 1 ] && smart_skip mutation
+elif ff_begin mutation; then
+GPART=mutation
+# ---------- Java and Kotlin: Gradle ----------
+if anyf build.gradle build.gradle.kts settings.gradle settings.gradle.kts; then
+  [ "$GPART" = mutation ] || section "Gradle (Java/Kotlin)"
+  if [ -x ./gradlew ]; then GRADLE=./gradlew
+  elif need gradle; then GRADLE=gradle
+  else GRADLE=""; fi
+  if [ -n "$GRADLE" ]; then
+    gfiles=$(findf -name '*.gradle' -o -name '*.gradle.kts' -o -name 'libs.versions.toml')
+    gtext=$(printf '%s\n' "$gfiles" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    # A here-string, not a pipe: with pipefail, grep -q can make a pipe fail.
+    gplugin() { grep -qE "$1" <<<"$gtext"; }
+    lint=""
+    if gplugin 'com\.diffplug\.spotless|spotless'; then lint="$lint spotlessCheck"; fi
+    if gplugin 'org\.jlleitschuh\.gradle\.ktlint|ktlint'; then lint="$lint ktlintCheck"; fi
+    if gplugin 'io\.gitlab\.arturbosch\.detekt|detekt'; then lint="$lint detekt"; fi
+    if [ -z "$lint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then warn "no Spotless, ktlint or detekt plugin found in the Gradle build"; fi
+    # Version 4.5 (Dec 15, 2026, t256u, t257u): the Java linter. PMD and Checkstyle run in gate fast; in gate full,
+    # build runs check, and check runs them, so they are not added again (no duplicate task run).
+    jlint=""
+    if gplugin "id[ (]*['\"]pmd['\"]|apply plugin: *['\"]pmd['\"]|^[[:space:]]*pmd[[:space:]]*[{]"; then jlint="$jlint pmdMain pmdTest"; fi
+    if gplugin "id[ (]*['\"]checkstyle['\"]|apply plugin: *['\"]checkstyle['\"]|^[[:space:]]*checkstyle[[:space:]]*[{]"; then jlint="$jlint checkstyleMain checkstyleTest"; fi
+    if [ -z "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      gwarn_j="no Java linter (PMD or Checkstyle) configured in the Gradle build"
+      warn "$gwarn_j"
+      if grep -q 'build.gradle.kts' <<<"$gfiles"; then
+        gbf=build.gradle.kts
+        gsug="suggest (build.gradle.kts): plugins { id(\"pmd\") }  and  pmd { toolVersion = \"7.31.0\"; ruleSetFiles = files(\"config/pmd/ruleset.xml\"); ruleSets = listOf() }"
+      else
+        gbf=build.gradle
+        gsug="suggest (build.gradle): plugins { id 'pmd' }  and  pmd { toolVersion = '7.31.0'; ruleSetFiles = files('config/pmd/ruleset.xml'); ruleSets = [] }"
+      fi
+      gsug="$gsug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      gsug="$gsug"$'\n'"or Checkstyle: plugins { id(\"checkstyle\") } with config/checkstyle/checkstyle.xml (CyclomaticComplexity max 15)."
+      gsug="$gsug"$'\n'"Gradle downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      gsug="$gsug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$gsug" | sed 's/^/  | /'
+      printf '%s\n' "$gsug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-gradle CFG-java-lint-gradle java "$gbf config/pmd/ruleset.xml" "$gwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$jlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-gradle >/dev/null 2>&1 || true
+    fi
+    suggest_jvm_werror gradle "$(grep -q 'build.gradle.kts' <<<"$gfiles" && echo build.gradle.kts || echo build.gradle)" "$gtext"
+    if [ "$MODE" = fast ]; then
+      # shellcheck disable=SC2086
+      run "$GRADLE" --quiet $lint $jlint classes testClasses
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # build = compile + test + check (check includes the lint tasks of the plugins above).
+      # shellcheck disable=SC2086
+      run "$GRADLE" build $lint
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if gplugin 'info\.solidsoft\.pitest'; then run "$GRADLE" pitest
+        else warn "FACTORY_MUTATION=1 but the Gradle PIT plugin (info.solidsoft.pitest) is not configured"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Java and Kotlin: Maven ----------
+if [ -f pom.xml ]; then
+  [ "$GPART" = mutation ] || section "Maven (Java/Kotlin)"
+  if [ -x ./mvnw ]; then MVN=./mvnw
+  elif need mvn; then MVN=mvn
+  else MVN=""; fi
+  if [ -n "$MVN" ]; then
+    poms=$(findf -name pom.xml)
+    mtext=$(printf '%s\n' "$poms" | while read -r f; do [ -n "$f" ] && cat "$f"; done)
+    mplugin() { grep -qE "$1" <<<"$mtext"; }
+    # Version 4.5 (t256u, t257u): the Java linter (maven-pmd-plugin, maven-checkstyle-plugin). Gate fast runs pmd:check and
+    # checkstyle:check. Gate full runs verify; a check goal that the pom binds runs there, else the gate adds it (one time).
+    mbound() { awk -v a="$1" 'index($0, "<artifactId>" a "</artifactId>") {p=1} p && /<goal>check<\/goal>/ {f=1} p && /<\/plugin>/ {p=0} END {exit !f}' <<<"$mtext"; }
+    mlint=""; mlint_full=""
+    if mplugin 'maven-pmd-plugin'; then mlint="$mlint pmd:check"; mbound maven-pmd-plugin || mlint_full="$mlint_full pmd:check"; fi
+    if mplugin 'maven-checkstyle-plugin'; then mlint="$mlint checkstyle:check"; mbound maven-checkstyle-plugin || mlint_full="$mlint_full checkstyle:check"; fi
+    if mplugin 'spotless-maven-plugin'; then mbound spotless-maven-plugin || mlint_full="$mlint_full spotless:check"; fi
+    if mplugin 'detekt-maven-plugin'; then mlint="$mlint detekt:check"; mbound detekt-maven-plugin || mlint_full="$mlint_full detekt:check"; fi
+    if mplugin 'ktlint-maven-plugin'; then mlint="$mlint ktlint:check"; mbound ktlint-maven-plugin || mlint_full="$mlint_full ktlint:check"; fi
+    suggest_jvm_werror maven pom.xml "$mtext"
+    if [ -z "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ] && [ -n "$(findf -name '*.java' | head -n 1)" ]; then
+      mwarn_j="no Java linter (PMD or Checkstyle) configured in pom.xml"
+      warn "$mwarn_j"
+      msug="suggest (pom.xml, build/plugins): <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-pmd-plugin</artifactId><version>3.26.0</version>"
+      msug="$msug"$'\n'"  <configuration><rulesets><ruleset>config/pmd/ruleset.xml</ruleset></rulesets></configuration><executions><execution><goals><goal>check</goal></goals></execution></executions></plugin>"
+      msug="$msug"$'\n'"config/pmd/ruleset.xml: <rule ref=\"category/java/design.xml/CognitiveComplexity\"><properties><property name=\"reportLevel\" value=\"15\"/></properties></rule>"
+      msug="$msug"$'\n'"or Checkstyle: maven-checkstyle-plugin with the check goal and CyclomaticComplexity max 15."
+      msug="$msug"$'\n'"Maven downloads the PMD plugin as a project dependency of the repo; that is not a tool install (the factory installs no system tool)."
+      msug="$msug"$'\n'"The factory changes the build only in a config task that the user approves (factory-later ignores at intake, or they say \"apply the fix\")."
+      printf '%s\n' "$msug" | sed 's/^/  | /'
+      printf '%s\n' "$msug" | "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --record gate-java-maven CFG-java-lint-maven java "pom.xml config/pmd/ruleset.xml" "$mwarn_j" >/dev/null 2>&1 || true
+    elif [ -n "$mlint" ] && [ "$GPART" != tests ] && [ "$GPART" != mutation ]; then
+      "$KIT_BIN/factory-python" "$KIT_BIN/factory-complexity" --clear gate-java-maven >/dev/null 2>&1 || true
+    fi
+    if [ "$MODE" = fast ]; then
+      if mplugin 'spotless-maven-plugin'; then run "$MVN" --batch-mode --no-transfer-progress --quiet spotless:check; fi
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress --quiet test-compile $mlint
+    elif [ "$GPART" = tests ] || [ "$GPART" = all ]; then
+      # verify = compile + unit tests (surefire) + integration tests (failsafe) + bound checks.
+      # shellcheck disable=SC2086
+      run "$MVN" --batch-mode --no-transfer-progress verify $mlint_full
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if mplugin 'pitest-maven'; then run "$MVN" --batch-mode --no-transfer-progress org.pitest:pitest-maven:mutationCoverage
+        else warn "FACTORY_MUTATION=1 but pitest-maven is not configured in pom.xml"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Python ----------
+if anyf pyproject.toml requirements*.txt setup.py setup.cfg ty.toml .ty.toml; then
+  [ "$GPART" = mutation ] || section "Python"
+  PYMODE=plain
+  if [ -f uv.lock ] && have uv; then PYMODE=uv
+  elif [ -f poetry.lock ] && have poetry; then PYMODE=poetry
+  elif [ -f uv.lock ]; then need uv || true
+  elif [ -f poetry.lock ]; then need poetry || true
+  fi
+    py() {
+    case "$PYMODE" in
+      uv) uv run --frozen --no-sync "$@" ;;   # 4.2: --no-sync, the gate never installs or updates the venv
+      poetry) poetry run "$@" ;;
+      *) "$@" ;;
+    esac
+  }
+  pyhint() {   # 4.2: the install command for the project manager (printed, never run)
+    case "$PYMODE" in
+      uv) printf ' Suggested install (run it yourself): uv add --dev %s' "$1" ;;
+      poetry) printf ' Suggested install (run it yourself): poetry add --group dev %s' "$1" ;;
+    esac
+  }
+  pyhave() { py sh -c 'command -v "$1"' _ "$1" >/dev/null 2>&1; }
+  pyneed() {
+    if pyhave "$1"; then return 0; fi
+    if required "$1"; then echo "FAIL: required tool $1 is not installed"; fail=1
+    else warn "$1 is not installed ($PYMODE). Skipped. (Add it to $REQ_FILE to make it required.)$(pyhint "$1")"; fi
+    return 1
+  }
+  pycfg() { grep -qsE "$1" pyproject.toml setup.cfg tox.ini 2>/dev/null; }
+  if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+  if pyneed ruff; then
+    run py ruff check .
+    if pycfg '^\[tool\.ruff' || [ -f ruff.toml ] || [ -f .ruff.toml ]; then run py ruff format --check .; fi
+  fi
+  run_py_typecheck
+  suggest_py_ruff_reliability
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+    # Version 4.5 (t240u): a JUnit file, so that factory-gate --report ac shows the acceptance tests of this run.
+    if pyneed pytest; then run py pytest -q "--junitxml=$LOGDIR/junit-pytest.xml"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+    if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+      if pycfg '^\[(tool\.)?mutmut'; then
+        if pyneed mutmut; then run py mutmut run; fi
+      else warn "FACTORY_MUTATION=1 but mutmut is not configured"; fi
+    fi
+  fi
+fi
+
+# ---------- JavaScript and TypeScript ----------
+if [ -f package.json ]; then
+  [ "$GPART" = mutation ] || section "JavaScript/TypeScript"
+  if [ -f pnpm-lock.yaml ]; then PM=pnpm
+  elif [ -f yarn.lock ]; then PM=yarn
+  elif [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+  else PM=npm; fi
+  if need node && need "$PM"; then
+    hasscript() { node -e 'const s=(require("./package.json").scripts||{}); process.exit(s[process.argv[1]] ? 0 : 1)' "$1"; }
+    bin() { [ -x "node_modules/.bin/$1" ]; }
+    if [ ! -d node_modules ]; then warn "node_modules is missing. Run '$PM install' first. Local tools are skipped."; fi
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    if hasscript lint; then run "$PM" run lint
+    elif anyf eslint.config.* .eslintrc*; then
+      if bin eslint; then run node_modules/.bin/eslint .
+      elif required eslint; then echo "FAIL: required tool eslint is not installed"; fail=1
+      else warn "eslint config found, but eslint is not installed. Skipped."; fi
+    else warn "no lint script and no eslint config"; fi
+    if [ -f tsconfig.json ]; then
+      if hasscript typecheck; then run "$PM" run typecheck
+      elif hasscript type-check; then run "$PM" run type-check
+      elif bin tsc; then run node_modules/.bin/tsc --noEmit
+      elif required tsc; then echo "FAIL: required tool tsc is not installed"; fail=1
+      else warn "tsconfig.json found, but tsc is not installed. Skipped."; fi
+    fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if hasscript test; then run "$PM" run test
+      else warn "package.json has no test script"; fi
+  fi
+  if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if [ "${FACTORY_MUTATION:-0}" = 1 ]; then
+        if anyf stryker.conf.* stryker.config.* && bin stryker; then
+          run node_modules/.bin/stryker run --incremental
+        else warn "FACTORY_MUTATION=1 but Stryker is not configured or not installed"; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Rust ----------
+if [ -f Cargo.toml ]; then
+  [ "$GPART" = mutation ] || section "Rust"
+  if need cargo; then
+    if [ "$GPART" = static ] || [ "$GPART" = all ]; then
+    run cargo fmt --all --check
+    run cargo clippy --all-targets -- -D warnings
+    suggest_rust_clippy_reliability
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-nextest; then
+        # The factory profile is a tool config: the repo's own .config/nextest.toml wins.
+        if [ -f .factory/nextest.toml ]; then run cargo nextest run --tool-config-file "factory:$PWD/.factory/nextest.toml"
+        else run cargo nextest run; fi
+      else run cargo test; fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = mutation ] || [ "$GPART" = all ]; }; then
+      if need cargo-mutants; then
+        git diff "$SCOPE_BASE" > "${TMPDIR:-/tmp}/factory-pr.diff"
+        run cargo mutants --in-diff "${TMPDIR:-/tmp}/factory-pr.diff"
+      fi
+    fi
+    if [ "$MODE" = full ] && { [ "$GPART" = tests ] || [ "$GPART" = all ]; }; then
+      if need cargo-deny; then run cargo deny check; fi
+      if grep -rqE 'unsafe[[:space:]]*(\{|fn|impl|trait)' --include='*.rs' --exclude-dir=target . 2>/dev/null; then
+        if cargo +nightly miri --version >/dev/null 2>&1; then run cargo +nightly miri test
+        elif required miri; then echo "FAIL: required tool miri is not installed"; fail=1
+        else warn "unsafe code found, but Miri is not installed. Skipped."; fi
+      fi
+    fi
+  fi
+fi
+
+# ---------- Go ----------
+run_go_stack
+  ff_end
+fi
+
+if ! smart_need load; then
+  [ -f .factory/load.txt ] && smart_skip load
+elif ff_begin load; then
+# ---------- Version 4.3: load (only full, only on a hot path) ----------
+# Only when the user wrote .factory/load.txt. factory-load --needed: a changed path is a hot path
+# (hot-paths:, or the paths of the rules in the check: lines). Then factory-load runs the load tool,
+# the thresholds and the business rule invariants. The fast gate never runs load (it must stay
+# fast). The small lane has no exception: a hot path in a small task runs load here too.
+# FACTORY_LOAD=always runs it on each full gate. Each result except PASS fails the gate: a wrong
+# load.txt (2), a missing tool (3, with the install command) and ASK USER (4: remote target or
+# an auth variable not set). Before review and ship, the verifier runs factory-load on the tip
+# (LOAD MODE), and factory-ship needs that PASS.
+if [ "$MODE" = full ] && [ -f .factory/load.txt ]; then
+  section "Load and business rule invariants (factory-load)"
+  if [ "${FACTORY_LOAD:-}" = always ] || "$KIT_BIN/factory-python" "$KIT_BIN/factory-load" --needed >/dev/null 2>&1 </dev/null; then
+    nrun=$((nrun + 1)); ldlog="$LOGDIR/$nrun-factory-load.log"
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-load" >"$ldlog" 2>&1 </dev/null; ldrc=$?
+    if [ "$ldrc" = 0 ]; then echo "ok   factory-load ($(sed -n 's/^load: OK (\(.*\))$/\1/p' "$ldlog" | head -n 1))"; note ok factory-load
+    else
+      note FAIL factory-load
+      case "$ldrc" in 2) why="the load setup file is wrong" ;; 3) why="the load tool is missing" ;; 4) why="ASK USER" ;; *) why="a threshold or a business rule invariant failed" ;; esac
+      echo "FAIL: factory-load ($why)"; tail -n "${FACTORY_GATE_TAIL:-20}" "$ldlog" | sed 's/^/  | /'
+      echo "  (full output: $ldlog)"; fail=1
+    fi
+  else
+    echo "skip factory-load: $("$KIT_BIN/factory-python" "$KIT_BIN/factory-load" --needed 2>/dev/null </dev/null | head -n 1)"
+  fi
+fi
+  ff_end
+fi
+
+fi
+echo
+# t261u: factory-gate --report ac must not show the acceptance tests of an earlier run when this full run
+# stopped before the tests stage (fail fast). The marker is removed when the tests stage runs.
+if [ "$MODE" = full ] && [ "$LOGDIR" = .factory/gate ]; then
+  if [ "$SMART_ACTIVE" = 1 ] && ! smart_need tests.python; then
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --safe-remove "$REPO_TOP" ".factory/gate/junit-pytest.xml" || fail=1
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --safe-remove "$REPO_TOP" ".factory/gate/tests-not-run" || fail=1
+    _sk_body=$(printf 'head=%s
+classes=%s
+reason=%s
+' "${SMART_HEAD:-$(git rev-parse HEAD 2>/dev/null || true)}" "${SMART_CLASSES:-smart-gate}" "${SMART_CLASSES:-smart-gate}")
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --safe-write "$REPO_TOP" ".factory/gate/tests-skipped-smart" "$_sk_body" || fail=1
+  else
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory_diff_classify.py" --safe-remove "$REPO_TOP" ".factory/gate/tests-skipped-smart" || fail=1
+    case "$ST_FF" in integrity|static) : > "$LOGDIR/tests-not-run" ;; *) rm -f "$LOGDIR/tests-not-run" ;; esac
+  fi
+fi
+gate_end() {
+  gate_event "$1"
+  # Version 4.5 (t240u): record the results of this run (only when the state did not change while it ran).
+  if [ -n "$STATEF" ]; then
+    gst=FAIL; [ "$1" = OK ] && gst=PASS
+    st_pend "gate.$MODE" hist "$SMART_PARAMS" "$gst" - "$GWARN"
+    "$KIT_BIN/factory-python" "$KIT_BIN/factory-state" commit "$STATEF" "$PENDING" || true
+    st_cleanup
+  fi
+  [ "$SUMMARY" = /dev/null ] && return 0
+  echo "gate ($MODE): $1 ($warns warnings)" >> "$SUMMARY" 2>/dev/null && mv -f "$SUMMARY" "$LOGDIR/last.txt" 2>/dev/null || true
+}
+if [ "$fail" -ne 0 ]; then gate_end FAIL; echo "gate ($MODE): FAIL on $(git rev-parse --short HEAD)"; exit 1; fi
+gate_end OK
+echo "gate ($MODE): OK on $(git rev-parse --short HEAD) ($warns warnings)"

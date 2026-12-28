@@ -1,0 +1,171 @@
+#!/bin/bash
+# hygiene:allow-no-errexit installer checks and reports multiple target conditions
+# bin/factory-install: link-only repair command for the global OpenCode folder.
+# For full install, upgrade, or 4.5 migration, run ./install in the repository root.
+#
+# Links:
+#   ~/.config/opencode/agents/factory-*.md -> ~/.config/factory/rendered/opencode/agents/
+#   ~/.config/opencode/commands/factory*.md -> <repo>/opencode/commands/
+#   ~/.config/opencode/skills/<id>          -> <repo>/skills/<id>
+#   ~/.config/opencode/plugins/factory-path.js -> <repo>/opencode/plugins/factory-path.js
+#
+# Usage: factory-install [--check | --remove | --help]
+set -u
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+# shellcheck source=/dev/null
+[ -r "$_script_dir/factory-env.sh" ] && . "$_script_dir/factory-env.sh"
+KIT="${FACTORY_KIT:-$(cd "$_script_dir/.." && pwd -P)}"
+FACTORY_CFG="${XDG_CONFIG_HOME:-$HOME/.config}/factory"
+RENDERED_AGENTS="$FACTORY_CFG/rendered/opencode/agents"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+
+mode=install
+case "${1:-}" in
+  "") ;;
+  --check) mode=check ;;
+  --remove) mode=remove ;;
+  -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+  *) echo "usage: factory-install [--check | --remove]" >&2; exit 2 ;;
+esac
+
+[ -d "$RENDERED_AGENTS" ] || { echo "factory-install: rendered agents missing at $RENDERED_AGENTS. Run ./install in $KIT." >&2; exit 1; }
+[ -d "$KIT/opencode/commands" ] || { echo "factory-install: commands missing in $KIT." >&2; exit 1; }
+
+fails=0
+fail() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
+ours() {
+  [ -L "$1" ] || return 1
+  case "$(readlink "$1")" in
+    "$KIT/"*|"$FACTORY_CFG/rendered/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ "$mode" != remove ]; then
+  for old in agent command skill; do
+    if [ -d "$CFG/$old" ]; then
+      echo "WARN: $CFG/$old exists (OpenCode 1 folder name). Move or delete it if unused." >&2
+    fi
+  done
+  for f in "$CFG/opencode.json" "$CFG/opencode.jsonc"; do
+    [ -f "$f" ] || continue
+    for name in factory-orchestrator factory-planner factory-builder factory-builder-strong factory-verifier factory-reviewer factory-review-rules factory-review-bugs factory-review-history factory-review-score; do
+      if grep -q "\"\?$name\"\?" "$f" 2>/dev/null; then
+        fail "name clash: $f defines $name. Remove it from $f first."
+      fi
+    done
+  done
+fi
+
+plan=""
+add() { plan="$plan$1	$2
+"; }
+
+for src in "$RENDERED_AGENTS"/factory-*.md; do
+  [ -f "$src" ] || continue
+  b=$(basename "$src")
+  link="$CFG/agents/$b"
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    ours "$link" || fail "name clash: $link exists and is not a factory link."
+  fi
+  add "$src" "$link"
+done
+
+for src in "$KIT/opencode/commands"/factory*.md; do
+  [ -f "$src" ] || continue
+  b=$(basename "$src")
+  link="$CFG/commands/$b"
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    ours "$link" || fail "name clash: $link exists and is not a factory link."
+  fi
+  add "$src" "$link"
+done
+
+for src in "$KIT/skills"/*; do
+  [ -d "$src" ] || continue
+  [ -f "$src/SKILL.md" ] || continue
+  id=$(basename "$src")
+  link="$CFG/skills/$id"
+  same=0
+  for d in "$CFG/skills/$id" "$HOME/.claude/skills/$id" "$HOME/.agents/skills/$id"; do
+    { [ -e "$d" ] || [ -L "$d" ]; } || continue
+    ours "$d" && continue
+    if diff -rq "$src" "$d" >/dev/null 2>&1 || diff -q "$src/SKILL.md" "$d/SKILL.md" >/dev/null 2>&1; then
+      echo "skill $id: $d has the same text as the factory. Using yours."
+      same=1
+    else
+      fail "name clash: skill $id exists at $d with other text. Rename or remove yours."
+    fi
+  done
+  [ "$same" = 1 ] || add "$src" "$link"
+done
+
+for src in "$KIT/opencode/plugins"/*.js; do
+  [ -f "$src" ] || continue
+  b=$(basename "$src")
+  link="$CFG/plugins/$b"
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    ours "$link" || fail "name clash: $link exists and is not a factory link."
+  fi
+  add "$src" "$link"
+done
+
+case "$mode" in
+  check)
+    while IFS='	' read -r src link; do
+      [ -n "$src" ] || continue
+      if ours "$link" && [ "$(readlink "$link")" = "$src" ]; then
+        echo "ok   $link"
+      else
+        fail "not linked: $link -> $src"
+      fi
+    done <<EOT
+$plan
+EOT
+    [ "$fails" -eq 0 ] || exit 1
+    echo "factory-install: OK"
+    exit 0 ;;
+  remove)
+    for d in "$CFG/agents" "$CFG/commands" "$CFG/skills" "$CFG/plugins"; do
+      for l in "$d"/*; do
+        [ -L "$l" ] || continue
+        ours "$l" && rm -f "$l" && echo "removed $l"
+      done
+    done
+    echo "Restart OpenCode and run: opencode service restart"
+    exit 0 ;;
+esac
+
+if [ "$fails" -gt 0 ]; then
+  echo "factory-install: stopped. Nothing was changed." >&2
+  exit 1
+fi
+mkdir -p "$CFG/agents" "$CFG/commands" "$CFG/skills" "$CFG/plugins"
+n=0
+while IFS='	' read -r src link; do
+  [ -n "$src" ] || continue
+  if [ "$(readlink "$link" 2>/dev/null)" != "$src" ]; then
+    ln -sfn "$src" "$link"
+    n=$((n + 1))
+  fi
+done <<EOT
+$plan
+EOT
+echo "factory-install: $n new links. Restart OpenCode and run: opencode service restart"

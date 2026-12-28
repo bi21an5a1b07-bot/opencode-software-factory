@@ -1,0 +1,37 @@
+#!/bin/bash
+# ~/factory-kit/bin/factory-models: interactive model discovery and assignment for the factory.
+# Runs "opencode models" (or --models-file) and guides the user through provider selection,
+# model filtering, strength tiers, and per-agent assignment.
+set -euo pipefail
+# Resolve symlinks on this script (bash 3.2 portable; no readlink -f).
+_self="${BASH_SOURCE[0]:-$0}"
+case "$_self" in
+  */*) ;;
+  *) if [ -e "./$_self" ]; then _self="./$_self"; else
+       _found=$(command -v -- "$_self" 2>/dev/null || true)
+       case "$_found" in */*) _self="$_found" ;; esac
+     fi ;;
+esac
+while [ -L "$_self" ]; do
+  _link_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)" || break
+  _target="$(readlink "$_self")" || break
+  case "$_target" in
+    /*) _self="$_target" ;;
+    *)  _self="$_link_dir/$_target" ;;
+  esac
+done
+_script_dir="$(cd -P -- "$(dirname -- "$_self")" 2>/dev/null && pwd -P)"
+KIT_DIR="$(cd "$_script_dir/.." && pwd -P)"
+PY="$KIT_DIR/bin/factory-python"
+SCRIPT="$KIT_DIR/bin/factory_models.py"
+case "${1:-}" in
+  -h|--help|help)
+    exec "$PY" "$SCRIPT" --help
+    ;;
+  check|discover|show|family|tier|setup|reconfigure)
+    exec "$PY" "$SCRIPT" "$@"
+    ;;
+  *)
+    exec "$PY" "$SCRIPT" setup "$@"
+    ;;
+esac

@@ -1,0 +1,1032 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-walkthrough: the application walkthrough (version 4.3).
+
+Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. No model, no network, no git write.
+Purpose: an incorrect behavior of the application must not become a business rule.
+The orchestrator (/factory-walkthrough) reads the repo (read only) and writes a short,
+demo-style report of what the application does NOW for its users. The report can describe
+a bug as normal behavior. The user reads it and marks each wrong behavior. Their confirmation
+turns the marks into a defect list (DEF-n), never into rules. Then the business rules are
+validated against the confirmed report. An inferred rule becomes approved only after it
+passed that validation (factory-rules --check enforces it).
+
+Files (in the home worktree, not in git):
+  .factory/docs/walkthrough.md                the report (the orchestrator writes it)
+  .factory/docs/walkthrough-validation.md     the validation (the orchestrator writes it)
+  .factory/approved/walkthrough.md            the confirmed copy (only this command writes it)
+  .factory/approved/walkthrough-defects.md    the defect list DEF-n of the confirmation
+  .factory/approved/walkthrough-accepted.txt  a commit that the user accepted for an older report
+  .factory/approved/walkthrough-validation.json  the passed validation (factory-rules reads it)
+No agent can edit .factory/approved/ (a hard policy of the repo config).
+
+Usage (in the home worktree of a factory repo):
+  factory-walkthrough --new [--force]     write the report template (Status: draft, the date and
+                                          the commit of HEAD) to .factory/docs/walkthrough.md
+  factory-walkthrough --check             check the report form (sections, IDs, marks, no dashes)
+  factory-walkthrough --status            draft, confirmed or changed; stale or current; validation
+  factory-walkthrough --show              print the report, the marks and the confirmation code
+  factory-walkthrough --confirm --code CODE
+                                          the user confirms the text that --show printed. The marks
+                                          become .factory/approved/walkthrough-defects.md
+  factory-walkthrough --accept-commit --code CODE
+                                          the user accepts the confirmed report for the commit of HEAD
+                                          (the code changed after the report; --status prints CODE)
+  factory-walkthrough --validate [--force]  refuse before the confirmation; else write the
+                                          validation template .factory/docs/walkthrough-validation.md
+  factory-walkthrough --check-validation  check the validation; on a pass record it for factory-rules
+  factory-walkthrough --suspects PATH...  the suspect signs of each file: TODO, FIXME, HACK or XXX lines,
+                                          skipped or expected-failure tests that name it, and bug-fix
+                                          commits (fix, bug, hotfix) in its last 30 commits
+  factory-walkthrough --defects           each defect DEF-n, its fix request and its fix test (tag DEF-n)
+  factory-walkthrough --challenge [--force]  write the second-model review template (inferred rules)
+  factory-walkthrough --check-challenge   check it (another model family than the inferring model);
+                                          on a pass record it; print only the disputed rules
+The orchestrator may run --new, --check, --status, --show, --validate and --check-validation.
+--confirm and --accept-commit need the user: OpenCode asks them (permission "ask"), or they run them
+in a terminal (no --code: the command shows the report and asks "yes"). No other agent may run them.
+
+Report lines (version 4.3):
+  - B-n: <the user does X; the app shows Y> [code: src/a.py, src/b.ts]   each behavior and its code
+  - S-n (B-k): <the suspect sign>. Is this intended?      section 7, one for each suspect file
+  - D-n [category] (B-k or none): <an edge case question>  section 8; the categories errors, empty
+                                                            input, rounding, limits, time zones and
+                                                            permissions each need one line
+  - Q-n: <an open question>                                section 6
+How the user marks a wrong behavior: on the line after a "- B-n: ..." line, add
+  INCORRECT: should be <the intended behavior>
+How the user answers a question (S-n, D-n, Q-n): on the line after it, add
+  ANSWER: yes, intended | ANSWER: no, should be <the intended behavior> | DEFERRED: <the reason>
+The confirmation needs an answer or DEFERRED for each question. "ANSWER: no" and INCORRECT
+become defects. Each defect gets a fix request (.factory/docs/defects/DEF-n.md). A rule on a
+behavior with a deferred question is suspect: it cannot be approved.
+Exit: 0 OK, 1 FAIL or refused, 2 usage, 3 the report is stale (--validate: the template is
+still written; --check-validation: no pass is recorded).
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-walkthrough: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+VERSION = "4.5"
+DOC = os.path.join(".factory", "docs", "walkthrough.md")
+DEFDIR = os.path.join(".factory", "docs", "defects")
+CHAL = os.path.join(".factory", "docs", "walkthrough-challenge.md")
+VAL = os.path.join(".factory", "docs", "walkthrough-validation.md")
+APP = os.path.join(".factory", "approved")
+CONF = os.path.join(APP, "walkthrough.md")
+DEFECTS = os.path.join(APP, "walkthrough-defects.md")
+ACCEPTED = os.path.join(APP, "walkthrough-accepted.txt")
+PASS = os.path.join(APP, "walkthrough-validation.json")
+CPASS = os.path.join(APP, "walkthrough-challenge.json")
+CHALLENGERS = ("factory-review-bugs", "factory-review-history", "factory-review-rules")
+DECISIONS = ("errors", "empty input", "rounding", "limits", "time zones", "permissions")
+SUSPECT_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
+SKIP_RE = re.compile(r"@pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail)\(|unittest\.skip|\b(?:it|test|describe)\.(?:skip|todo|failing)\(|"
+                     r"\bx(?:it|describe|test)\(|@Disabled\b|@Ignore\b|#\[ignore\]")
+FIX_RE = re.compile(r"\b(fix|fixes|fixed|bug|bugfix|hotfix)\b", re.I)
+TEST_FILE_RE = factory_constants.TEST_PATH_RE
+RULES = os.path.join("business-rules", "RULES.md")
+SECTIONS = ("## 1. Purpose and users", "## 2. How to start it", "## 3. Workflows",
+            "## 4. Inputs and outputs", "## 5. Limits and errors", "## 6. Open questions",
+            "## 7. Is this intended?", "## 8. Decisions for the user")
+CATS = (("defect", "## Possible defect, not a rule"), ("contradicts", "## Contradicts confirmed behavior"),
+        ("unsupported", "## No support in the report"), ("consistent", "## Consistent"))
+CANDIDATES = "## Candidate rules"
+DEFECT_REQ = "## Defects to fix"
+DASHES = ("\u2013", "\u2014")
+B_RE = re.compile(r"^- (B-\d+):\s*(.+?)\s*\[code:\s*([^\]]*)\]\s*$")
+B_LOOSE = re.compile(r"^- (B-\d+):")
+Q_RE = re.compile(r"^- ((?:S|D|Q)-\d+)(?:\s+\[([a-z ]+)\])?(?:\s+\(([^)]*)\))?:\s*(.+)$")
+MARK_RE = re.compile(r"^\s*INCORRECT:\s*(.*)$")
+ANS_RE = re.compile(r"^\s*(ANSWER|DEFERRED):\s*(.*)$")
+# Files that do not change what the user sees: a change in them does not make the report stale.
+NOT_APP = ("business-rules/", ".factory/", "docs/", "README", "CHANGELOG", ".gitignore", "LICENSE")
+
+FIX_REQUEST = """# Fix request {id}
+
+Made by factory-walkthrough on {today} from the confirmed report (commit {commit}).
+Type: bug
+From: {frm} (behavior {refs}; section {section})
+Actual: {actual}
+Intended: {intended}
+Code: {code}
+
+Start it: /factory fix {id}: {intended}
+
+Acceptance:
+1. Test first: one test that states the intended behavior, with the tag "# {id}" (or "// {id}")
+   above it. It fails on the current code. factory-reverse proves that it fails without the fix.
+2. The fix makes that test pass. factory-gate and factory-checks pass.
+3. After the merge: the intended behavior can become a rule. Draft a business rule change with
+   "source: defect {id}" (factory-approve --brc, then factory-run --apply-brc). Never write the
+   old behavior as a rule.
+"""
+
+TEMPLATE = """# Application walkthrough: {name}
+
+Status: draft
+Date: {date}
+Commit: {commit}
+Made by: /factory-walkthrough (factory {version}). This report describes what the code does now,
+not what it should do. A bug can show here as normal behavior: the user's review finds it.
+
+How the user reviews: read each "B-n" line. If a behavior is wrong, add a line under it that
+starts with "INCORRECT: should be" and gives the intended behavior. Then run
+factory-walkthrough --show, and factory-walkthrough --confirm --code <the code>.
+
+## 1. Purpose and users
+
+<What the application is for, and who uses it. Two or three sentences.>
+
+## 2. How to start it
+
+<The command or the URL, and what the user sees first.>
+
+## 3. Workflows
+
+### W-1 <workflow name>
+
+- B-1: <The user does X. The application shows Y.> [code: <the files>]
+- B-2: <...> [code: <the files>]
+
+## 4. Inputs and outputs
+
+- B-3: <An input that the user gives, its form and its limits, and what the application gives back.> [code: <the files>]
+
+## 5. Limits and errors
+
+- B-4: <A limit or an error that the user sees, and the message.> [code: <the files>]
+
+## 6. Open questions
+
+- Q-1: <Where the code is not clear. Do not guess: write the question here.>
+
+## 7. Is this intended?
+
+- S-1 (B-n): <A suspect sign from factory-walkthrough --suspects, or two similar cases with different handling>. Is this intended?
+
+## 8. Decisions for the user
+
+- D-1 [errors] (B-n): <What must the user see when X fails?>
+- D-2 [empty input] (B-n or none): <...>
+- D-3 [rounding] (B-n or none): <...>
+- D-4 [limits] (B-n or none): <...>
+- D-5 [time zones] (B-n or none): <...>
+- D-6 [permissions] (B-n or none): <...>
+"""
+
+
+def git(args):
+    p = factory_git.run_git(args, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout.strip()
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with factory_lock.safe_open_write(path, "w", root=factory_lock.write_root(path)) as f:
+        f.write(text)
+
+
+def sha(text):
+    return hashlib.sha256((text or "").encode()).hexdigest()
+
+
+def header(text, key):
+    m = re.search(r"(?m)^%s:\s*(.*?)\s*$" % re.escape(key), text or "")
+    return m.group(1) if m else ""
+
+
+def parse_report(text):
+    """(behaviors {B-n: dict}, questions {S/D/Q-n: dict}, errors). A behavior: text, section, code,
+    mark. A question: kind, cat, refs, text, answer ('yes', 'no', 'deferred' or None), detail."""
+    bs, qs, errors, sec, last = {}, {}, [], "", None
+    lines = (text or "").splitlines()
+    first = next((k for k, l in enumerate(lines) if l.startswith("## ")), len(lines))
+    for n, line in enumerate(lines, 1):
+        if n <= first:
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            sec = line.lstrip("#").strip() if line.startswith("## ") else sec.split(" / ")[0] + " / " + line.lstrip("#").strip()
+            last = None
+            continue
+        m = B_RE.match(line)
+        if m:
+            if m.group(1) in bs:
+                errors.append("%s is in the report two times" % m.group(1))
+            code = [c.strip() for c in m.group(3).split(",") if c.strip()]
+            last = bs[m.group(1)] = {"id": m.group(1), "text": m.group(2).strip(), "section": sec, "code": code, "mark": None}
+            if not code:
+                errors.append("line %d: %s needs its code files: [code: src/a.py, ...]" % (n, m.group(1)))
+            continue
+        if B_LOOSE.match(line):
+            errors.append("line %d: a behavior line ends with its code files: '- B-n: <text> [code: src/a.py]'" % n)
+            last = None
+            continue
+        m = Q_RE.match(line)
+        if m:
+            if m.group(1) in qs:
+                errors.append("%s is in the report two times" % m.group(1))
+            refs = re.findall(r"\bB-\d+\b", m.group(3) or "")
+            last = qs[m.group(1)] = {"id": m.group(1), "kind": m.group(1)[0], "cat": (m.group(2) or "").strip(),
+                                     "refs": refs, "text": m.group(4).strip(), "answer": None, "detail": "", "section": sec}
+            continue
+        mk = MARK_RE.match(line)
+        if mk:
+            if last is None or "mark" not in last:
+                errors.append("line %d: an INCORRECT line must be directly under a '- B-n: ...' line" % n)
+            elif last["mark"] is not None:
+                errors.append("line %d: %s has two INCORRECT lines" % (n, last["id"]))
+            elif not mk.group(1).strip():
+                errors.append("line %d: INCORRECT needs the intended behavior (INCORRECT: should be ...)" % n)
+            else:
+                last["mark"] = mk.group(1).strip()
+            continue
+        an = ANS_RE.match(line)
+        if an:
+            if last is None or "answer" not in last:
+                errors.append("line %d: an ANSWER or DEFERRED line must be directly under a S-n, D-n or Q-n line" % n)
+            elif last["answer"] is not None:
+                errors.append("line %d: %s has two answers" % (n, last["id"]))
+            else:
+                v = an.group(2).strip()
+                if an.group(1) == "DEFERRED":
+                    last["answer"], last["detail"] = "deferred", v
+                elif re.match(r"^yes\b", v, re.I):
+                    last["answer"], last["detail"] = "yes", v
+                elif re.match(r"^no\b", v, re.I) and "should be" in v:
+                    last["answer"], last["detail"] = "no", v
+                else:
+                    errors.append("line %d: write 'ANSWER: yes, intended' or 'ANSWER: no, should be ...'" % n)
+            continue
+        if line.strip():
+            last = None
+    for q in qs.values():
+        for r in q["refs"]:
+            if r not in bs:
+                errors.append("%s names %s, which is not a behavior of the report" % (q["id"], r))
+    return bs, qs, errors
+
+
+def defects_of(bs, qs):
+    """[{id, refs, actual, intended, from}] in report order: INCORRECT marks and 'ANSWER: no' answers."""
+    out = []
+    for b in bs.values():
+        if b["mark"]:
+            out.append({"refs": [b["id"]], "actual": b["text"], "intended": b["mark"], "from": b["id"],
+                        "section": b["section"], "code": b["code"]})
+    for q in qs.values():
+        if q["answer"] == "no":
+            code = sorted(set(c for r in q["refs"] for c in bs[r]["code"])) if q["refs"] else []
+            out.append({"refs": q["refs"], "actual": q["text"], "intended": q["detail"][2:].lstrip(" ,"),
+                        "from": q["id"], "section": q["section"], "code": code})
+    for n, d in enumerate(out, 1):
+        d["id"] = "DEF-%d" % n
+    return out
+
+
+def suspects(path, commit="HEAD"):
+    """The suspect signs of one file: [text]."""
+    out = []
+    for n, line in enumerate((read(path) or "").splitlines(), 1):
+        m = SUSPECT_RE.search(line)
+        if m:
+            out.append("%s line %d: %s" % (m.group(1), n, line.strip()[:100]))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    rc, files = git(["ls-files"])
+    for f in files.splitlines() if rc == 0 else []:
+        if f == path or not TEST_FILE_RE.search(f):
+            continue
+        body = read(f) or ""
+        if stem not in body:
+            continue
+        for n, line in enumerate(body.splitlines(), 1):
+            if SKIP_RE.search(line):
+                out.append("skipped or expected-failure test %s line %d: %s" % (f, n, line.strip()[:100]))
+    rc, log = git(["log", "-n", "30", "--format=%h%x09%s", "--end-of-options", commit, "--", path]) if not str(commit).startswith("-") else (1, "")
+    for line in log.splitlines() if rc == 0 else []:
+        h, _, subj = line.partition("\t")
+        if FIX_RE.search(subj):
+            out.append("bug-fix commit %s: %s" % (h, subj[:100]))
+    return out
+
+
+def check_report(text):
+    errs = []
+    if text is None:
+        return ["no report: %s (run /factory-walkthrough)" % DOC]
+    for k in ("Status", "Date", "Commit"):
+        if not header(text, k):
+            errs.append("the header has no '%s:' line" % k)
+    if header(text, "Status") and not re.match(r"^(draft|confirmed)\b", header(text, "Status")):
+        errs.append("Status must be draft or confirmed")
+    c = header(text, "Commit")
+    if c and (git(["cat-file", "-e", "--end-of-options", c + "^{commit}"]) if not str(c).startswith("-") else (1, ""))[0] != 0:
+        errs.append("Commit %s is not a commit of this repo" % c)
+    pos = -1
+    for s in SECTIONS:
+        i = text.find("\n" + s + "\n")
+        if i < 0:
+            errs.append("no section '%s'" % s)
+        elif i < pos:
+            errs.append("the section '%s' is not in order" % s)
+        pos = max(pos, i)
+    bs, qs, berr = parse_report(text)
+    errs += berr
+    if not bs:
+        errs.append("no behavior line ('- B-1: The user does X. The application shows Y. [code: src/a.py]')")
+    for b in bs.values():
+        for f in b["code"]:
+            if c and (git(["cat-file", "-e", "--end-of-options", "%s:%s" % (c, f)]) if not str(c).startswith("-") else (1, ""))[0] != 0:
+                errs.append("%s: the code file %s is not in commit %s" % (b["id"], f, c[:12]))
+    cats = set(q["cat"] for q in qs.values() if q["kind"] == "D")
+    for d in DECISIONS:
+        if d not in cats:
+            errs.append("section 8 has no decision question [%s] (write '- D-n [%s] (none): ...' when it does not apply)" % (d, d))
+    for q in qs.values():
+        if q["kind"] == "D" and q["cat"] not in DECISIONS:
+            errs.append("%s: the category must be one of: %s" % (q["id"], ", ".join(DECISIONS)))
+        if q["kind"] == "S" and not q["refs"]:
+            errs.append("%s must name the behaviors that it is about: '- S-n (B-k): ...'" % q["id"])
+    # Each code file with a suspect sign needs an "Is this intended?" question about one of its behaviors.
+    asked = set(r for q in qs.values() if q["kind"] == "S" for r in q["refs"])
+    files = sorted(set(f for b in bs.values() for f in b["code"]))
+    for f in files:
+        sig = suspects(f, c or "HEAD") if os.path.exists(f) else []
+        if sig and not [b for b in bs.values() if f in b["code"] and b["id"] in asked]:
+            errs.append("%s has suspect signs (%s) but no S-n question names a behavior of it" % (f, "; ".join(sig[:2])))
+    if re.search(r"<[^>\n]*(the user does X|Two or three sentences|The command or the URL)[^>\n]*>", text):
+        errs.append("the report still has template text in angle brackets")
+    for d in DASHES:
+        if d in text:
+            errs.append("the report has an em or en dash (write ASD-STE100: use a comma, a colon or two sentences)")
+            break
+    return errs
+
+
+def home_only():
+    if not git(["config", "--local", "--get", "factory.main"])[1]:
+        return "the factory is not on for this repo."
+    if os.path.exists(os.path.join(".factory", "REQUEST")):
+        return "this is a request worktree. Use the walkthrough in the home."
+    return None
+
+
+def saved_allow():
+    """True when OpenCode saved an "Always allow" rule that would skip the user's click."""
+    db = os.environ.get("FACTORY_OPENCODE_DB") or os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "opencode", "opencode.db")
+    if not os.path.isfile(db):
+        return False
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        n = con.execute("select count(*) from permission where action = 'shell' and "
+                        "(resource like '%factory-walkthrough%' or resource = '*')").fetchone()[0]
+        con.close()
+        return n != 0
+    except sqlite3.Error:
+        return True
+
+
+def confirmed_state():
+    """('none'|'draft'|'confirmed'|'changed', report text, confirmed text)."""
+    doc, conf = read(DOC), read(CONF)
+    if doc is None and conf is None:
+        return "none", None, None
+    if conf is None:
+        return "draft", doc, None
+    if doc is None or doc == conf:
+        return "confirmed", conf, conf
+    return "changed", doc, conf
+
+
+def app_changes(commit):
+    """The files that changed since commit (tracked, and not docs or rules), or None."""
+    rc, out = (git(["diff", "--name-only", "--end-of-options", commit, "HEAD"]) if not str(commit).startswith("-") else (1, ""))
+    if rc != 0:
+        return None
+    return [f for f in out.splitlines() if f and not f.startswith(NOT_APP)]
+
+
+def stale(conf_text):
+    """(stale True/False, changed files, accepted commit or '')."""
+    c = header(conf_text, "Commit")
+    head = git(["rev-parse", "HEAD"])[1]
+    acc = (read(ACCEPTED) or "").split()
+    acc = acc[0] if acc and acc[-1] == sha(conf_text)[:12] else ""
+    if acc and acc == head:
+        return False, [], acc
+    ch = app_changes(c)
+    if ch is None:
+        return True, ["(commit %s is not in this repo)" % c], ""
+    return bool(ch), ch, ""
+
+
+def accept_code(conf_text):
+    return sha(sha(conf_text) + git(["rev-parse", "HEAD"])[1])[:12]
+
+
+def rules_now():
+    text = read(RULES)
+    rules, cur = [], None
+    for line in (text or "").splitlines():
+        m = factory_constants.BR_HEADING_RE.match( line)
+        if m:
+            cur = {"id": m.group(1)}
+            rules.append(cur)
+            continue
+        m = factory_constants.BR_FIELD_RE.match( line)
+        if cur is not None and m:
+            cur[m.group(1)] = m.group(2).strip()
+    return text, [r for r in rules if r.get("status", "approved") != "retired"]
+
+
+def ask_user(code, want, what):
+    """None when the user approved; else the refusal text."""
+    if code:
+        if saved_allow():
+            return ("NOT %s. OpenCode has a saved \"Always allow\" rule for factory-walkthrough (or for all shell "
+                    "commands). Each confirmation must be the user's click. Remove the rule (factory-setup.md, D6)." % what)
+        if code != want:
+            return "NOT %s. The code does not match the report now (code now: %s). Show it again." % (what, want)
+        return None
+    if not sys.stdin.isatty():
+        return "no terminal. Use --code (see --show or --status)."
+    ans = input("Type yes to confirm: ")
+    return None if ans.strip() == "yes" else "not %s" % what
+
+
+def cmd_new(force):
+    st, doc, _ = confirmed_state()
+    if doc is not None and read(DOC) is not None and not force:
+        print("walkthrough: %s exists (%s). Edit it, or --new --force for a new draft." % (DOC, st))
+        return 1
+    name = os.path.basename(os.getcwd())
+    write(DOC, TEMPLATE.format(name=name, date=datetime.date.today().isoformat(),
+                               commit=git(["rev-parse", "HEAD"])[1], version=VERSION))
+    print("walkthrough: wrote the template %s (Status: draft, commit %s)" % (DOC, git(["rev-parse", "--short", "HEAD"])[1]))
+    return 0
+
+
+def cmd_check():
+    text = read(DOC)
+    errs = check_report(text)
+    st, _, _ = confirmed_state()
+    if text is not None and header(text, "Status").startswith("confirmed") and st != "confirmed":
+        errs.append("Status says confirmed, but the user did not confirm this text (only factory-walkthrough "
+                    "--confirm sets it): write Status: draft")
+    for e in errs:
+        print("FAIL walkthrough: " + e)
+    if errs:
+        return 1
+    bs, qs, _ = parse_report(text)
+    print("walkthrough: OK (%d behaviors, %d questions, %d marked INCORRECT, %d answered, %s)" % (
+        len(bs), len(qs), sum(1 for b in bs.values() if b["mark"]), sum(1 for q in qs.values() if q["answer"]), st))
+    return 0
+
+
+def cmd_show():
+    text = read(DOC)
+    errs = check_report(text)
+    if errs:
+        for e in errs:
+            print("FAIL walkthrough: " + e)
+        return 1
+    print("----- %s -----" % DOC)
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    print("-----")
+    bs, qs, _ = parse_report(text)
+    defs = defects_of(bs, qs)
+    print("Defects (INCORRECT marks and 'ANSWER: no'; they become fix requests, never rules): %d" % len(defs))
+    for d in defs:
+        print("  %s  %s: %s -> %s" % (d["id"], d["from"], d["actual"], d["intended"]))
+    open_q = [q["id"] for q in qs.values() if q["answer"] is None]
+    if open_q:
+        print("Not answered yet (the confirmation needs ANSWER or DEFERRED for each): %s" % " ".join(open_q))
+    dq = [q["id"] for q in qs.values() if q["answer"] == "deferred"]
+    if dq:
+        print("Deferred (the rules on their behaviors stay suspect): %s" % " ".join(dq))
+    print("Confirmation code: %s" % sha(text)[:12])
+    print("To confirm: factory-walkthrough --confirm --code %s" % sha(text)[:12])
+    return 0
+
+
+def cmd_confirm(code):
+    why = home_only()
+    if why:
+        print("factory-walkthrough: " + why)
+        return 1
+    text = read(DOC)
+    errs = check_report(text)
+    if errs:
+        for e in errs:
+            print("FAIL walkthrough: " + e)
+        print("walkthrough: NOT confirmed")
+        return 1
+    bs, qs, _ = parse_report(text)
+    open_q = [q["id"] for q in qs.values() if q["answer"] is None]
+    if open_q:
+        print("walkthrough: NOT confirmed. Each question needs 'ANSWER: ...' or 'DEFERRED: ...' under it: %s" % " ".join(open_q))
+        return 1
+    if not code:
+        print("----- %s -----" % DOC)
+        sys.stdout.write(text)
+    why = ask_user(code, sha(text)[:12], "confirmed")
+    if why:
+        print("walkthrough: " + why)
+        return 1
+    today = datetime.date.today().isoformat()
+    commit = header(text, "Commit")
+    try:
+        actor = factory_lock.git_user_name(required=True)
+    except RuntimeError as e:
+        print("walkthrough: NOT confirmed. %s" % e)
+        return 1
+    new = re.sub(r"(?m)^Status:.*$", "Status: confirmed by %s on %s at commit %s" % (actor, today, commit[:12]), text, count=1)
+    bs, qs, _ = parse_report(new)
+    defs = defects_of(bs, qs)
+    lines = ["# Defects from the confirmed walkthrough", "",
+             "Report: %s" % sha(new)[:12], "Commit: %s" % commit, "Confirmed: %s" % today, "",
+             "A defect is a behavior that the user marked INCORRECT, or a question that they answered 'no'.",
+             "It is not a business rule. Each one has a fix request in %s/." % DEFDIR, ""]
+    for d in defs:
+        lines += ["## %s" % d["id"], "from: %s" % d["from"], "behavior: %s" % (" ".join(d["refs"]) or "none"),
+                  "section: %s" % d["section"], "actual: %s" % d["actual"], "intended: %s" % d["intended"],
+                  "code: %s" % (", ".join(d["code"]) or "none"), "status: open", ""]
+    if not defs:
+        lines.append("No defects: the user marked no behavior INCORRECT and answered no question 'no'.")
+    write(DOC, new)
+    write(CONF, new)
+    write(DEFECTS, "\n".join(lines).rstrip("\n") + "\n")
+    for d in defs:
+        write(os.path.join(DEFDIR, d["id"] + ".md"), FIX_REQUEST.format(today=today, commit=commit[:12], **{
+            "id": d["id"], "frm": d["from"], "refs": " ".join(d["refs"]) or "none", "section": d["section"],
+            "actual": d["actual"], "intended": d["intended"], "code": ", ".join(d["code"]) or "none"}))
+    for f in (PASS, ACCEPTED, CPASS):
+        if os.path.exists(f):
+            os.remove(f)     # a new confirmation needs a new validation and a new review
+    dq = [q["id"] for q in qs.values() if q["answer"] == "deferred"]
+    print("walkthrough: confirmed (code %s, commit %s, %d behaviors, %d defects in %s)"
+          % (code or sha(text)[:12], commit[:12], len(bs), len(defs), DEFECTS))
+    for d in defs:
+        print("FIX REQUEST %s: %s/%s.md (start it: /factory fix %s)" % (d["id"], DEFDIR, d["id"], d["id"]))
+    if dq:
+        print("DEFERRED %s: the rules on these behaviors stay suspect (not approvable) until the user answers" % " ".join(dq))
+    print("Next: /factory-walkthrough validate (the business rules against the confirmed report).")
+    return 0
+
+
+def cmd_status():
+    st, doc, conf = confirmed_state()
+    if st == "none":
+        print("walkthrough: none (run /factory-walkthrough)")
+        return 0
+    print("walkthrough: %s (%s)" % (st, DOC))
+    if st == "changed":
+        print("  the report changed after the confirmation: the user must confirm it again (--show)")
+    if conf is not None:
+        s, ch, acc = stale(conf)
+        if s:
+            print("  STALE: %d app files changed since commit %s: %s" % (len(ch), header(conf, "Commit")[:12], " ".join(ch[:8])))
+            print("  Regenerate: /factory-walkthrough (a new draft), or the user accepts the report for HEAD:")
+            print("  factory-walkthrough --accept-commit --code %s" % accept_code(conf))
+        else:
+            print("  current: %s" % ("accepted by the user for HEAD" if acc else "no app change since the report commit"))
+        p = read(PASS)
+        try:
+            p = json.loads(p) if p else None
+        except ValueError:
+            p = None
+        ok = p and p.get("report") == sha(conf)[:12]
+        print("  validation: %s" % ("passed (%d rules)" % len(p.get("rules", {})) if ok else "not passed"))
+    return 0
+
+
+def cmd_accept(code):
+    why = home_only()
+    if why:
+        print("factory-walkthrough: " + why)
+        return 1
+    st, _, conf = confirmed_state()
+    if st != "confirmed":
+        print("walkthrough: NOT accepted. The report is %s; the user confirms it first." % st)
+        return 1
+    why = ask_user(code, accept_code(conf), "accepted")
+    if why:
+        print("walkthrough: " + why)
+        return 1
+    head = git(["rev-parse", "HEAD"])[1]
+    write(ACCEPTED, "%s %s\n" % (head, sha(conf)[:12]))
+    print("walkthrough: the user accepted the confirmed report for commit %s" % head[:12])
+    return 0
+
+
+def validation_template(conf, rules, defects):
+    out = ["# Walkthrough validation", "",
+           "Report: %s" % sha(conf)[:12], "Commit: %s" % header(conf, "Commit"),
+           "Rules: %s" % sha(read(RULES) or "")[:12], "",
+           "Put each rule below in ONE category, on one line: \"- BR-n: <B-n or DEF-n IDs> <a short reason>\".",
+           "Check the categories in this order. The first one that is true wins.",
+           "1. Possible defect, not a rule: the rule matches a behavior that the user marked INCORRECT (name the DEF-n).",
+           "2. Contradicts confirmed behavior: the rule says something else than a confirmed B-n.",
+           "3. No support in the report: no confirmed behavior shows the rule.",
+           "4. Consistent: confirmed B-n lines show the rule, and none of them is a defect.",
+           "Candidate rules: \"- B-n: <a rule sentence with MUST or MUST NOT>\" for a confirmed behavior with no rule.",
+           "Defects to fix: \"- DEF-n: <a one line factory request>\". Never write a defect as a rule.",
+           "", "Rules to place:"]
+    out += ["  %s (%s): %s" % (r["id"], r.get("status", "approved"), r.get("rule", "")) for r in rules]
+    out += ["", "Defects of the confirmation:"]
+    out += ["  %s (%s): %s -> %s" % (d["id"], d["behavior"], d["actual"], d["intended"]) for d in defects] or ["  none"]
+    out.append("")
+    for _, h in CATS:
+        out += [h, ""]
+    out += [CANDIDATES, "", DEFECT_REQ, ""]
+    return "\n".join(out)
+
+
+def parse_defects():
+    out, cur = [], None
+    for line in (read(DEFECTS) or "").splitlines():
+        m = re.match(r"^## (DEF-\d+)\s*$", line)
+        if m:
+            cur = {"id": m.group(1), "behavior": "", "actual": "", "intended": ""}
+            out.append(cur)
+            continue
+        m = re.match(r"^(behavior|actual|intended):\s*(.*)$", line)
+        if cur is not None and m:
+            cur[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def cmd_validate(force):
+    st, _, conf = confirmed_state()
+    if st != "confirmed":
+        print("walkthrough: REFUSED. The report is %s. The user confirms it first (factory-walkthrough --show, "
+              "then --confirm). Validation needs a confirmed report." % st)
+        return 1
+    text, rules = rules_now()
+    if text is None:
+        print("walkthrough: no %s: nothing to validate. Infer the rules now (the business-rules skill, step 3)." % RULES)
+        return 0
+    rc = 0
+    s, ch, _ = stale(conf)
+    if s:
+        print("WARN walkthrough: the report may be stale: %d app files changed since commit %s: %s"
+              % (len(ch), header(conf, "Commit")[:12], " ".join(ch[:8])))
+        print("  Regenerate it (/factory-walkthrough), or the user accepts it for HEAD: factory-walkthrough "
+              "--accept-commit --code %s. --check-validation records no pass while it is stale." % accept_code(conf))
+        rc = 3
+    if os.path.exists(VAL) and not force:
+        old = read(VAL)
+        if header(old, "Report") == sha(conf)[:12] and header(old, "Rules") == sha(text)[:12]:
+            print("walkthrough: %s exists for this report and these rules. Fill it, then --check-validation." % VAL)
+            return rc
+    write(VAL, validation_template(conf, rules, parse_defects()))
+    print("walkthrough: wrote %s (%d rules, %d defects). Put each rule in one category, then run "
+          "factory-walkthrough --check-validation. Never edit %s." % (VAL, len(rules), len(parse_defects()), RULES))
+    return rc
+
+
+def cmd_check_validation():
+    st, _, conf = confirmed_state()
+    if st != "confirmed":
+        print("walkthrough: REFUSED. The report is %s; the user confirms it first." % st)
+        return 1
+    text, rules = rules_now()
+    val = read(VAL)
+    if val is None:
+        print("walkthrough: no %s (run factory-walkthrough --validate)" % VAL)
+        return 1
+    fails = []
+    if header(val, "Report") != sha(conf)[:12]:
+        fails.append("the validation is for another report (Report: %s, confirmed: %s): run --validate --force"
+                     % (header(val, "Report"), sha(conf)[:12]))
+    if header(val, "Rules") != sha(text or "")[:12]:
+        fails.append("%s changed after --validate: run --validate --force" % RULES)
+    bs, qs, _ = parse_report(conf)
+    bids = bs
+    defects = parse_defects()
+    dids = {d["id"]: d for d in defects}
+    dbeh = {}
+    for d in defects:
+        for b in d["behavior"].split():
+            dbeh.setdefault(b, d["id"])
+    bad = set(dbeh)
+    sec, cat, place, cands, reqs = None, {}, {}, [], []
+    heads = dict((h, k) for k, h in CATS)
+    heads[CANDIDATES] = "candidate"
+    heads[DEFECT_REQ] = "request"
+    for line in val.splitlines():
+        if line.startswith("## "):
+            sec = heads.get(line.strip())
+            if sec is None:
+                fails.append("unknown section '%s'" % line.strip())
+            continue
+        if sec is None or not line.startswith("- "):
+            continue
+        m = re.match(r"^- ((?:BR|B|DEF)-\d+):\s*(.*)$", line)
+        if not m:
+            fails.append("not '- ID: ...': %s" % line)
+            continue
+        i, rest = m.group(1), m.group(2)
+        refs = re.findall(r"\b(?:B|DEF)-\d+\b", rest)
+        for r in refs:
+            if r.startswith("B-") and r not in bids:
+                fails.append("%s names %s, which is not in the confirmed report" % (i, r))
+            if r.startswith("DEF-") and r not in dids:
+                fails.append("%s names %s, which is not in the defect list" % (i, r))
+        if sec == "candidate":
+            if not i.startswith("B-") or i not in bids:
+                fails.append("a candidate rule starts with a B-n of the report: %s" % line)
+            elif i in bad:
+                fails.append("%s is a defect (DEF), not a candidate rule" % i)
+            elif not re.search(r"\bMUST\b", rest):
+                fails.append("candidate %s needs a rule sentence with MUST or MUST NOT" % i)
+            else:
+                cands.append(i)
+            continue
+        if sec == "request":
+            if not i.startswith("DEF-") or i not in dids:
+                fails.append("a defect request starts with a DEF-n of the defect list: %s" % line)
+            else:
+                reqs.append(i)
+            continue
+        if not i.startswith("BR-"):
+            fails.append("only rules go in this section: %s" % line)
+            continue
+        if i in place:
+            fails.append("%s is in two categories (%s and %s)" % (i, place[i], sec))
+            continue
+        place[i] = sec
+        defs = [r for r in refs if r.startswith("DEF-")] + [dbeh[r] for r in refs if r in dbeh]
+        if sec == "defect" and not defs:
+            fails.append("%s is a possible defect: name the DEF-n (or the B-n that the user marked)" % i)
+        if sec != "defect" and defs:
+            fails.append("%s names the defect %s: it goes in 'Possible defect, not a rule' (highest priority)"
+                         % (i, sorted(set(defs))[0]))
+        if sec in ("consistent", "contradicts") and not [r for r in refs if r.startswith("B-")]:
+            fails.append("%s (%s) must name the confirmed B-n lines" % (i, sec))
+        cat[i] = (sec, sorted(set(defs)), sorted(set(r for r in refs if r.startswith("B-"))))
+    for r in rules:
+        if r["id"] not in place:
+            fails.append("%s is in no category" % r["id"])
+    for r in place:
+        if r not in [x["id"] for x in rules]:
+            fails.append("%s is not an active rule of %s" % (r, RULES))
+    s, ch, _ = stale(conf)
+    for f in fails:
+        print("FAIL validation: " + f)
+    n = lambda k: sum(1 for v in cat.values() if v[0] == k)
+    print("validation: %d possible defects, %d contradict, %d no support, %d consistent; %d candidate rules; "
+          "%d defects to fix" % (n("defect"), n("contradicts"), n("unsupported"), n("consistent"), len(cands), len(reqs)))
+    if fails:
+        print("validation: FAIL (no pass recorded)")
+        return 1
+    if s:
+        print("WARN walkthrough: the report may be stale (%d app files changed since commit %s). No pass is "
+              "recorded. Regenerate it, or the user accepts it: factory-walkthrough --accept-commit --code %s"
+              % (len(ch), header(conf, "Commit")[:12], accept_code(conf)))
+        return 3
+    rmap = {r["id"]: r for r in rules}
+    acc = stale(conf)[2]
+    opened = {}
+    for q in qs.values():
+        if q["answer"] == "deferred":
+            for b in q["refs"]:
+                opened.setdefault(b, "%s (deferred)" % q["id"])
+    rec = {"version": VERSION, "report": sha(conf)[:12], "commit": header(conf, "Commit"), "accepted": acc,
+           "head": git(["rev-parse", "HEAD"])[1], "rules_file": sha(text or "")[:12],
+           "code": {b: v["code"] for b, v in bs.items()}, "open": opened,
+           "rules": {i: {"category": cat[i][0], "rule": sha(rmap[i].get("rule", ""))[:16], "defects": cat[i][1],
+                         "refs": cat[i][2]} for i in cat}}
+    write(PASS, json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    for i in sorted(cat, key=lambda x: int(x[3:])):
+        if cat[i][0] == "defect":
+            print("DEFECT %s matches %s: possible defect, not a rule. Do not approve it; fix the defect with a "
+                  "factory request, or change the rule with factory-approve --brc." % (i, ", ".join(sorted(set(cat[i][1])))))
+        elif cat[i][0] != "consistent":
+            print("REVIEW %s: %s. It cannot be approved; change it with the user (the business-rules skill) or "
+                  "with factory-approve --brc." % (i, dict(CATS)[cat[i][0]][3:]))
+    for d in reqs:
+        print("REQUEST %s: offer it to the user as a factory request to fix (never as a rule)" % d)
+    print("validation: PASS recorded in %s. Only 'Consistent' rules may become approved." % PASS)
+    return 0
+
+
+def cmd_suspects(paths):
+    if not paths:
+        sys.stderr.write("factory-walkthrough: --suspects needs one or more paths\n")
+        return 2
+    n = 0
+    for p in paths:
+        sig = suspects(p)
+        n += len(sig)
+        print("%s: %s" % (p, "no suspect sign" if not sig else "%d suspect signs" % len(sig)))
+        for x in sig:
+            print("  SUSPECT " + x)
+    print("suspects: %d signs in %d files. Each file with a sign needs an S-n question in section 7. Also ask "
+          "when two similar cases have different handling." % (n, len(paths)))
+    return 0
+
+
+def cmd_defects():
+    defs = parse_defects()
+    if read(DEFECTS) is None:
+        print("walkthrough: no defect list (the user confirms the report first)")
+        return 0
+    rc, files = git(["ls-files"])
+    tests = [f for f in (files.splitlines() if rc == 0 else []) if TEST_FILE_RE.search(f)]
+    for d in defs:
+        t = [f for f in tests if re.search(r"(?:#|//)\s*%s\b" % re.escape(d["id"]), read(f) or "")]
+        st = ("fix test: %s (after the merge, propose the rule with source: defect %s)" % (", ".join(t), d["id"])
+              if t else "open: no test tagged %s yet" % d["id"])
+        print("%s %s -> %s | request %s/%s.md | %s" % (d["id"], d["actual"][:80], d["intended"][:80], DEFDIR, d["id"], st))
+    print("defects: %d" % len(defs))
+    return 0
+
+
+def kit_model(agent):
+    """The model line of a kit agent file (bare name), or ''."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    t = read(os.path.join(here, "..", "opencode", "agents", agent + ".md")) or ""
+    m = re.search(r'(?m)^model:\s*"?([^"\n]+)"?\s*$', t)
+    return m.group(1).strip() if m else ""
+
+
+def model_family(model):
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        import factory_models
+        return factory_models.family("x/" + model.split("/")[-1])
+    except ImportError:
+        return re.sub(r"[-._0-9].*$", "", model.split("/")[-1].lower())
+
+
+def cmd_challenge(force):
+    st, _, conf = confirmed_state()
+    if st != "confirmed":
+        print("walkthrough: REFUSED. The report is %s; the user confirms it first." % st)
+        return 1
+    text, rules = rules_now()
+    inf = [r for r in rules if r.get("status") == "inferred"]
+    if os.path.exists(CHAL) and not force and header(read(CHAL), "Rules") == sha(text or "")[:12]:
+        print("walkthrough: %s exists for these rules. Fill it, then --check-challenge." % CHAL)
+        return 0
+    fams = sorted(set(model_family(r.get("inferred-by", "")) for r in inf if r.get("inferred-by")))
+    pick = [a for a in CHALLENGERS if kit_model(a) and model_family(kit_model(a)) not in fams]
+    out = ["# Second-model review of the inferred rules", "",
+           "Report: %s" % sha(conf)[:12], "Rules: %s" % sha(text or "")[:12],
+           "Challenger: %s" % (pick[0] if pick else "<a review agent of another model family>"), "",
+           "The challenger is read only. For each rule it tries to show that the rule records a bug: the",
+           "confirmed report, the defects, the open questions, the code and the tests. One line for each rule:",
+           "\"- BR-n: AGREE <why it is a real rule>\" or \"- BR-n: DISPUTE <why it can be a bug>\".", "",
+           "Inferring models: %s" % (", ".join(sorted(set(r.get("inferred-by", "?") for r in inf))) or "none"), "",
+           "Rules:"]
+    out += ["  %s (inferred by %s): %s" % (r["id"], r.get("inferred-by", "?"), r.get("rule", "")) for r in inf]
+    out += ["", "## Verdicts", ""]
+    write(CHAL, "\n".join(out))
+    print("walkthrough: wrote %s (%d inferred rules; challenger %s, model %s). Start that subagent with the "
+          "rules, the report and the defects; write its verdicts; then --check-challenge."
+          % (CHAL, len(inf), pick[0] if pick else "NONE", kit_model(pick[0]) if pick else "-"))
+    if not pick:
+        print("FAIL challenge: no review agent has another model family than the inferring model (%s)" % ", ".join(fams))
+        return 1
+    return 0
+
+
+def cmd_check_challenge():
+    st, _, conf = confirmed_state()
+    if st != "confirmed":
+        print("walkthrough: REFUSED. The report is %s; the user confirms it first." % st)
+        return 1
+    text, rules = rules_now()
+    val = read(CHAL)
+    if val is None:
+        print("walkthrough: no %s (run factory-walkthrough --challenge)" % CHAL)
+        return 1
+    fails = []
+    if header(val, "Rules") != sha(text or "")[:12]:
+        fails.append("%s changed after --challenge: run --challenge --force" % RULES)
+    who = header(val, "Challenger")
+    inf = [r for r in rules if r.get("status") == "inferred"]
+    if who not in CHALLENGERS:
+        fails.append("Challenger must be one of %s (a read-only review agent)" % ", ".join(CHALLENGERS))
+    cm = kit_model(who) if who in CHALLENGERS else ""
+    for r in inf:
+        if not r.get("inferred-by"):
+            fails.append("%s has no inferred-by: line (the model that inferred it)" % r["id"])
+        elif cm and model_family(r["inferred-by"]) == model_family(cm):
+            fails.append("%s: the challenger %s (%s) has the same model family as the inferring model %s"
+                         % (r["id"], who, cm, r["inferred-by"]))
+    verdicts = {}
+    for line in val.split("## Verdicts", 1)[-1].splitlines():
+        m = re.match(r"^- (BR-\d+):\s*(AGREE|DISPUTE)\b\s*(.*)$", line)
+        if m:
+            if m.group(1) in verdicts:
+                fails.append("%s has two verdicts" % m.group(1))
+            if m.group(2) == "DISPUTE" and not m.group(3).strip():
+                fails.append("%s: a DISPUTE needs the reason" % m.group(1))
+            verdicts[m.group(1)] = (m.group(2).lower(), m.group(3).strip())
+        elif line.startswith("- "):
+            fails.append("not '- BR-n: AGREE ...' or '- BR-n: DISPUTE ...': %s" % line)
+    for r in inf:
+        if r["id"] not in verdicts:
+            fails.append("%s has no verdict" % r["id"])
+    for f in fails:
+        print("FAIL challenge: " + f)
+    if fails:
+        print("challenge: FAIL (no review recorded)")
+        return 1
+    rmap = {r["id"]: r for r in rules}
+    rec = {"version": VERSION, "challenger": who, "model": cm, "report": sha(conf)[:12],
+           "rules": {i: {"verdict": v[0], "reason": v[1], "rule": sha(rmap[i].get("rule", ""))[:16]}
+                     for i, v in verdicts.items() if i in rmap}}
+    write(CPASS, json.dumps(rec, indent=1, sort_keys=True) + "\n")
+    dis = sorted((i for i, v in verdicts.items() if v[0] == "dispute"), key=lambda x: int(x[3:]))
+    for i in dis:
+        print("DISPUTE %s: %s" % (i, verdicts[i][1]))
+    print("challenge: PASS recorded in %s (%s, %s): %d agree, %d disputed. Show the user only the disputed rules; "
+          "each one needs their dispute-answer: line before it can be approved." % (CPASS, who, cm, len(verdicts) - len(dis), len(dis)))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    rc, top = git(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        sys.stderr.write("factory-walkthrough: not in a git work tree.\n")
+        return 2
+    os.chdir(top)
+    a = argv[0]
+    code = argv[argv.index("--code") + 1] if "--code" in argv and argv.index("--code") + 1 < len(argv) else ""
+    if "--code" in argv and not code:
+        sys.stderr.write("factory-walkthrough: --code needs a value\n")
+        return 2
+    if a == "--new":
+        return cmd_new("--force" in argv)
+    if a == "--check":
+        return cmd_check()
+    if a == "--status":
+        return cmd_status()
+    if a == "--show":
+        return cmd_show()
+    if a == "--confirm":
+        return cmd_confirm(code)
+    if a == "--accept-commit":
+        return cmd_accept(code)
+    if a == "--validate":
+        return cmd_validate("--force" in argv)
+    if a == "--check-validation":
+        return cmd_check_validation()
+    if a == "--suspects":
+        return cmd_suspects(argv[1:])
+    if a == "--defects":
+        return cmd_defects()
+    if a == "--challenge":
+        return cmd_challenge("--force" in argv)
+    if a == "--check-challenge":
+        return cmd_check_challenge()
+    sys.stderr.write("factory-walkthrough: unknown option %s (see --help)\n" % a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

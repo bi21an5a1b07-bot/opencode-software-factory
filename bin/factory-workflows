@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-workflows: optional deterministic workflow verification (version 4.7).
+
+Usage:
+  factory-workflows validate [--repo DIR] [--file PATH] [--require]
+  factory-workflows match    [--repo DIR] [--file PATH] [--base REF] [--files FILE ...] [--json]
+  factory-workflows run      [--repo DIR] [--file PATH] [--base REF] [--files FILE ...]
+                             [--max-tail-lines N] [--max-tail-bytes N]
+
+Reads an optional user-approved workflow map at .factory/workflows.json.
+When the map is absent or no workflows match the changed files, match and run exit 0
+with a one-line summary so repos without a map pay no time and minimal tokens.
+"""
+import sys as _sys
+
+if _sys.version_info < (3, 14):  # the factory needs Python 3.14 or newer
+    import os as _os
+    import shutil as _shutil
+    import subprocess as _sp
+
+    _here = _os.path.dirname(_os.path.realpath(__file__))
+    _fp = _os.path.join(_here, "factory-python")
+    if _os.path.isfile(_fp) and _os.access(_fp, _os.X_OK):
+        _os.execv(_fp, [_fp, _os.path.realpath(__file__)] + _sys.argv[1:])
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run(
+            [_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+            stdin=_sp.DEVNULL,
+            stdout=_sp.DEVNULL,
+            stderr=_sp.DEVNULL,
+        ).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write(
+        "factory-workflows: Python 3.14 or newer is required.\n"
+        "Install hint: uv python install 3.14  (or: brew install python@3.14)\n"
+    )
+    _sys.exit(2)
+
+import argparse
+import collections
+import json
+import os
+import pathlib
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import os as _fc_os, sys as _fc_sys
+_fc_kb = _fc_os.path.dirname(_fc_os.path.realpath(__file__))
+if _fc_kb not in _fc_sys.path:
+    _fc_sys.path.insert(0, _fc_kb)
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+DEFAULT_REL_PATH = os.path.join(".factory", "workflows.json")
+DEFAULT_TIMEOUT_S = 60.0
+MIN_TIMEOUT_S = 1.0
+MAX_TIMEOUT_S = 600.0
+DEFAULT_TAIL_LINES = 30
+DEFAULT_TAIL_BYTES = 2048
+MAX_WORKFLOWS_BYTES = 262144
+MAX_WORKFLOWS = 64
+
+ID_RE = factory_constants.SAFE_SHORT_IDENT_RE
+DRIVE_RE = re.compile(r"^[A-Za-z]:")
+SHELL_META_RE = re.compile(r"(;|&&|\|\||\||&|>|<|\x60|\$\(|\$\{)")
+TOP_ALLOWED_KEYS = frozenset({"version", "workflows"})
+WORKFLOW_ALLOWED_KEYS = frozenset({"id", "name", "paths", "command", "evidence", "timeout_s"})
+WORKFLOW_REQUIRED_KEYS = frozenset({"id", "name", "paths", "command", "evidence"})
+
+
+class WorkflowError(Exception):
+    """Raised when workflow configuration, paths, or git refs fail validation."""
+
+
+def _git(repo_root: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return factory_git.run_git(args, cwd=repo_root, text=True, check=False)
+
+
+def resolve_repo_root(repo_arg: str | None) -> str:
+    if repo_arg:
+        if "\x00" in repo_arg:
+            raise WorkflowError("Invalid --repo path (contains NUL byte).")
+        if not os.path.isdir(repo_arg):
+            raise WorkflowError(f"Repository directory does not exist: {repo_arg}")
+        real_arg = os.path.realpath(repo_arg)
+        res = _git(real_arg, ["rev-parse", "--show-toplevel"])
+        if res.returncode == 0 and res.stdout.strip():
+            return os.path.realpath(res.stdout.strip())
+        return real_arg
+    res = factory_git.run_git(["rev-parse", "--show-toplevel"], text=True, check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        raise WorkflowError("Not inside a git repository (use --repo DIR).")
+    return os.path.realpath(res.stdout.strip())
+
+
+def _is_within(child: str, parent: str) -> bool:
+    try:
+        rel = os.path.relpath(child, parent)
+    except ValueError:
+        return False
+    return rel == "." or (not rel.startswith("..") and not os.path.isabs(rel))
+
+
+def _check_no_symlinks_under(repo_root: str, rel_parts: list[str]) -> None:
+    cur = repo_root
+    for part in rel_parts:
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise WorkflowError(f"Symlink rejected for workflow map path: {cur}")
+
+
+def resolve_workflow_file(repo_root: str, file_arg: str | None) -> tuple[str, bool]:
+    """Return (absolute_path, exists). Rejects symlinks and paths outside repo_root."""
+    if file_arg is None:
+        _check_no_symlinks_under(repo_root, [".factory", "workflows.json"])
+        target = os.path.join(repo_root, ".factory", "workflows.json")
+        if not os.path.exists(target):
+            return target, False
+        real_target = os.path.realpath(target)
+        if not _is_within(real_target, repo_root):
+            raise WorkflowError("Workflow map resolves outside repository root.")
+        if not os.path.isfile(real_target):
+            raise WorkflowError("Workflow map path is not a regular file.")
+        return real_target, True
+
+    if "\x00" in file_arg or not file_arg.strip():
+        raise WorkflowError("Invalid --file path.")
+    raw = file_arg if os.path.isabs(file_arg) else os.path.join(repo_root, file_arg)
+    norm = os.path.normpath(raw)
+    if not _is_within(norm, repo_root):
+        raise WorkflowError(f"Workflow map path escapes repository root: {file_arg}")
+    rel = os.path.relpath(norm, repo_root)
+    if rel != ".":
+        _check_no_symlinks_under(repo_root, rel.split(os.sep))
+    if not os.path.exists(norm):
+        return norm, False
+    real_target = os.path.realpath(norm)
+    if not _is_within(real_target, repo_root):
+        raise WorkflowError(f"Workflow map path resolves outside repository root: {file_arg}")
+    if not os.path.isfile(real_target):
+        raise WorkflowError(f"Workflow map path is not a regular file: {file_arg}")
+    return real_target, True
+
+
+def _validate_rel_posix_path(raw: str, label: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise WorkflowError(f"{label} must be a non-empty string.")
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise WorkflowError(f"{label} contains forbidden control character.")
+    if "\\" in raw:
+        raise WorkflowError(f"{label} must use forward slashes ('/'): {raw}")
+    if raw.startswith("/") or DRIVE_RE.match(raw):
+        raise WorkflowError(f"{label} must be a relative path: {raw}")
+    cleaned = raw
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        raise WorkflowError(f"{label} must not be empty after normalization: {raw}")
+    parts = cleaned.split("/")
+    if any(p == ".." for p in parts):
+        raise WorkflowError(f"{label} must not contain '..' traversal: {raw}")
+    if any(p == "" for p in parts):
+        raise WorkflowError(f"{label} contains empty path segment: {raw}")
+    return cleaned
+
+
+def _parse_command(raw: object, wf_id: str) -> list[str]:
+    if isinstance(raw, list):
+        if not raw:
+            raise WorkflowError(f"Workflow '{wf_id}': command list must not be empty.")
+        argv: list[str] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, str) or "\x00" in item:
+                raise WorkflowError(f"Workflow '{wf_id}': command[{idx}] must be a valid string.")
+            if idx == 0 and not item.strip():
+                raise WorkflowError(f"Workflow '{wf_id}': command[0] must not be empty.")
+            argv.append(item)
+        return argv
+
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise WorkflowError(f"Workflow '{wf_id}': command must not be empty.")
+        if "\x00" in raw or "\n" in raw or "\r" in raw:
+            raise WorkflowError(f"Workflow '{wf_id}': command contains forbidden control character.")
+        if SHELL_META_RE.search(raw):
+            raise WorkflowError(
+                f"Workflow '{wf_id}': command string contains shell metacharacters; "
+                "use a direct command or a repo script instead."
+            )
+        try:
+            argv = shlex.split(raw, posix=True)
+        except ValueError as exc:
+            raise WorkflowError(f"Workflow '{wf_id}': invalid command quoting: {exc}") from exc
+        if not argv or not argv[0].strip():
+            raise WorkflowError(f"Workflow '{wf_id}': command parsed to empty argv.")
+        return argv
+
+    raise WorkflowError(f"Workflow '{wf_id}': command must be a string or list of strings.")
+
+
+def validate_schema(data: object) -> list[dict[str, object]]:
+    if not isinstance(data, dict):
+        raise WorkflowError("Top-level JSON value must be an object.")
+    unknown_top = sorted(set(data.keys()) - TOP_ALLOWED_KEYS)
+    if unknown_top:
+        raise WorkflowError(f"Unknown top-level field(s): {', '.join(unknown_top)}")
+    if "version" in data:
+        ver = data["version"]
+        if isinstance(ver, bool) or ver != 1:
+            raise WorkflowError("Field 'version' must be integer 1.")
+    if "workflows" not in data or not isinstance(data["workflows"], list):
+        raise WorkflowError("Field 'workflows' is required and must be a list.")
+    if len(data["workflows"]) > MAX_WORKFLOWS:
+        raise WorkflowError(
+            f"Too many workflows ({len(data['workflows'])}); maximum allowed is {MAX_WORKFLOWS}."
+        )
+
+    seen_ids: set[str] = set()
+    validated: list[dict[str, object]] = []
+    for idx, entry in enumerate(data["workflows"]):
+        if not isinstance(entry, dict):
+            raise WorkflowError(f"workflows[{idx}] must be an object.")
+        unknown = sorted(set(entry.keys()) - WORKFLOW_ALLOWED_KEYS)
+        if unknown:
+            raise WorkflowError(f"workflows[{idx}] has unknown field(s): {', '.join(unknown)}")
+        missing = sorted(WORKFLOW_REQUIRED_KEYS - set(entry.keys()))
+        if missing:
+            raise WorkflowError(f"workflows[{idx}] missing required field(s): {', '.join(missing)}")
+
+        wf_id = entry["id"]
+        if not isinstance(wf_id, str) or not ID_RE.match(wf_id):
+            raise WorkflowError(
+                f"workflows[{idx}].id must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$."
+            )
+        if wf_id in seen_ids:
+            raise WorkflowError(f"Duplicate workflow id: '{wf_id}'.")
+        seen_ids.add(wf_id)
+
+        name = entry["name"]
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name.strip()) > 120
+            or "\x00" in name
+            or "\n" in name
+            or "\r" in name
+        ):
+            raise WorkflowError(f"Workflow '{wf_id}': name must be 1..120 single-line chars.")
+
+        paths_raw = entry["paths"]
+        if not isinstance(paths_raw, list) or not paths_raw:
+            raise WorkflowError(f"Workflow '{wf_id}': paths must be a non-empty list of glob patterns.")
+        paths = [_validate_rel_posix_path(p, f"Workflow '{wf_id}' path") for p in paths_raw]
+
+        argv = _parse_command(entry["command"], wf_id)
+
+        evidence = entry["evidence"]
+        if (
+            not isinstance(evidence, str)
+            or not evidence.strip()
+            or len(evidence.strip()) > 240
+            or "\x00" in evidence
+            or "\n" in evidence
+            or "\r" in evidence
+        ):
+            raise WorkflowError(f"Workflow '{wf_id}': evidence must be 1..240 single-line chars.")
+
+        timeout_s = DEFAULT_TIMEOUT_S
+        if "timeout_s" in entry:
+            raw_t = entry["timeout_s"]
+            if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+                raise WorkflowError(f"Workflow '{wf_id}': timeout_s must be a number.")
+            if not (MIN_TIMEOUT_S <= float(raw_t) <= MAX_TIMEOUT_S):
+                raise WorkflowError(
+                    f"Workflow '{wf_id}': timeout_s must be between {int(MIN_TIMEOUT_S)} and {int(MAX_TIMEOUT_S)}."
+                )
+            timeout_s = float(raw_t)
+
+        validated.append(
+            {
+                "id": wf_id,
+                "name": name.strip(),
+                "paths": paths,
+                "argv": argv,
+                "evidence": evidence.strip(),
+                "timeout_s": timeout_s,
+            }
+        )
+    return validated
+
+
+def load_workflows(repo_root: str, file_arg: str | None) -> tuple[list[dict[str, object]] | None, str]:
+    path, exists = resolve_workflow_file(repo_root, file_arg)
+    if not exists:
+        return None, path
+    try:
+        st = os.stat(path)
+        if st.st_size > MAX_WORKFLOWS_BYTES:
+            raise WorkflowError(
+                f"Workflow map exceeds maximum size of {MAX_WORKFLOWS_BYTES} bytes: {path}"
+            )
+        with open(path, "rb") as fh:
+            raw_bytes = fh.read(MAX_WORKFLOWS_BYTES + 1)
+    except OSError as exc:
+        raise WorkflowError(f"Cannot read workflow map '{path}': {exc}") from exc
+    if len(raw_bytes) > MAX_WORKFLOWS_BYTES:
+        raise WorkflowError(
+            f"Workflow map exceeds maximum size of {MAX_WORKFLOWS_BYTES} bytes: {path}"
+        )
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise WorkflowError(f"Workflow map is not valid UTF-8 '{path}': {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise WorkflowError(f"Invalid JSON in '{path}': {exc}") from exc
+    return validate_schema(data), path
+
+
+def _validate_base_ref(base_ref: str) -> str:
+    if not base_ref or not base_ref.strip():
+        raise WorkflowError("Empty --base ref.")
+    if base_ref.startswith("-"):
+        raise WorkflowError(f"Invalid --base ref (leading '-' rejected): {base_ref}")
+    if any(ch in base_ref for ch in ("\x00", "\n", "\r", " ", "\t")):
+        raise WorkflowError(f"Invalid --base ref (whitespace/control char rejected): {base_ref}")
+    return base_ref
+
+
+def _detect_base_ref(repo_root: str, base_arg: str | None) -> str:
+    if base_arg is not None:
+        ref = _validate_base_ref(base_arg)
+        chk = _git(repo_root, ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"])
+        if chk.returncode != 0:
+            raise WorkflowError(f"Base ref does not resolve to a commit: {ref}")
+        return ref
+
+    candidates: list[str] = []
+    base_file = os.path.join(repo_root, ".factory", "BASE")
+    if os.path.isfile(base_file) and not os.path.islink(base_file):
+        with open(base_file, "r", encoding="utf-8") as fh:
+            val = fh.read().strip()
+        if val and not val.startswith("-"):
+            candidates.append(val)
+    cfg = _git(repo_root, ["config", "--get", "factory.defaultBranch"])
+    if cfg.returncode == 0 and cfg.stdout.strip():
+        candidates.append(cfg.stdout.strip())
+    candidates.extend(["main", "master", "HEAD~1", "HEAD"])
+
+    for cand in candidates:
+        if cand.startswith("-"):
+            continue
+        chk = _git(repo_root, ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{cand}^{{commit}}"])
+        if chk.returncode == 0:
+            return cand
+    raise WorkflowError("Could not determine a valid git base commit (pass --base REF or --files).")
+
+
+def collect_changed_files(
+    repo_root: str, base_arg: str | None, files_arg: list[str] | None
+) -> list[str]:
+    if files_arg is not None:
+        cleaned = {_validate_rel_posix_path(f, "--files entry") for f in files_arg}
+        return sorted(cleaned)
+
+    base_ref = _detect_base_ref(repo_root, base_arg)
+    changed: set[str] = set()
+
+    # Committed request diff against base (three-dot merge-base diff, fallback two-dot)
+    d1 = _git(repo_root, ["diff", "--name-only", "--no-renames", f"{base_ref}...HEAD"])
+    if d1.returncode != 0:
+        d1 = _git(repo_root, ["diff", "--name-only", "--no-renames", f"{base_ref}..HEAD"])
+    if d1.returncode == 0:
+        for line in d1.stdout.splitlines():
+            if line.strip():
+                changed.add(line.strip())
+
+    # Staged, unstaged, and untracked non-ignored files
+    for cmd in (
+        ["diff", "--name-only", "--no-renames", "--cached"],
+        ["diff", "--name-only", "--no-renames"],
+        ["ls-files", "--others", "--exclude-standard"],
+    ):
+        res = _git(repo_root, cmd)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.strip():
+                    changed.add(line.strip())
+
+    out: set[str] = set()
+    for path_str in changed:
+        out.add(_validate_rel_posix_path(path_str, "Changed file path"))
+    return sorted(out)
+
+
+def match_workflows(
+    workflows: list[dict[str, object]], changed_files: list[str]
+) -> list[tuple[dict[str, object], list[str]]]:
+    matched: list[tuple[dict[str, object], list[str]]] = []
+    for wf in workflows:
+        patterns = wf["paths"]
+        assert isinstance(patterns, list)
+        hits: list[str] = []
+        for fpath in changed_files:
+            pp = pathlib.PurePosixPath(fpath)
+            if any(pp.full_match(pat) for pat in patterns):
+                hits.append(fpath)
+        if hits:
+            matched.append((wf, hits))
+    return matched
+
+
+def _bound_tail(raw_bytes: bytes, max_lines: int, max_bytes: int) -> str:
+    if not raw_bytes:
+        return ""
+    if len(raw_bytes) > max_bytes:
+        raw_bytes = raw_bytes[-max_bytes:]
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    out = "\n".join(lines)
+    encoded = out.encode("utf-8")
+    if len(encoded) > max_bytes:
+        out = encoded[-max_bytes:].decode("utf-8", errors="replace")
+    return out
+
+
+def _run_one(
+    repo_root: str,
+    argv: list[str],
+    timeout_s: float,
+    max_tail_lines: int,
+    max_tail_bytes: int,
+) -> tuple[str, int | None, float, str]:
+    """Execute argv with timeout and bounded ring-buffer output capture."""
+    buf_cap = max(max_tail_bytes * 4, 8192)
+    chunks: collections.deque[bytes] = collections.deque()
+    buf_len = 0
+    truncated = False
+
+    def _reader(stream) -> None:
+        nonlocal buf_len, truncated
+        try:
+            while True:
+                data = stream.read(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                buf_len += len(data)
+                while buf_len > buf_cap and len(chunks) > 1:
+                    old = chunks.popleft()
+                    buf_len -= len(old)
+                    truncated = True
+                if buf_len > buf_cap and len(chunks) == 1:
+                    only = chunks.popleft()
+                    chunks.append(only[-buf_cap:])
+                    buf_len = len(chunks[0])
+                    truncated = True
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        elapsed = time.monotonic() - t0
+        return ("FAIL", 127, elapsed, f"Cannot execute command: {exc}")
+
+    assert proc.stdout is not None
+    reader = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
+    reader.start()
+
+    status = "PASS"
+    rc: int | None = 0
+    try:
+        rc = proc.wait(timeout=timeout_s)
+        if rc != 0:
+            status = "FAIL"
+    except subprocess.TimeoutExpired:
+        status = "TIMEOUT"
+        rc = None
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    reader.join(timeout=2)
+    elapsed = time.monotonic() - t0
+    if status == "PASS":
+        return ("PASS", 0, elapsed, "")
+
+    combined = b"".join(chunks)
+    tail = _bound_tail(combined, max_tail_lines, max_tail_bytes)
+    if truncated and tail and max_tail_lines > 1:
+        prefix = "... (output truncated)\n"
+        budget = max(0, max_tail_bytes - len(prefix.encode("utf-8")))
+        if budget > 0:
+            tail = prefix + _bound_tail(tail.encode("utf-8"), max_tail_lines - 1, budget)
+    return (status, rc, elapsed, tail)
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    workflows, path = load_workflows(repo_root, args.file)
+    if workflows is None:
+        if args.require or args.file is not None:
+            print(f"FAIL: workflow map not found: {path}", file=sys.stderr)
+            return 1
+        print("workflows: none configured (.factory/workflows.json absent); skipped.")
+        return 0
+    print(f"workflows: valid ({len(workflows)} workflow(s) in {os.path.relpath(path, repo_root)}).")
+    return 0
+
+
+def cmd_match(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    workflows, path = load_workflows(repo_root, args.file)
+    if workflows is None:
+        if args.file is not None:
+            print(f"FAIL: workflow map not found: {path}", file=sys.stderr)
+            return 1
+        print("workflows: none configured (.factory/workflows.json absent); skipped.")
+        return 0
+
+    changed = collect_changed_files(repo_root, args.base, args.files)
+    matched = match_workflows(workflows, changed)
+    if args.json:
+        payload = {
+            "changed_count": len(changed),
+            "matched": [
+                {"id": wf["id"], "name": wf["name"], "files": files}
+                for wf, files in matched
+            ],
+        }
+        print(json.dumps(payload, separators=(",", ":")))
+        return 0
+
+    if not matched:
+        print("workflows: 0 matched; skipped.")
+        return 0
+
+    for wf, files in matched:
+        print(f"MATCH {wf['id']}: {wf['name']} ({len(files)} file(s))")
+    print(f"workflows: {len(matched)} matched.")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if not (1 <= args.max_tail_lines <= 200):
+        raise WorkflowError("--max-tail-lines must be between 1 and 200.")
+    if not (128 <= args.max_tail_bytes <= 16384):
+        raise WorkflowError("--max-tail-bytes must be between 128 and 16384.")
+
+    repo_root = resolve_repo_root(args.repo)
+    workflows, path = load_workflows(repo_root, args.file)
+    if workflows is None:
+        if args.file is not None:
+            print(f"FAIL: workflow map not found: {path}", file=sys.stderr)
+            return 1
+        print("workflows: none configured (.factory/workflows.json absent); skipped.")
+        return 0
+
+    changed = collect_changed_files(repo_root, args.base, args.files)
+    matched = match_workflows(workflows, changed)
+    if not matched:
+        print("workflows: 0 matched; skipped.")
+        return 0
+
+    passed = 0
+    failed = 0
+    for wf, _files in matched:
+        argv = wf["argv"]
+        timeout_s = wf["timeout_s"]
+        assert isinstance(argv, list) and isinstance(timeout_s, float)
+        status, rc, elapsed, tail = _run_one(
+            repo_root, argv, timeout_s, args.max_tail_lines, args.max_tail_bytes
+        )
+        if status == "PASS":
+            passed += 1
+            print(f"PASS {wf['id']} ({elapsed:.2f}s): {wf['evidence']}")
+        elif status == "TIMEOUT":
+            failed += 1
+            print(f"TIMEOUT {wf['id']} (>{timeout_s:g}s): {wf['name']}")
+            if tail:
+                for line in tail.splitlines():
+                    print(f"  | {line}")
+        else:
+            failed += 1
+            print(f"FAIL {wf['id']} (exit {rc}, {elapsed:.2f}s): {wf['name']}")
+            if tail:
+                for line in tail.splitlines():
+                    print(f"  | {line}")
+
+    total = passed + failed
+    if failed == 0:
+        print(f"workflows: {passed}/{total} passed.")
+        return 0
+    print(f"workflows: {passed}/{total} passed, {failed} failed.")
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="factory-workflows",
+        description="Optional deterministic workflow verification for Software Factory 4.7.",
+        allow_abbrev=False,
+    )
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_val = sub.add_parser("validate", help="Validate .factory/workflows.json schema and paths.", allow_abbrev=False)
+    p_val.add_argument("--repo", default=None, help="Repository root directory.")
+    p_val.add_argument("--file", default=None, help="Explicit workflow map file path inside repo.")
+    p_val.add_argument("--require", action="store_true", help="Exit 1 when the default file is absent.")
+    p_val.set_defaults(func=cmd_validate)
+
+    p_match = sub.add_parser("match", help="Match changed files against configured workflows.", allow_abbrev=False)
+    p_match.add_argument("--repo", default=None, help="Repository root directory.")
+    p_match.add_argument("--file", default=None, help="Explicit workflow map file path inside repo.")
+    p_match.add_argument("--base", default=None, help="Base git ref for diff.")
+    p_match.add_argument("--files", nargs="+", default=None, help="Explicit relative file paths.")
+    p_match.add_argument("--json", action="store_true", help="Emit compact JSON output.")
+    p_match.set_defaults(func=cmd_match)
+
+    p_run = sub.add_parser("run", help="Run matched workflows with timeouts and bounded output.", allow_abbrev=False)
+    p_run.add_argument("--repo", default=None, help="Repository root directory.")
+    p_run.add_argument("--file", default=None, help="Explicit workflow map file path inside repo.")
+    p_run.add_argument("--base", default=None, help="Base git ref for diff.")
+    p_run.add_argument("--files", nargs="+", default=None, help="Explicit relative file paths.")
+    p_run.add_argument("--max-tail-lines", type=int, default=DEFAULT_TAIL_LINES, help="Max failure tail lines.")
+    p_run.add_argument("--max-tail-bytes", type=int, default=DEFAULT_TAIL_BYTES, help="Max failure tail bytes.")
+    p_run.set_defaults(func=cmd_run)
+    return p
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except WorkflowError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

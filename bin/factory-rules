@@ -1,0 +1,2956 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-rules: the business-rules registry of a repo.
+
+Version 4.3. Python 3.14 or newer (version 4.5; 4.4 had 3.11, 4.3 had 3.9), standard library only. No model, no git write. No network,
+except the loopback (127.0.0.1, localhost, ::1): the app probe of --ui and the Chrome debugging
+port of a Chrome session (browser: session).
+The registry is business-rules/RULES.md (tracked in git). Only the user changes it: with the
+built-in plan and build agents on their own branch (wt switch --create rules/<topic>), or with an
+approved business rule change (BRC) in a request. Factory agents read it with --for.
+
+Usage (in a repo or a worktree of it):
+  factory-rules --init                  print a template for business-rules/RULES.md
+  factory-rules --for PATH...           the rules whose paths match (ID, rule, tests); under 1,500 words
+  factory-rules --tests PATH...         the linked tests of the matching rules (one on each line)
+  factory-rules --paths                 every "paths:" pattern of the registry (one on each line)
+  factory-rules --properties [--deep] [--cases N] [--seed N|random] [--rule BR-n] [--list] [--libs]
+                                        (4.1) run the rule properties of the approved rules: one
+                                        PASS, FAIL, WARN or SKIP line for each rule. Fast: 100 cases,
+                                        --deep: 1000. Seed: --seed, else .factory/property-seed,
+                                        else 4141. --list: the plan only. --libs: print each missing
+                                        property library and its install command (never installs)
+                                        (4.3) a Bombadil spec (bombadil/*.ts or *.bombadil.ts) is a
+                                        web UI property: it runs in a browser against the app URL of
+                                        .factory/bombadil.txt (fast: time 20s, --deep: time 2m)
+  factory-rules --validation [TASK]     (4.5) the validation property pairs: "PAIR VAL <field>" or
+                                        "MISSING VAL <field> reject|accept". TASK is a task file or
+                                        T-n: each field of its "Validation:" line must have a pair.
+                                        Exit 1 when a half is missing, 2 when the task is missing
+  factory-rules --ui [--deep] [--preflight] [--config FILE]
+                                        (4.3) run each Bombadil spec in full (all its properties and
+                                        the defaults it exports) against the app of .factory/bombadil.txt.
+                                        Exit 0 OK, 1 FAIL (a violation or an error), 2 usage,
+                                        3 MISSING (bombadil, the browser or the setup file is missing;
+                                        it prints the install command and installs nothing),
+                                        4 ASK USER (browser: session: no Chrome answers, no tab shows
+                                        the app, or the tab shows a certificate or login error; it
+                                        prints the Chrome start command and never touches a credential).
+                                        --preflight: only the Chrome session check (exit 0 or 4)
+  factory-rules --plan-check [--task T-n] [DIR]  (4.3) the task size rule and the tasks of one spec.
+                     Size (version 4.3): each task is one behavior with its own test command: a
+                     "Lines: about n" line (n up to 300; a WARN above 250), at most 5 files, one
+                     "Kind:" of change (behavior, test-infrastructure or configuration), an "Own test
+                     command:" that no other task of the spec has, and a spec with more than 2 tasks
+                     needs a "Boundary:" line in each task after the first. A violation is a SIZE
+                     line (exit 1). Each task of one spec must hold only new
+                     work: a step, a file with its change, a new test or a property that an
+                     earlier task of the same spec already has is a DUP line (exit 1). Default
+                     DIR: .factory/tasks and .factory/approved. --task: only the DUP lines of
+                     that task (factory-approve uses it before an approval). Version 4.4: a draft
+                     task needs "OWASP: <items>" (A01 to A10, LLM01 to LLM10) or "OWASP: none"; a
+                     missing or unknown item is an OWASP line (exit 1); OWASP: none on a high-risk
+                     path is a WARN line.
+  factory-rules --owasp-skills TASKFILE  (4.4) print the OWASP items of the task and the skills to load
+                     (owasp-web, owasp-llm, or none). Exit 1: no valid OWASP: line.
+  factory-rules --lane [--full] [--lines N] PATH...  (4.3) the lane triage of a new request: "lane: small" only
+                                        when 5 paths or fewer, about 300 changed lines or fewer (--lines), no business rule matches (as --for)
+                                        and no path is high-risk (templates/review-paths.txt of the
+                                        kit, .factory/review-paths.txt, and the build files); else
+                                        "lane: full" with one FULL line for each reason. --full:
+                                        the user wrote "full" in the request. Exit 0, 2 usage
+  factory-rules --check [--base REF] [--approval-only]
+                                        check the registry; on a factory/* branch also FAIL for an
+                                        unapproved change under business-rules/ (--approval-only:
+                                        only that part; factory-integrity uses it)
+  factory-rules --render-brc FILE [--rules FILE] [--sha]
+                                        print RULES.md with the new block of the change FILE
+                                        (--sha: print only its SHA-256)
+  factory-rules --verify-break BR-n BRC-n [--check NAME]
+                                        exit 0 only when the change BRC-n is approved, names BR-n,
+                                        and its "allows:" line covers the check NAME
+
+RULES.md: one block for each rule.
+  ## BR-12
+  rule: MUST NOT change an invoice total after the invoice is sent.
+  paths: src/billing/*, migrations/*invoice*
+  tests: tests/billing/test_invoice.py::test_sent_invoice_is_frozen
+  tools: contracts openapi
+  properties: tests/billing/test_invoice_props.py::test_total_frozen   (4.1, optional; split on commas)
+  status: approved            (inferred, approved or retired)
+  owner: <git config user.name>
+A test can name its rule with a tag comment: "# BR-12" or "// BR-12".
+A property names its rule with "# BR-12 property" or "// BR-12 property" on a line above the
+test function (4.1). The runner adds tagged properties to the "properties:" list of the rule.
+A web UI property (4.3) is an exported Bombadil property in a spec file: "// BR-12 property"
+on a line above "export const name = always(...)". Its ID is FILE::name.
+.factory/bombadil.txt (4.3, only the user edits it; "key: value" lines):
+  url: http://localhost:5173/        the app (required)
+  serve: npm run dev -- --port 5173  start the app when the URL does not answer (optional)
+  wait: 60                           seconds to wait for the URL (default 60)
+  spec: bombadil/app.ts              the specs of --ui (default: every tracked spec file)
+  time: 20s                          fast time limit (default 20s); deep-time: 2m (default 2m)
+  args: --no-sandbox                 extra bombadil options (optional)
+  browser: session                   (4.3) test in the Chrome that the user started and authenticated
+                                     (for example with a PKI client certificate). Default: own
+                                     (bombadil starts its own headless Chrome)
+  debugger: http://127.0.0.1:9222    the debugging port of that Chrome (only 127.0.0.1 or localhost)
+  match: https://dev.example/app/*   the URL of the authenticated tab (default: the url, then "*")
+  profile: ~/.factory-chrome         the separate Chrome profile folder of the printed command
+A change file (business-rules/changes/BRC-n.md, drafted as .factory/brc/BRC-n.md):
+  # BRC-4
+  rule: BR-12
+  reason: ...
+  allows: contracts openapi billing.yaml field total
+  --- new block ---
+  ## BR-12
+  rule: ...
+Patterns: "*" matches any text, also "/" (the OpenCode rule); "**" is the same as "*".
+Exit: 0 OK or WARN, 1 FAIL, 2 usage (--ui: also 2 CONFIG, a wrong .factory/bombadil.txt: a missing
+url, an unknown key, a bad URL or value, a match: that misses the open tab of the app host; each line has a
+suggestion, and nothing runs; 3 MISSING and 4 ASK USER).
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-rules: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import difflib
+import fnmatch
+import hashlib
+import os
+import re
+import subprocess
+import sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+RULES = os.path.join("business-rules", "RULES.md")
+MAX_WORDS = 1500
+TEMPLATE = """# Business rules
+# One block for each rule. Keep IDs stable. A retired rule keeps its ID (status: retired).
+# Only the user changes this file (plan and build agents with the business-rules skill).
+
+## BR-1
+rule: MUST ...
+paths: src/<module>/*
+tests: tests/<module>/test_x.py::test_rule_1
+tools: none
+status: inferred
+owner: %s
+"""
+
+
+def git(args):
+    p = factory_git.run_git(args, stderr=subprocess.DEVNULL)
+    return p.returncode, p.stdout
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def parse(text):
+    """Return (rules, errors). rules: list of dicts with id, fields, start line."""
+    rules, errors, cur = [], [], None
+    for n, line in enumerate((text or "").splitlines(), 1):
+        m = factory_constants.BR_HEADING_RE.match( line)
+        if m:
+            cur = {"id": m.group(1), "line": n, "text": [line]}
+            rules.append(cur)
+            continue
+        if line.startswith("## "):
+            errors.append("line %d: a rule heading must be '## BR-<number>'" % n)
+            cur = None
+            continue
+        if cur is None:
+            continue
+        cur["text"].append(line)
+        m = factory_constants.BR_FIELD_RE.match( line)
+        if m:
+            cur[m.group(1)] = m.group(2).strip()
+        elif line.strip() and not line.startswith("#"):
+            errors.append("line %d: not 'key: value' in %s" % (n, cur["id"]))
+    for r in rules:
+        if not r.get("rule"):
+            errors.append("%s (line %d): no 'rule:' line" % (r["id"], r["line"]))
+        if r.get("status", "approved") not in ("inferred", "approved", "retired"):
+            errors.append("%s: status must be inferred, approved or retired" % r["id"])
+    return rules, errors
+
+
+def split_list(v):
+    return [x.strip() for x in re.split(r"[,\s]+", v or "") if x.strip() and x.strip() != "none"]
+
+
+def split_props(v):
+    """Version 4.1: "properties:" is split on commas only, so a JavaScript test name may have spaces."""
+    return [x.strip() for x in (v or "").split(",") if x.strip() and x.strip() != "none"]
+
+
+def match(pattern, path):
+    pat = pattern.replace("**", "*")
+    return fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, pat.rstrip("/") + "/*")
+
+
+# ---- version 4.3: pin tests are not rule tests ----
+# A pin test (a characterization test: the "Pin" of a refactor task) records what the code does
+# now, also a bug. It is never proof of a rule. A pin test has the tag "# pin test" or "// pin test"
+# on a line above the test function, or its file is in a pin/ folder or named test_pin_*,
+# *_pin_test.*, *.pin.test.* or *PinTest.*.
+PIN_PATH_RE = re.compile(r"(?:^|/)pins?/|(?:^|/)test_pin_|[._-]pin[._-](?:test|spec)\b|_pin_test\.|PinTest\.(?:java|kt)$")
+PIN_TAG_RE = re.compile(r"(?:#|//)\s*pin test\b", re.I)
+
+
+def is_pin(test_id):
+    """True when FILE or FILE::NAME is a pin test."""
+    f, _, name = test_id.partition("::")
+    if PIN_PATH_RE.search(f):
+        return True
+    body = read(f) or ""
+    if not name:
+        return bool(PIN_TAG_RE.search(body)) and not re.search(r"(?:#|//)\s*BR-\d+", body)
+    lines = body.splitlines()
+    leaf = name.split("::")[-1].split(".")[-1].split("[")[0]
+    for i, line in enumerate(lines):
+        if re.search(r"\b%s\b" % re.escape(leaf), line) and re.search(r"\b(?:def|fn|void|test|it|function|const|func)\b", line):
+            for prev in lines[max(0, i - 4):i]:
+                if PIN_TAG_RE.search(prev):
+                    return True
+    return False
+
+
+# ---- version 4.3: the evidence of a rule (the "source:" line) ----
+# source: report B-2 B-5       the confirmed walkthrough (the behaviors)
+# source: user 2026-12-12 "..."  a statement of the user (date and their words)
+# source: spec docs/x.md | ticket ABC-123   a spec file of the repo, or a ticket ID
+# source: defect DEF-1         a fixed defect of the walkthrough (a test tagged DEF-1 exists)
+# source: code-only            only the code: low trust, approved one at a time with approved-note:
+SOURCE_RE = re.compile(r"^(report(?:\s+B-\d+)+|(?:user|b[r]ian)\s+\d{4}-\d\d-\d\d\s+\S.*|spec\s+\S+|ticket\s+[A-Za-z][\w-]*-?\d+|defect\s+DEF-\d+|code-only)\s*$")
+
+
+def source_kind(r):
+    v = (r.get("source") or "").strip()
+    m = SOURCE_RE.match(v)
+    if not m:
+        return None
+    k = v.split()[0]
+    # A rule of an older version can name the first owner as the source; it is the same kind as "user".
+    return "user" if k == "b" + "rian" else k
+
+
+SRC_HELP = " (report B-n, user DATE \"words\", spec PATH, ticket ID, defect DEF-n or code-only)"
+
+
+def legacy_inferred(base):
+    """The IDs of inferred rules with no source: line on the base (--base, .factory/BASE, factory.main),
+    or, with no base, in the HEAD commit. These are older than 4.3: a WARN. A new inferred rule
+    with no source: line is a FAIL. Approval needs the source: line in every case (approval_gate)."""
+    ref = base or (read(os.path.join(".factory", "BASE")) or "").strip() or \
+        git(["config", "--local", "--get", "factory.main"])[1].strip()
+    at = "HEAD"
+    if ref:
+        rc, mb = ((0, sha + "\n") if (sha := factory_git.merge_base(ref, "HEAD")) else (1, ""))
+        if rc != 0 or not mb.strip():
+            return set()
+        at = mb.strip()
+    rc, old = git(["show", "%s:%s" % (at, RULES)])
+    if rc != 0:
+        return set()
+    return set(r["id"] for r in parse(old)[0] if r.get("status") == "inferred" and not (r.get("source") or "").strip())
+
+
+def source_problem(r, tracked):
+    """A FAIL text for a bad "source:" line, or None."""
+    v = (r.get("source") or "").strip()
+    if not v:
+        return "%s has no source: line" % r["id"] + SRC_HELP
+    k = source_kind(r)
+    if not k:
+        return "%s: source: '%s' is not report B-n, user DATE \"words\", spec PATH, ticket ID, defect DEF-n or code-only" % (r["id"], v)
+    if k == "spec" and v.split()[1] not in tracked:
+        return "%s: source: the spec %s is not a tracked file" % (r["id"], v.split()[1])
+    if k == "defect":
+        d = v.split()[1]
+        if not any(re.search(r"(?:#|//)\s*%s\b" % d, read(f) or "") for f in tracked
+                   if factory_constants.TEST_PATH_RE.search( f)):
+            return "%s: source: defect %s needs the fix test (a test tagged \"# %s\"); the fix request writes it" % (r["id"], d, d)
+    return None
+
+
+# ---- version 4.3: the lane triage (small or full) ----
+# Version 4.3 (task size, Dec 12, 2026): one task is one complete behavior with its own test
+# command, 150 to 250 changed lines including tests (a task over 250 is allowed only up to 300; a
+# warning), at most 300 lines and 5 files, and one kind of change only. The small lane is ONE task
+# within this limit.
+TASK_LINES_TARGET = 250
+TASK_LINES_MAX = 300
+TASK_FILES_MAX = 5
+SPLIT_ON_FAILURE_LINES = 250
+LANE_MAX_FILES = TASK_FILES_MAX
+# The build files: a change to one of them is never small (the dependencies, the build or the CI).
+LANE_BUILD = ("*package.json", "*package-lock.json", "*pnpm-lock.yaml", "*pnpm-workspace.yaml", "*yarn.lock",
+              "*pom.xml", "*build.gradle", "*build.gradle.kts", "*settings.gradle", "*settings.gradle.kts",
+              "*gradle.properties", "*gradle/wrapper/*", "*libs.versions.toml", "*Cargo.toml", "*Cargo.lock",
+              "*pyproject.toml", "*uv.lock", "*poetry.lock", "*requirements*.txt", "*setup.py", "*setup.cfg",
+              "*go.mod", "*go.sum", "*Makefile", "*Dockerfile*", "*docker-compose*", "*.csproj", "*tsconfig*.json",
+              "*vite.config.*", "*webpack.config.*", "*.github/workflows/*", "*.gitlab-ci.yml", "*Jenkinsfile")
+# Used only when the kit file templates/review-paths.txt is missing (a run from the source folder).
+LANE_RISK_FALLBACK = ("business-rules/*", "*openapi*", "*swagger*", "*.proto", "*.graphql", "*.avsc",
+                      "*migrations/*", "*.sql", "*config*", "*settings*", "*auth*", "*security*", "*permission*")
+
+
+def lane_risk_patterns():
+    kit = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "templates", "review-paths.txt")
+    pats = []
+    text = read(kit)
+    for t in ([text] if text is not None else []) + [read(os.path.join(".factory", "review-paths.txt")) or ""]:
+        for line in t.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                pats.append(line)
+    if text is None:
+        pats = list(LANE_RISK_FALLBACK) + pats
+    return pats
+
+
+def cmd_lane(argv):
+    full = "--full" in argv
+    lines = None
+    if "--lines" in argv:
+        k = argv.index("--lines")
+        try:
+            lines = int(argv[k + 1])
+        except (IndexError, ValueError):
+            sys.stderr.write("factory-rules: --lines needs a number (the changed lines that the planner expects)\n")
+            return 2
+        argv = argv[:k] + argv[k + 2:]
+    paths = [os.path.normpath(p) for p in argv if p != "--full"]
+    reasons = []
+    if lines is not None and lines > TASK_LINES_MAX:
+        reasons.append("about %d changed lines (the limit of one task is %d lines)" % (lines, TASK_LINES_MAX))
+    if full:
+        reasons.append("The user wrote \"full\" in the request")
+    if not paths:
+        reasons.append("no path (the planner named no file)")
+    bad = [p for p in paths if os.path.isabs(p) or p.startswith("..")]
+    if bad:
+        reasons.append("a path outside the repo: %s" % bad[0])
+    if len(paths) > LANE_MAX_FILES:
+        reasons.append("%d paths (the limit of one small task is %d)" % (len(paths), LANE_MAX_FILES))
+    text, rules, errors = load()
+    if errors:
+        reasons.append("the registry has errors (factory-rules --check)")
+    for r in matching(rules, paths):
+        reasons.append("business rule %s (paths: %s)" % (r["id"], r.get("paths", "")))
+    risk = lane_risk_patterns()
+    for p in paths:
+        hit = next((x for x in risk if match(x, p)), None)
+        if hit:
+            reasons.append("high-risk path %s (matches %s)" % (p, hit))
+            continue
+        hit = next((x for x in LANE_BUILD if match(x, p)), None)
+        if hit:
+            reasons.append("build file %s (matches %s)" % (p, hit))
+    loadl = None
+    if os.path.exists(os.path.join(".factory", "load.txt")) and paths:
+        # Version 4.3: the load script and the files of the check: lines are high-risk (a change
+        # there can hide a load failure). A hot path stays in its lane, but the full gate of the
+        # task runs factory-load (the small lane does not skip load).
+        lt = read(os.path.join(".factory", "load.txt")) or ""
+        lfiles = set()
+        for line in lt.splitlines():
+            m = re.match(r"^\s*(script|check|reset)\s*:\s*(.*)$", line)
+            if m:
+                for w in re.split(r"[\s:]+", m.group(2)):
+                    if os.path.isfile(w):
+                        lfiles.add(os.path.normpath(w))
+        for pth in paths:
+            if pth in lfiles:
+                reasons.append("load test file %s (named in .factory/load.txt)" % pth)
+        try:
+            lp = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-load"),
+                                 "--needed"] + paths, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+            first = (lp.stdout.strip().splitlines() or [""])[0]
+            if lp.returncode == 0:
+                loadl = "LOAD %s: the full gate of the task runs factory-load (in each lane)" % first[len("load: "):]
+            elif lp.returncode == 2:
+                loadl = "LOAD ASK USER .factory/load.txt has errors (factory-load --check-config)"
+        except (OSError, subprocess.SubprocessError):
+            loadl = "LOAD factory-load did not run (check the kit)"
+    if reasons:
+        for x in reasons:
+            print("FULL " + x)
+        if loadl:
+            print(loadl)
+        print("lane: full (%d %s)" % (len(reasons), "reason" if len(reasons) == 1 else "reasons"))
+    else:
+        if loadl:
+            print(loadl)
+        print("lane: small (%d %s, no business rule, no high-risk path; the planner must still fit it in one task: one behavior with its own test command, 150 to 250 changed lines, 300 at most, 5 files at most)"
+              % (len(paths), "path" if len(paths) == 1 else "paths"))
+    return 0
+
+
+def active(rules):
+    return [r for r in rules if r.get("status", "approved") != "retired"]
+
+
+def matching(rules, paths):
+    out = []
+    for r in active(rules):
+        pats = split_list(r.get("paths"))
+        if any(match(p, x) for p in pats for x in paths):
+            out.append(r)
+    return out
+
+
+def load():
+    # FACTORY_RULES_FILE: read another copy (factory-review reads the file of the commit under review).
+    text = read(os.environ.get("FACTORY_RULES_FILE") or RULES)
+    rules, errors = parse(text)
+    return text, rules, errors
+
+
+def home_dirs():
+    out = [os.path.join(".factory", "approved")]
+    h = (read(os.path.join(".factory", "HOME")) or "").strip()
+    if h:
+        out.append(os.path.join(h, ".factory", "approved"))
+    return out
+
+
+def approved_brc(name):
+    """(text, sha) of an approved change, from the home or this worktree, or (None, None)."""
+    for d in home_dirs():
+        t = read(os.path.join(d, name + ".md"))
+        if t is not None:
+            return t, ((read(os.path.join(d, name + ".sha256")) or "").strip() or None)
+    return None, None
+
+
+def render(brc_text, rules_text):
+    """RULES.md with the block of the change put in place of its rule (or added)."""
+    if "--- new block ---" not in brc_text:
+        raise ValueError("the change has no '--- new block ---' line")
+    block = brc_text.split("--- new block ---", 1)[1].strip("\n") + "\n"
+    m = factory_constants.BR_HEADING_RE.match( block.splitlines()[0] if block.strip() else "")
+    if not m:
+        raise ValueError("the new block must start with '## BR-<number>'")
+    rid = m.group(1)
+    want = re.search(r"(?m)^rule:\s*(BR-\d+)\s*$", brc_text)
+    if not want or want.group(1) != rid:
+        raise ValueError("the 'rule:' line of the change must name %s" % rid)
+    lines = (rules_text or "").splitlines(True)
+    out, i, done = [], 0, False
+    while i < len(lines):
+        if re.match(r"^##\s+%s\s*$" % re.escape(rid), lines[i]):
+            j = i + 1
+            while j < len(lines) and not lines[j].startswith("## "):
+                j += 1
+            out.append(block if j >= len(lines) else block + "\n")
+            i, done = j, True
+            continue
+        out.append(lines[i])
+        i += 1
+    text = "".join(out)
+    if not done:
+        text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + block
+    return text
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def cmd_for(paths, tests_only=False):
+    text, rules, errors = load()
+    if text is None:
+        if not tests_only:
+            print("rules: none (no %s)" % RULES)
+        return 0
+    found = matching(rules, paths)
+    if tests_only:
+        for r in found:
+            for t in split_list(r.get("tests")):
+                print(t)
+        return 0
+    if not found:
+        print("rules: no rule matches these paths")
+        return 0
+    lines = ["%s: %s (tests: %s)" % (r["id"], r.get("rule", ""), r.get("tests") or "none") for r in found]
+    words = sum(len(l.split()) for l in lines)
+    if words > MAX_WORDS:
+        print("FAIL rules: %d rules match (%d words, more than %d). Give fewer paths." % (len(found), words, MAX_WORDS))
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+def test_exists(t):
+    f, _, name = t.partition("::")
+    body = read(f)
+    if body is None:
+        return False
+    return not name or name.split("::")[-1].split("[")[0] in body
+
+
+def java_reads_seed(path):
+    """True when a Java file in the folder of a property file reads the system property "factory.prop.seed" (jetCheck helper)."""
+    d = os.path.dirname(path) or "."
+    try:
+        names = [os.path.join(d, x) for x in os.listdir(d) if x.endswith(".java")]
+    except OSError:
+        return True
+    return any('"factory.prop.seed"' in (read(x) or "") for x in names)
+
+
+def cmd_check(base, approval_only=False):
+    text, rules, errors = load()
+    fails, warns = ([] if approval_only else list(errors)), []
+    ids = [r["id"] for r in rules]
+    for d in sorted(set(i for i in ids if ids.count(i) > 1)) if not approval_only else []:
+        fails.append("%s is in the registry two times" % d)
+    rcf, tracked_s = git(["ls-files"])
+    tracked = set(tracked_s.splitlines()) if rcf == 0 else set()
+    legacy = legacy_inferred(base)
+    for r in active(rules) if not approval_only else []:
+        # Version 4.3: the evidence of the rule; pin tests are not proof.
+        sp = source_problem(r, tracked)
+        if sp and r.get("status") == "inferred" and not (sp.endswith("has no source: line" + SRC_HELP) and r["id"] in legacy):
+            fails.append(sp)
+        elif sp and r.get("status") == "inferred":
+            warns.append(sp + " (inferred before 4.3: add it; approval needs it)")
+        elif sp:
+            warns.append(sp + " (approved before 4.3: add it)")
+        for t in split_list(r.get("tests")) + split_props(r.get("properties")):
+            if test_exists(t) and is_pin(t):
+                fails.append("%s: %s is a pin test (it records what the code does now): it is not proof of a rule" % (r["id"], t))
+        ts = split_list(r.get("tests"))
+        if not ts:
+            warns.append("%s has no test (tests: none)" % r["id"])
+        for t in ts:
+            if not test_exists(t):
+                fails.append("%s: test %s does not exist" % (r["id"], t))
+        # Version 4.1: "properties:" (optional) names property tests in the same FILE::NAME form.
+        for t in split_props(r.get("properties")):
+            if not test_exists(t):
+                fails.append("%s: property %s does not exist" % (r["id"], t))
+            elif t.split("::")[0].endswith(".java") and not java_reads_seed(t.split("::")[0]):
+                warns.append("%s: no Java file next to %s reads factory.prop.seed (the RuleProps helper), so the seed is not fixed" % (r["id"], t.split("::")[0]))
+            elif re.search(r"\.(m|c)?[jt]sx?$", t.split("::")[0]) and "FACTORY_PROP_SEED" not in (read(t.split("::")[0]) or ""):
+                warns.append("%s: %s does not read FACTORY_PROP_SEED (fc.configureGlobal), so the seed is not fixed" % (r["id"], t.split("::")[0]))
+    rc, files = git(["ls-files"]) if not approval_only else (1, "")
+    known = set(ids)
+    for f in files.splitlines() if rc == 0 else []:
+        if f.startswith("business-rules/") or not factory_constants.TEST_PATH_RE.search( f):
+            continue
+        for tag in set(re.findall(r"(?:#|//)\s*(BR-\d+)\b", read(f) or "")):
+            if tag not in known:
+                fails.append("%s names %s, which is not in the registry" % (f, tag))
+            elif PIN_PATH_RE.search(f):
+                fails.append("%s is a pin test file: its tag %s does not make it proof of the rule" % (f, tag))
+    # Changes under business-rules/ on a request branch need an approved change (BRC).
+    _, br = git(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    br = br.strip()
+    ref = base or (read(os.path.join(".factory", "BASE")) or "").strip()
+    if ref:
+        rc, mb = ((0, sha + "\n") if (sha := factory_git.merge_base(ref, "HEAD")) else (1, ""))
+        mb = mb.strip()
+        rc2, ch = git(["diff", "--name-only", mb, "--", "business-rules/"]) if rc == 0 and mb else (1, "")
+        ch = [x for x in ch.splitlines() if x]
+        if ch:
+            if br.startswith("factory/"):
+                for f in ch:
+                    if f == RULES:
+                        cur = sha(text or "")
+                        ok = False
+                        for d in home_dirs():
+                            if not os.path.isdir(d):
+                                continue
+                            for n in os.listdir(d):
+                                if n.startswith("BRC-") and n.endswith(".sha256") and (read(os.path.join(d, n)) or "").strip() == cur:
+                                    ok = True
+                        if not ok:
+                            fails.append("%s changed on %s without an approved business rule change (factory-approve --brc)" % (f, br))
+                    else:
+                        m = re.match(r"^business-rules/changes/(BRC-\d+)\.md$", f)
+                        t, _ = approved_brc(m.group(1)) if m else (None, None)
+                        if t is None or t != (read(f) or ""):
+                            fails.append("%s changed on %s without an approved business rule change" % (f, br))
+            else:
+                warns.append("business-rules/ changed on %s (the user reviews): %s" % (br or "this branch", " ".join(ch)))
+    # Version 4.3: an inferred rule becomes approved only after a passed walkthrough validation.
+    fails += approval_gate(ref, rules)
+    gated = set(re.findall(r"^(BR-\d+)", "\n".join(fails), re.M))
+    warns += [w for w in recheck_warns(rules) if w.split()[0] not in gated] if not approval_only else []
+    for w in warns:
+        print("WARN rules: " + w)
+    for f in fails:
+        print("FAIL rules: " + f)
+    if text is None and not fails:
+        print("rules: OK (no %s)" % RULES)
+    elif not fails:
+        print("rules: OK (%d rules, %d warnings)" % (len(rules), len(warns)))
+    return 1 if fails else 0
+
+
+
+# ---- version 4.3: the walkthrough gate (factory-walkthrough) ----
+def walkthrough_json(name):
+    for d in home_dirs():
+        t = read(os.path.join(d, name))
+        if t:
+            try:
+                return json.loads(t)
+            except ValueError:
+                return None
+    return None
+
+
+WT_NOT_APP = ("business-rules/", ".factory/", "docs/", "README", "CHANGELOG", ".gitignore", "LICENSE")
+
+
+def recheck(p, refs):
+    """{B-n: [changed code files]} for the behaviors refs whose code changed after the confirmed report
+    (its commit, or the commit that the user accepted). Version 4.3, feature "recheck after code change"."""
+    base = (p.get("accepted") or p.get("commit") or "").strip()
+    for d in home_dirs():
+        acc = (read(os.path.join(d, "walkthrough-accepted.txt")) or "").split()
+        if len(acc) == 2 and acc[1] == p.get("report"):
+            base = acc[0]      # the user accepted the confirmed report for this later commit
+            break
+    if not base:
+        return {}
+    rc, out = git(["diff", "--name-only", base, "HEAD"])
+    rc2, wt = git(["diff", "--name-only", "HEAD"])
+    ch = set(x for x in (out.splitlines() if rc == 0 else []) + (wt.splitlines() if rc2 == 0 else [])
+             if x and not x.startswith(WT_NOT_APP))
+    res = {}
+    for b in refs:
+        hit = sorted(ch & set((p.get("code") or {}).get(b, [])))
+        if hit:
+            res[b] = hit
+    return res
+
+
+def approval_gate(ref, rules):
+    """Version 4.3: FAIL texts for each rule that becomes approved on this branch (it was inferred on the
+    base, or it is new without an approved change BRC-n). The base: --base, .factory/BASE, else factory.main.
+    It needs: a valid source: line; a passed walkthrough validation for the same rule sentence (Consistent;
+    or No support with source code-only, user, spec or ticket; a defect only for its own fixed DEF-n); no
+    deferred question on its behaviors; no code change behind them since the confirmed report; the
+    second-model review (agree, or a dispute with the user's dispute-answer: line); code-only: approved-note:
+    and only one code-only rule in one change."""
+    ref = ref or git(["config", "--local", "--get", "factory.main"])[1].strip()
+    if not ref:
+        return []
+    rc, mb = ((0, sha + "\n") if (sha := factory_git.merge_base(ref, "HEAD")) else (1, ""))
+    if rc != 0 or not mb.strip():
+        return []
+    rc, old = git(["show", "%s:%s" % (mb.strip(), RULES)])
+    oldst = dict((r["id"], r.get("status", "approved")) for r in parse(old if rc == 0 else "")[0])
+    brcs = set()
+    for d in home_dirs():
+        for n in (os.listdir(d) if os.path.isdir(d) else []):
+            if re.match(r"^BRC-\d+\.md$", n):
+                m = re.search(r"(?m)^rule:\s*(BR-\d+)\s*$", read(os.path.join(d, n)) or "")
+                if m:
+                    brcs.add(m.group(1))
+    rcf, tracked_s = git(["ls-files"])
+    tracked = set(tracked_s.splitlines()) if rcf == 0 else set()
+    p = walkthrough_json("walkthrough-validation.json") or {}
+    ch = walkthrough_json("walkthrough-challenge.json") or {}
+    how = ("run the walkthrough first: /factory-walkthrough, the user confirms it, then /factory-walkthrough validate "
+           "(the business-rules skill)")
+    out, code_only = [], []
+    for r in rules:
+        if r.get("status", "approved") != "approved":
+            continue
+        was = oldst.get(r["id"])
+        if was == "approved":
+            continue
+        sp = source_problem(r, tracked)
+        if sp:
+            out.append(sp)
+        if was is None and r["id"] in brcs:
+            continue     # a new rule of an approved business rule change: the user approved that text
+        kind = source_kind(r)
+        e = (p.get("rules") or {}).get(r["id"])
+        if not e:
+            out.append("%s becomes approved without a passed walkthrough validation: %s" % (r["id"], how))
+            continue
+        cat = e.get("category")
+        own_def = kind == "defect" and cat == "defect" and (r.get("source") or "").split()[-1] in (e.get("defects") or [])
+        if cat == "defect" and not own_def:
+            out.append("%s cannot be approved: the walkthrough validation puts it in 'defect' (possible defect, not a rule)" % r["id"])
+        elif cat == "contradicts":
+            out.append("%s cannot be approved: the walkthrough validation puts it in 'contradicts'" % r["id"])
+        elif cat == "unsupported" and kind not in ("code-only", "user", "spec", "ticket", "defect"):
+            out.append("%s cannot be approved: the walkthrough validation puts it in 'unsupported' and its source is %s"
+                       % (r["id"], kind or "missing"))
+        if e.get("rule") != sha(r.get("rule", ""))[:16]:
+            out.append("%s: the rule sentence changed after the walkthrough validation: %s" % (r["id"], how))
+        for b in e.get("refs") or []:
+            q = (p.get("open") or {}).get(b)
+            if q:
+                out.append("%s is suspect: %s about %s is not answered (deferred). The user answers it, then confirm the report again"
+                           % (r["id"], q, b))
+        for b, files in sorted(recheck(p, e.get("refs") or []).items()):
+            out.append("%s needs a recheck: the code of %s changed after the confirmed report (%s). Make a new report "
+                       "(/factory-walkthrough), or the user accepts the report for HEAD" % (r["id"], b, " ".join(files)))
+        c = (ch.get("rules") or {}).get(r["id"])
+        if not c or c.get("rule") != sha(r.get("rule", ""))[:16]:
+            out.append("%s has no second-model review for this rule sentence (/factory-walkthrough challenge)" % r["id"])
+        elif c.get("verdict") == "dispute" and not r.get("dispute-answer"):
+            out.append("%s is disputed by the second model (%s). The user answers it: a dispute-answer: line in the rule"
+                       % (r["id"], c.get("reason", "")[:200]))
+        if kind == "code-only":
+            code_only.append(r["id"])
+            if not r.get("approved-note"):
+                out.append("%s: source code-only is low trust: the user approves it alone, with their reason on an approved-note: line" % r["id"])
+    if len(code_only) > 1:
+        out.append("code-only rules are approved one at a time, never in bulk: %s in one change" % " ".join(code_only))
+    return out
+
+
+def recheck_warns(rules):
+    """WARN texts: approved rules whose confirmed behaviors changed in the code (needs-recheck)."""
+    p = walkthrough_json("walkthrough-validation.json") or {}
+    out = []
+    for r in rules:
+        e = (p.get("rules") or {}).get(r["id"])
+        if not e or r.get("status", "approved") == "retired":
+            continue
+        for b, files in sorted(recheck(p, e.get("refs") or []).items()):
+            out.append("%s needs-recheck: the code of %s changed after the confirmed report (%s)" % (r["id"], b, " ".join(files)))
+    return out
+
+def cmd_verify_break(br, brc, check):
+    text, _ = approved_brc(brc)
+    if text is None:
+        rc, out = git(["show", "%s:business-rules/changes/%s.md" % ((read(os.path.join(".factory", "BASE")) or "HEAD").strip() or "HEAD", brc)])
+        text = out if rc == 0 else None
+    if text is None:
+        print("break: %s is not approved and not on the base branch" % brc)
+        return 1
+    m = re.search(r"(?m)^rule:\s*(BR-\d+)\s*$", text)
+    if not m or m.group(1) != br:
+        print("break: %s does not name %s" % (brc, br))
+        return 1
+    allows = " ".join(re.findall(r"(?m)^allows:\s*(.*)$", text))
+    if check:
+        words = check.replace("contracts", "").split()
+        if not allows or (words and not all(w in allows for w in words)):
+            print("break: the allows line of %s does not cover %s" % (brc, check))
+            return 1
+    print("break: %s approved for %s" % (brc, br))
+    return 0
+
+# ---------------------------------------------------------------------------------------------
+# Version 4.1: rule properties. A property is a property-based test (Hypothesis, fast-check,
+# jetCheck with JUnit 5, proptest, and since 4.6 pgregory.net/rapid for Go) that states one rule as a fact for many random
+# inputs. The runner is local: no model, no network of its own, no install, no source write.
+# ---------------------------------------------------------------------------------------------
+import json
+import shutil
+import signal
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+FAST_CASES = 100
+DEEP_CASES = 1000
+DEFAULT_SEED = 4141
+PROP_TIMEOUT = int(os.environ.get("FACTORY_PROP_TIMEOUT", "900"))
+# Version 4.3: a Bombadil spec (a web UI property file) is in a "bombadil" folder or ends in
+# ".bombadil.ts" (or .js). It is not named *.spec.ts or *.test.ts, so vitest and jest skip it.
+UI_RE = r"(?:^|/)bombadil/[^/]+\.(?:m|c)?[jt]sx?$|\.bombadil\.(?:m|c)?[jt]sx?$"
+LANG_EXT = [(UI_RE, "bombadil"), (r"\.py$", "python"), (r"\.(m|c)?jsx?$", "javascript"), (r"\.(m|c)?tsx?$", "typescript"),
+            (r"\.(java|kt)$", "java"), (r"\.rs$", "rust"),
+            (r"_test\.go$", "go")]   # 4.6: Go test files (*_test.go) with pgregory.net/rapid
+ROOT_FILES = {"python": ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini"),
+              "javascript": ("package.json",), "typescript": ("package.json",),
+              "java": ("pom.xml", "build.gradle", "build.gradle.kts"), "rust": ("Cargo.toml",),
+              "bombadil": ("package.json",), "go": ("go.mod",)}
+TAG_RE = re.compile(r"(?:#|//)\s*(BR-\d+)\s+property\b")
+NAME_RE = {"python": re.compile(r"^\s*(?:async\s+)?def\s+(\w+)\s*\("),
+           "javascript": re.compile(r"""\b(?:test|it)(?:\.prop\(.*?\))?\(\s*(['"`])(.+?)\1"""),
+           "java": re.compile(r"\bvoid\s+(\w+)\s*\("),
+           "rust": re.compile(r"\bfn\s+(\w+)\s*\("),
+           "bombadil": re.compile(r"^\s*export\s+const\s+(\w+)\b"),
+           "go": re.compile(r"^\s*func\s+(Test\w*)\s*\(")}   # 4.6: func TestXxx(t *testing.T) or (t *rapid.T)
+NAME_RE["typescript"] = NAME_RE["javascript"]
+
+
+def lang_of(path):
+    for pat, lang in LANG_EXT:
+        if re.search(pat, path.split("::")[0]):
+            return lang
+    return None
+
+
+def project_root(path, lang):
+    """The nearest folder (up from the file) with the build file of the language; '.' is the top."""
+    d = os.path.dirname(path)
+    while True:
+        if any(os.path.exists(os.path.join(d or ".", f)) for f in ROOT_FILES[lang]):
+            return d or "."
+        if not d:
+            return "."
+        d = os.path.dirname(d)
+
+
+def tagged_properties():
+    """{BR-n: [file::name]} from '# BR-n property' or '// BR-n property' tags in tracked test files."""
+    rc, files = git(["ls-files"])
+    out = {}
+    for f in files.splitlines() if rc == 0 else []:
+        lang = lang_of(f)
+        go_only = False
+        if not lang and f.endswith("_test.go"):
+            lang, go_only = "go", True   # version 4.6: only the property status reads Go tags
+        if not lang or f.startswith("business-rules/"):
+            continue
+        body = read(f)
+        if not body or "property" not in body:
+            continue
+        if go_only:
+            lines = body.splitlines()
+            for i, line in enumerate(lines):
+                m = TAG_RE.search(line)
+                if m:
+                    for nxt in lines[i:i + 12]:
+                        n = re.match(r"^\s*func\s+(Test\w+)\s*\(", nxt)
+                        if n:
+                            out.setdefault(m.group(1), []).append("%s::%s" % (f, n.group(1)))
+                            break
+            continue
+        lines = body.splitlines()
+        for i, line in enumerate(lines):
+            m = TAG_RE.search(line)
+            if not m:
+                continue
+            for nxt in lines[i:i + 12]:
+                n = NAME_RE[lang].search(nxt)
+                if n:
+                    out.setdefault(m.group(1), []).append("%s::%s" % (f, n.group(n.lastindex)))
+                    break
+    return out
+
+
+def rule_properties(r, tagged):
+    """The property IDs of a rule: the registry list first, then the tagged ones (no duplicates)."""
+    ids = split_props(r.get("properties"))
+    for t in tagged.get(r["id"], []):
+        if t not in ids:
+            ids.append(t)
+    return ids
+
+
+def go_rapid_in_gomod(text):
+    """Version 4.6: the pgregory.net/rapid version in a go.mod text, or None.
+    Only a top-level "require pgregory.net/rapid vX" line, or a line inside a "require ( ... )"
+    block, counts. Lines inside exclude, replace or retract blocks do not count. Comment lines
+    and trailing comments (for example "// indirect") are ignored."""
+    block = None
+    for raw in (text or "").splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if block is not None:
+            if line == ")":
+                block = None
+                continue
+            if block == "require":
+                m = factory_constants.GO_RAPID_LINE_RE.match( line)
+                if m:
+                    return m.group(1)
+            continue
+        m = factory_constants.GO_MOD_BLOCK_RE.match( line)
+        if m:
+            block = m.group(1)
+            continue
+        m = factory_constants.GO_RAPID_INLINE_RE.match( line)
+        if m:
+            return m.group(1)
+    return None
+
+
+# ---- the property library of each language: detect, version, the install command (printed only) ----
+def python_cmd(root):
+    for v in (".venv/bin/python", "venv/bin/python"):
+        if os.path.exists(os.path.join(root, v)):
+            return [os.path.join(os.path.abspath(root), v)]
+    if os.path.exists(os.path.join(root, "uv.lock")) and shutil.which("uv"):
+        return ["uv", "run", "--no-sync", "python"]   # --no-sync: never install or update the venv
+    if os.path.exists(os.path.join(root, "poetry.lock")) and shutil.which("poetry"):
+        return ["poetry", "run", "python"]
+    return [sys.executable or "python3"]
+
+
+def node_pm(root):
+    if os.path.exists(os.path.join(root, "pnpm-lock.yaml")):
+        return "pnpm add -D"
+    if os.path.exists(os.path.join(root, "yarn.lock")):
+        return "yarn add -D"
+    return "npm install --save-dev"
+
+
+def library(lang, root):
+    """(name, version or None when missing, the install command to print, runner tool)."""
+    if lang == "python":
+        if os.path.exists(os.path.join(root, "uv.lock")):
+            inst = "uv add --dev hypothesis pytest"
+        elif os.path.exists(os.path.join(root, "poetry.lock")):
+            inst = "poetry add --group dev hypothesis pytest"
+        else:
+            inst = "python3 -m pip install hypothesis pytest   (in the venv of the project)"
+        try:
+            p = subprocess.run(python_cmd(root) + ["-c", "import hypothesis, pytest; print(hypothesis.__version__)"],
+                               cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True, timeout=120)
+            ver = p.stdout.strip() if p.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            ver = None
+        return "hypothesis", ver, inst, "pytest"
+    if lang in ("javascript", "typescript"):
+        pkg = read(os.path.join(root, "package.json")) or ""
+        tool = "vitest" if '"vitest"' in pkg else ("jest" if '"jest"' in pkg else "vitest")
+        missing = [x for x in ("fast-check", tool) if not os.path.exists(os.path.join(root, "node_modules", x, "package.json"))]
+        ver = None
+        if not missing:
+            try:
+                ver = json.loads(read(os.path.join(root, "node_modules", "fast-check", "package.json")))["version"]
+            except (ValueError, KeyError, TypeError):
+                ver = "?"
+        need = " ".join(["fast-check", tool] if missing else ["fast-check"])
+        inst = "%s %s" % (node_pm(root), need)
+        if lang == "typescript" and tool == "jest":
+            inst += " ts-jest @types/jest"
+        return "fast-check", ver, inst, tool
+    if lang == "java":
+        maven = os.path.exists(os.path.join(root, "pom.xml"))
+        text = read(os.path.join(root, "pom.xml")) if maven else (read(os.path.join(root, "build.gradle")) or read(os.path.join(root, "build.gradle.kts")) or "")
+        tool = "maven" if maven else "gradle"
+        m = re.search(r"org\.jetbrains[\"':\s>]*(?:</groupId>\s*<artifactId>)?jetCheck(?:</artifactId>\s*<version>|:)([\w.-]+)", text or "")
+        if m:
+            return "jetcheck", m.group(1), "", tool
+        if maven:
+            inst = ("add to pom.xml <dependencies>: <dependency><groupId>org.jetbrains</groupId>"
+                    "<artifactId>jetCheck</artifactId><version>0.3.0</version><scope>test</scope></dependency>")
+        else:
+            inst = "add to build.gradle dependencies: testImplementation 'org.jetbrains:jetCheck:0.3.0'"
+        return "jetcheck", None, inst, tool
+    if lang == "rust":
+        toml = read(os.path.join(root, "Cargo.toml")) or ""
+        dev = toml.split("[dev-dependencies]", 1)[1].split("\n[", 1)[0] if "[dev-dependencies]" in toml else ""
+        ver = None
+        if re.search(r"(?m)^\s*proptest\s*=", dev):
+            lock = read(os.path.join(root, "Cargo.lock")) or ""
+            m = re.search(r'name = "proptest"\nversion = "([^"]+)"', lock)
+            ver = m.group(1) if m else re.search(r'(?m)^\s*proptest\s*=\s*"?\{?[^"\n]*?"?([\d.]+)', dev).group(1)
+        return "proptest", ver, "cargo add --dev proptest", "cargo"
+    if lang == "go":
+        return "rapid", go_rapid_in_gomod(read(os.path.join(root, "go.mod"))), "go get pgregory.net/rapid", "go test"
+    if lang == "bombadil":
+        return bombadil_library(root)
+    return None, None, "", None
+
+
+# ---- version 4.3: Bombadil (Antithesis, MIT), the property tester of a web UI ----
+# Facts from the Bombadil 0.8.1 manual and source: npm package @antithesishq/bombadil (binaries
+# for macOS arm64, Linux x64 and Linux arm64 only); "bombadil browser test ORIGIN SPEC"; exit 0
+# OK, 2 property violations, 1 error or stall; it needs Chrome or Chromium (CHROME, PATH or the
+# macOS Applications folder). The factory only prints the install commands.
+BOMBADIL_PKG = "@antithesishq/bombadil"
+WEB_UI_DEPS = ("react", "react-dom", "vue", "svelte", "@sveltejs/kit", "next", "nuxt", "vite", "@angular/core",
+               "solid-js", "preact", "astro", "lit", "@remix-run/react", "gatsby", "ember-source", "@builder.io/qwik")
+CHROME_NAMES = ("google-chrome-stable", "google-chrome", "chromium-browser", "chromium", "chrome")
+CHROME_MAC = ("Google Chrome.app/Contents/MacOS/Google Chrome", "Chromium.app/Contents/MacOS/Chromium",
+              "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+              "Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta")
+BROWSER_NEED = ("Bombadil also needs Google Chrome or Chromium (on PATH, in /Applications, or set CHROME "
+                "to its path)")
+UI_FAST_TIME = "20s"
+UI_DEEP_TIME = "2m"
+UI_TRACE_DIR = [None]
+UI_NOTES = []
+
+
+def web_ui(root="."):
+    """The first web UI framework in the dependencies of root/package.json, else None."""
+    try:
+        pkg = json.loads(read(os.path.join(root, "package.json")) or "{}")
+    except ValueError:
+        return None
+    deps = {}
+    for k in ("dependencies", "devDependencies", "peerDependencies"):
+        if isinstance(pkg.get(k), dict):
+            deps.update(pkg[k])
+    for d in WEB_UI_DEPS:
+        if d in deps:
+            return d
+    return None
+
+
+def find_chrome():
+    c = os.environ.get("CHROME")
+    if c:
+        return c if os.path.exists(c) else None
+    for n in CHROME_NAMES:
+        p = shutil.which(n)
+        if p:
+            return p
+    if sys.platform == "darwin":
+        for base in ("/Applications", os.path.expanduser("~/Applications")):
+            for a in CHROME_MAC:
+                if os.path.exists(os.path.join(base, a)):
+                    return os.path.join(base, a)
+    return None
+
+
+def bombadil_cmd(root):
+    """The argv prefix of bombadil: the local npm bin first, then PATH. None when missing."""
+    local = os.path.join(os.path.abspath(root), "node_modules", ".bin", "bombadil")
+    if os.path.exists(local):
+        return [local]
+    p = shutil.which("bombadil")
+    return [p] if p else None
+
+
+def bombadil_install(root):
+    inst = "%s %s" % (node_pm(root), BOMBADIL_PKG)
+    if sys.platform == "darwin" and os.uname().machine == "x86_64":
+        inst += " (note: Bombadil 0.8.1 has no binary for an Intel Mac; it runs on Apple silicon and Linux)"
+    return inst
+
+
+def bombadil_library(root, session=False):
+    """('bombadil', version or None, the text to print, the browser path or 'chrome')."""
+    inst = bombadil_install(root)
+    ver = None
+    try:
+        ver = json.loads(read(os.path.join(root, "node_modules", BOMBADIL_PKG, "package.json")))["version"]
+    except (ValueError, KeyError, TypeError):
+        ver = None
+    cmd = bombadil_cmd(root)
+    if not cmd:
+        return "bombadil", None, "%s. %s" % (inst, BROWSER_NEED), "chrome"
+    if not ver:
+        try:
+            p = subprocess.run(cmd + ["--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+            m = re.search(r"(\d+\.\d+\.\d+)", p.stdout)
+            ver = m.group(1) if p.returncode == 0 and m else None
+        except (OSError, subprocess.TimeoutExpired):
+            ver = None
+        if not ver:
+            return "bombadil", None, "%s (the bombadil command does not run on this computer). %s" % (inst, BROWSER_NEED), "chrome"
+    if session:
+        return "bombadil", ver, inst, "Chrome session"
+    chrome = find_chrome()
+    if not chrome:
+        return "bombadil", None, ("a browser: bombadil %s is installed, but no Chrome or Chromium was found. "
+                                  "Install Google Chrome, or set CHROME to the browser path" % ver), "chrome"
+    return "bombadil", ver, inst, os.path.basename(chrome)
+
+
+UI_KEYS = ("url", "serve", "wait", "spec", "time", "deep-time", "args", "browser", "debugger", "match", "profile", "root")
+UI_SESSION_KEYS = ("debugger", "match", "profile")
+UI_EXAMPLE = {
+    "url": "url: http://localhost:5173/", "serve": "serve: npm run dev -- --port 5173", "wait": "wait: 60",
+    "spec": "spec: bombadil/app.ts", "time": "time: 20s", "deep-time": "deep-time: 2m", "args": "args: --no-sandbox",
+    "browser": "browser: session", "debugger": "debugger: http://127.0.0.1:9222", "match": "match: https://dev.example/app/*",
+    "profile": "profile: ~/.factory-chrome", "root": "root: web",
+}
+
+
+def ui_check(text, path):
+    """(conf, errors) for the text of .factory/bombadil.txt. Each error is (problem, suggestion).
+    Version 4.3: a wrong file stops the UI tests; the factory never guesses a value."""
+    conf, errs, seen = {}, [], set()
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = factory_constants.CONFIG_KV_RE.match( line)
+        if not m:
+            errs.append(("line %d is not \"key: value\": %s" % (n, line), "write it as \"%s\"" % UI_EXAMPLE["url"]))
+            continue
+        k, v = m.group(1).lower(), m.group(2).strip()
+        if k not in UI_KEYS:
+            close = difflib.get_close_matches(k, UI_KEYS, 1, 0.6)
+            errs.append(("line %d: unknown key \"%s\"" % (n, k),
+                         ("the closest valid key is \"%s\" (%s)" % (close[0], UI_EXAMPLE[close[0]])) if close
+                         else "the valid keys are: " + ", ".join(UI_KEYS)))
+            continue
+        if k in seen:
+            errs.append(("line %d: \"%s\" is in the file two times" % (n, k), "keep one \"%s\" line" % k))
+            continue
+        seen.add(k)
+        conf[k] = v
+    url = conf.get("url")
+    if not url:
+        errs.append(("no url: line (the app URL is required)", "add the line \"%s\" with the URL of your app" % UI_EXAMPLE["url"]))
+    elif not (factory_constants.HTTP_URL_RE.match( url) or re.match(r"^file:///\S+$", url)):
+        sug = "write a full URL with http:// or https://, for example \"%s\"" % UI_EXAMPLE["url"]
+        if re.match(r"^[A-Za-z0-9.-]+(:\d+)?(/\S*)?$", url):
+            sug = "add the scheme: \"url: http://%s\" (or https://)" % url
+        errs.append(("url \"%s\" is not a valid URL" % url, sug))
+    b = (conf.get("browser") or "own").lower()
+    if b not in ("own", "session"):
+        close = difflib.get_close_matches(b, ("own", "session"), 1, 0.4)
+        errs.append(("browser \"%s\" is not a valid value" % conf.get("browser"),
+                     "write \"browser: own\" (Bombadil starts its own headless Chrome) or \"browser: session\" (the "
+                     "Chrome that you started and authenticated)%s" % ((" (did you mean \"%s\"?)" % close[0]) if close else "")))
+    conf["browser"] = b
+    if b == "own":
+        for k in UI_SESSION_KEYS:
+            if k in conf:
+                errs.append(("\"%s\" is only for browser: session" % k, "add \"browser: session\", or remove the %s: line" % k))
+    if b == "session":
+        dbg = (conf.get("debugger") or "http://127.0.0.1:9222").rstrip("/")
+        if not re.match(r"^http://(127\.0\.0\.1|localhost):\d+$", dbg):
+            errs.append(("debugger \"%s\" is not allowed" % dbg,
+                         "write \"debugger: http://127.0.0.1:9222\" (127.0.0.1 or localhost only: the debugging port gives full "
+                         "control of the authenticated session, never expose it)"))
+        conf["debugger"] = dbg
+        mt = conf.get("match")
+        if mt is not None and not re.match(r"^(https?://\S+|\*\S*)$", mt):
+            errs.append(("match \"%s\" is not a URL pattern" % mt, "write the tab URL with * for any text, for example \"%s\"" % UI_EXAMPLE["match"]))
+    if "wait" in conf and not re.match(r"^[1-9]\d*$", conf["wait"]):
+        errs.append(("wait \"%s\" is not a whole number of seconds" % conf["wait"], "for example \"wait: 60\""))
+    for k in ("time", "deep-time"):
+        if k in conf and not re.match(r"^\d+[smhd]$", conf[k]):
+            errs.append(("%s \"%s\" is not a time" % (k, conf[k]), "write a number and s, m, h or d, for example \"%s\"" % UI_EXAMPLE[k]))
+    root = conf.get("root") or "."
+    if "root" in conf and not os.path.isdir(root):
+        errs.append(("root \"%s\" is not a folder of the repo" % root, "write the folder of package.json of the web app, for example \"root: web\""))
+    for sp in [x.strip() for x in (conf.get("spec") or "").split(",") if x.strip()]:
+        if os.path.isdir(root) and not os.path.isfile(os.path.join(root, sp)):
+            have = []
+            for d, _, fs in os.walk(os.path.join(root, "bombadil")):
+                have += [os.path.relpath(os.path.join(d, f), root) for f in fs if f.endswith((".ts", ".js"))]
+            close = difflib.get_close_matches(sp, have, 1, 0.5)
+            errs.append(("spec %s does not exist" % sp, ("did you mean \"%s\"?" % close[0]) if close else
+                         ("the spec files are: %s" % (", ".join(sorted(have)[:5]) or "none (write one in bombadil/)"))))
+    conf["_path"] = path
+    return conf, errs
+
+
+def ui_config(path=None):
+    """(dict, None) from .factory/bombadil.txt, or (None, the reason). A reason that starts with
+    "CONFIG" is a wrong file (stop and ask the user); another reason is a missing file."""
+    path = path or os.path.join(".factory", "bombadil.txt")
+    text = read(path)
+    if text is None:
+        return None, "needs the file %s with a url: line (only the user writes it; see the rule-properties skill)" % path
+    conf, errs = ui_check(text, path)
+    if errs:
+        return None, "CONFIG " + " ".join("%s (suggestion: %s)." % e for e in errs)
+    return conf, None
+
+
+def ui_config_lines(path=None):
+    """The printed lines for a wrong .factory/bombadil.txt (empty when it is correct or missing)."""
+    path = path or os.path.join(".factory", "bombadil.txt")
+    text = read(path)
+    if text is None:
+        return []
+    _, errs = ui_check(text, path)
+    out = ["ui: CONFIG %s. Suggestion: %s." % e for e in errs]
+    if out:
+        out.append("ui: ASK USER %s has %d %s. Only the user edits it. The UI tests did not run, and the factory did not "
+                   "guess a value." % (path, len(errs), "error" if len(errs) == 1 else "errors"))
+    return out
+
+
+# ---- version 4.3: a Chrome session that the user started and authenticated (browser: session) ----
+# Bombadil 0.8.1 "browser test-external --remote-debugger URL --create-target" opens its own tab in
+# that Chrome (the same profile, so the same cookies and client certificate choice), goes to the app
+# URL, and closes only that tab at the end. Without --create-target it takes the first open tab.
+CERT_ERR_RE = re.compile(r"ERR_(?:BAD_SSL_CLIENT_AUTH_CERT|SSL_CLIENT_AUTH_\w+|CERT_\w+|SSL_\w+)|Privacy error|"
+                         r"connection is not private|can.t provide a secure connection|didn.t accept your login "
+                         r"certificate|Your connection isn.t private|^chrome-error://", re.I)
+LOGIN_RE = re.compile(r"\b(?:sign[ -]?in|log[ -]?in|login|authenticate|401 Unauthorized|403 Forbidden|Access denied)\b", re.I)
+DEFAULT_PROFILE = "~/.factory-chrome"
+
+
+def chrome_start_cmd(conf):
+    """The command that the user runs to start the factory Chrome (printed; the factory never runs it)."""
+    port = conf["debugger"].rsplit(":", 1)[1]
+    prof = conf.get("profile") or DEFAULT_PROFILE
+    prof = '"$HOME/%s"' % prof[2:] if prof.startswith("~/") else '"%s"' % prof
+    flags = "--remote-debugging-port=%s --user-data-dir=%s \"%s\"" % (port, prof, conf["url"])
+    if sys.platform == "darwin":
+        return "\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" " + flags
+    return "%s %s" % (os.path.basename(find_chrome() or "google-chrome"), flags)
+
+
+def tab_pattern(conf):
+    return conf.get("match") or conf["url"].rstrip("*") + "*"
+
+
+def cdp_pages(conf):
+    """The page tabs of the Chrome session ([{url, title}]) from its /json/list, or None (no answer)."""
+    if not loopback(conf["debugger"]):
+        return None
+    try:
+        with urllib.request.urlopen(conf["debugger"] + "/json/list", timeout=3) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return [{"url": t.get("url", ""), "title": t.get("title", "")} for t in data
+            if isinstance(t, dict) and t.get("type") == "page"]
+
+
+def error_page(p):
+    """True when the tab shows a certificate or connection error. Chrome 157 (seen on the test box):
+    a certificate error has the title "Privacy error"; a connection error (also a refused client
+    certificate) has only the host name as its title. A page with no <title> shows host:port/path."""
+    host = re.match(r"^[a-z]+://(\[[^\]]+\]|[^/:?#]+)", p["url"] or "", re.I)
+    return bool(CERT_ERR_RE.search(p["title"]) or CERT_ERR_RE.search(p["url"]) or
+                (host and p["title"].strip().lower() == host.group(1).strip("[]").lower()))
+
+
+def preflight(conf, pages=None):
+    """('OK', tab, lines) or ('ASK', None, lines). pages: a tab list (the tests give one); None reads it."""
+    pages = cdp_pages(conf) if pages is None else pages
+    start = chrome_start_cmd(conf)
+    stop = ("Close that Chrome after the tests: its debugging port gives any local program control of "
+            "the authenticated session.")
+    if pages is None:
+        return "ASK", None, ["no Chrome answers at %s. Start the factory Chrome (run it yourself; a separate "
+                             "profile, the port on 127.0.0.1 only):" % conf["debugger"], "  " + start,
+                             "Then open %s in it, choose your certificate, sign in, and run the check again." % conf["url"], stop]
+    pat = tab_pattern(conf)
+    hits = [p for p in pages if fnmatch.fnmatchcase(p["url"], pat)]
+    errs = [p for p in pages if error_page(p)]
+    host = re.match(r"^[a-z]+://([^/?#]+)", conf["url"], re.I)
+    same = [p["url"] for p in pages if host and re.match(r"^[a-z]+://%s(/|$)" % re.escape(host.group(1)), p["url"], re.I)]
+    if not hits and conf.get("match") and same:
+        # Version 4.3: the user wrote a match: line, a tab of the app host is open, and the match
+        # misses it. The pattern is wrong: stop and show them the tabs. The factory never picks
+        # another tab. With no tab of the app host, the tab is not open yet: ASK below.
+        lines = ["match \"%s\" in %s matches no open tab of the Chrome at %s." % (pat, conf["_path"], conf["debugger"]),
+                 "Open tabs: " + ", ".join(p["url"] for p in pages[:8])]
+        sug = re.sub(r"[?#].*$", "", same[0])
+        sug = sug[:sug.rfind("/") + 1] + "*" if sug.count("/") > 2 else sug.rstrip("/") + "/*"
+        lines.append("Suggestion: \"match: %s\" (a tab of the app host), or open %s in that Chrome." % (sug, conf["url"]))
+        lines.append("The factory did not pick another tab. Only the user edits %s." % conf["_path"])
+        return "CONFIG", None, lines
+    if not hits:
+        lines = ["no tab of the Chrome at %s shows %s." % (conf["debugger"], pat)]
+        if errs:
+            lines.append("A tab shows a certificate or connection error: %s (%s)." % (errs[0]["title"] or "-", errs[0]["url"]))
+        lines += ["Open %s in that Chrome, choose your certificate and sign in, then run the check again." % conf["url"],
+                  "The factory never chooses a certificate and never types a credential.",
+                  "Open tabs: " + (", ".join(p["url"] for p in pages[:5]) or "none")]
+        if conf.get("match"):
+            lines.append("If the match: line is wrong, the user corrects it in %s (the factory never picks another tab)." % conf["_path"])
+        return "ASK", None, lines
+    good = [p for p in hits if not error_page(p) and not LOGIN_RE.search(p["title"])]
+    if not good:
+        p = hits[0]
+        kind = "a certificate or connection error" if error_page(p) else "a login page"
+        return "ASK", None, ["the tab %s shows %s (title: %s)." % (p["url"], kind, p["title"]),
+                             "Authenticate it yourself (choose your certificate, sign in), then run the check again.",
+                             "The factory never chooses a certificate and never types a credential."]
+    return "OK", good[0], ["the authenticated tab is open: %s (%s) in the Chrome at %s." % (good[0]["title"] or "-", good[0]["url"], conf["debugger"]),
+                           "Bombadil opens its own tab in that Chrome (--create-target) and closes it at the end.", stop]
+
+
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
+def loopback(url):
+    """True when the URL host is the loopback (127.0.0.1, localhost or ::1)."""
+    m = factory_constants.URL_SCHEME_HOST_RE.match( url or "", re.I)
+    return bool(m) and m.group(1).strip("[]").lower() in LOOPBACK
+
+
+def url_answers(url):
+    """The app probe. Only a loopback URL gets a request; another host is not probed (True)."""
+    if not loopback(url):
+        return True
+    try:
+        urllib.request.urlopen(url, timeout=3).close()
+        return True
+    except urllib.error.HTTPError:
+        return True        # the server answered (any HTTP status)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def start_app(conf, root, log):
+    """(process or None, error or None). Start the 'serve:' command only when the URL does not answer."""
+    url = conf["url"]
+    if url.startswith("file:") or url_answers(url):
+        return None, None
+    serve = conf.get("serve")
+    if not serve:
+        return None, "the app does not answer at %s (start it, or add a serve: line to %s)" % (url, conf["_path"])
+    try:
+        wait = int(conf.get("wait") or 60)
+    except ValueError:
+        wait = 60
+    outf = tempfile.TemporaryFile(mode="w+")
+    proc = subprocess.Popen(serve, shell=True, cwd=root, stdin=subprocess.DEVNULL, stdout=outf,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    end = time.time() + wait
+    while time.time() < end:
+        if proc.poll() is not None:
+            break
+        if url_answers(url):
+            log.append("$ (cd %s && %s &)   # serve: the app answers at %s" % (root, serve, url))
+            return proc, None
+        time.sleep(0.5)
+    stop_app(proc)
+    outf.seek(0)
+    out = outf.read()
+    log.append("$ (cd %s && %s &)\n%s" % (root, serve, out))
+    return None, "the app did not answer at %s after %d s (serve: %s): %s" % (url, wait, serve, first_lines(out, 2))
+
+
+def stop_app(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    for sig, w in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return
+        try:
+            proc.wait(w)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def ui_time(conf, deep):
+    t = (conf.get("deep-time") or UI_DEEP_TIME) if deep else (conf.get("time") or UI_FAST_TIME)
+    return t if re.match(r"^\d+[smhd]$", t) else (UI_DEEP_TIME if deep else UI_FAST_TIME)
+
+
+def run_bombadil(cmd, conf, root, spec, deep, trace, exit_on_violation, log):
+    """(rc, output, {property: first violation text}, the reproduce command or '')."""
+    if conf.get("browser") == "session":
+        argv = cmd + ["browser", "test-external", "--remote-debugger", conf["debugger"], "--create-target",
+                      "--time-limit", ui_time(conf, deep)]
+    else:
+        argv = cmd + ["browser", "test", "--headless", "--time-limit", ui_time(conf, deep)]
+    if exit_on_violation:
+        argv.append("--exit-on-violation")
+    if trace:
+        argv += ["--output-path", trace, "--output-path-overwrite"]
+    argv += (conf.get("args") or "").split() + [conf["url"], spec]
+    rc, text = run_cmd(argv, root, dict(os.environ), log)   # the browser needs the network and the display
+    viol = {}
+    # A violation block: "NAME was violated:", then the text up to the next action line
+    # ("00:01.234 ..."), the next violation or the end summary. One line, at most 500 characters.
+    for m in re.finditer(r"(?ms)^(\w+) was violated:\s*\n(.*?)(?=^\d\d:\d\d\.\d{3} |^\w+ was violated:|^Test finished|^Inspect the test|\Z)", text):
+        viol.setdefault(m.group(1), " ".join(m.group(2).split())[:500])
+    rep = re.search(r"Reproduce this test using:\s*\n\s*(bombadil browser test(?:-external)? .*)$", text, re.M)
+    return rc, text, viol, (rep.group(1).strip() if rep else "")
+
+
+# ---- run one group (one language in one project folder) ----
+def run_cmd(argv, root, env, log):
+    try:
+        p = subprocess.run(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=PROP_TIMEOUT)
+        out, rc = p.stdout, p.returncode
+    except subprocess.TimeoutExpired:
+        out, rc = "timeout after %d s" % PROP_TIMEOUT, 124
+    except OSError as e:
+        out, rc = str(e), 127
+    log.append("$ (cd %s && %s)\n%s" % (root, " ".join(argv), out))
+    return rc, out
+
+
+def first_lines(text, n=6):
+    lines = [l.rstrip() for l in (text or "").splitlines() if l.strip()]
+    return " | ".join(lines[:n])[:600]
+
+
+def counterexample(lang, text):
+    """The shrunk counterexample of a failure text, in one line."""
+    t = text or ""
+    if lang == "python":
+        # Hypothesis 6.150 and later: "Failing test case: f(...)"; older: "Falsifying example: f(...)".
+        m = re.search(r"(?:Failing test case|Falsifying example): (\w+\((?:.|\n)*?^\s*E?\s*\))", t, re.M)
+        if m:
+            one = " ".join(re.sub(r"(?m)^E?\s+", " ", m.group(1)).split())
+            return re.sub(r"\(\s+", "(", re.sub(r",\s*\)", ")", one))
+    if lang in ("javascript", "typescript"):
+        # Version 4.3: a fast-check scheduler counterexample has many lines (the order of the async
+        # steps that broke the rule). Keep each line, up to "Shrunk N time(s)".
+        m = re.search(r"Counterexample: (.*?)\n(?:Shrunk \d+ time|\s*\n)", t, re.S)
+        if m:
+            return " | ".join(x.strip() for x in m.group(1).splitlines() if x.strip())
+        m = re.search(r"Counterexample: (.*?)\n", t)
+        if m:
+            return m.group(1).strip()
+    if lang == "java":
+        # jetCheck: "Falsified on <value>" or "Failed with <exception>\nOn <value>", then "Shrunk in N stages".
+        m = re.search(r"(?m)(?:^|PropertyFalsified: )(?:Falsified on|On) (.*)$", t)
+        if m:
+            seed = re.search(r"withSeed\((-?\d+)L\)", t)
+            return m.group(1).strip() + (" (jetCheck seed %s)" % seed.group(1) if seed else "")
+    if lang == "rust":
+        m = re.search(r"minimal failing input: (.*?)\n\s*successes", t, re.S)
+        if m:
+            return " ".join(m.group(1).split())
+    if lang == "go":
+        # rapid: "[rapid] failed after N tests: <error>", then "To reproduce, specify -run=... -rapid.seed=...",
+        # then "Failed test output:" with the shrunk draws ("[rapid] draw <label>: <value>").
+        m = re.search(r"\[rapid\] (?:failed|panic)(?: after \d+ tests)?: ([^\n]*)", t)
+        draws = re.search(r"Failed test output:\n(.*)", t, re.S)
+        parts = []
+        if draws:
+            dl = []
+            for x in draws.group(1).splitlines():
+                if "[rapid] draw " in x:
+                    dl.append(" ".join(x.split("[rapid] draw ", 1)[1].split()))
+                elif x.strip() and "[rapid]" not in x and not re.match(r"^\s*(---|===|FAIL\b|PASS\b|ok\s)", x):
+                    dl.append(" ".join(x.split()))
+            if dl:
+                parts.append(" | ".join(dl[:12])[:500])
+        if m:
+            parts.append(("rapid: " if parts else "") + m.group(1).strip())
+        rep_ = re.search(r"To (?:try to )?reproduce, specify ([^\n]*)", t)
+        if rep_:
+            parts.append("rapid reproduce: " + rep_.group(1).strip())
+        if parts:
+            return "; ".join(parts)
+    return first_lines(t, 3)
+
+
+def junit_results(xml_files):
+    """{(classname, name): (ok, text)} from JUnit XML reports."""
+    res = {}
+    for f in xml_files:
+        try:
+            root = ET.parse(f).getroot()
+        except (ET.ParseError, OSError):
+            continue
+        for tc in root.iter("testcase"):
+            bad = [c for c in tc if c.tag in ("failure", "error")]
+            sk = [c for c in tc if c.tag == "skipped"]
+            text = "\n".join(((c.get("message") or "") + "\n" + (c.text or "")) for c in bad)
+            for c in tc:
+                if c.tag in ("system-out", "system-err") and c.text:
+                    text += "\n" + c.text
+            res[(tc.get("classname") or "", tc.get("name") or "")] = (None if sk and not bad else not bad, text)
+    return res
+
+
+HYP_PLUGIN = '''import os
+from hypothesis import settings, HealthCheck
+settings.register_profile("factory", max_examples=int(os.environ["FACTORY_PROP_CASES"]), database=None,
+                          deadline=None, print_blob=False, suppress_health_check=[HealthCheck.too_slow])
+settings.load_profile("factory")
+'''
+
+
+def run_group(lang, root, ids, seed, cases, tmp, log):
+    """Return {id: (status PASS|FAIL|ERROR, detail)} for the property IDs of one group."""
+    env = dict(os.environ)
+    env.update({"FACTORY_PROP_SEED": str(seed), "FACTORY_PROP_CASES": str(cases), "PYTHONDONTWRITEBYTECODE": "1"})
+    rel = lambda i: os.path.relpath(i.split("::")[0], root) if root != "." else i.split("::")[0]
+    name = lambda i: i.split("::", 1)[1] if "::" in i else ""
+    out = {}
+    if lang == "python":
+        pdir = os.path.join(tmp, "pyplugin")
+        os.makedirs(pdir, exist_ok=True)
+        with factory_lock.safe_open_write(os.path.join(pdir, "factory_props_hypothesis.py"), "w", root=tmp) as f:
+            f.write(HYP_PLUGIN)
+        env["PYTHONPATH"] = pdir + os.pathsep + env.get("PYTHONPATH", "")
+        xmlf = os.path.join(tmp, "py.xml")
+        nodes = ["%s::%s" % (rel(i), name(i)) if name(i) else rel(i) for i in ids]
+        rc, text = run_cmd(python_cmd(root) + ["-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "factory_props_hypothesis",
+                                               "--hypothesis-seed=%d" % seed, "--junitxml=" + xmlf] + nodes, root, env, log)
+        res = junit_results([xmlf])
+        for i, n in zip(ids, nodes):
+            f, _, fn = n.partition("::")
+            mod = f[:-3].replace("/", ".")
+            hit = [v for (c, nm), v in res.items() if nm.split("[")[0] == fn and (c == mod or c.endswith("." + mod.split(".")[-1]) or c == mod.split(".")[-1])]
+            out[i] = verdict(lang, hit, text)
+        return out
+    if lang in ("javascript", "typescript"):
+        _, _, _, tool = library(lang, root)
+        jsonf = os.path.join(tmp, "js.json")
+        files = sorted(set(rel(i) for i in ids))
+        binp = os.path.join(os.path.abspath(root), "node_modules", ".bin", tool)
+        # Only the named tests run (a name pattern); a file with no name runs in full.
+        names = [name(i) for i in ids]
+        pat = ["-t", "(%s)$" % "|".join(re.escape(n) for n in names)] if all(names) else []
+        if tool == "vitest":
+            argv = [binp, "run", "--reporter=json", "--outputFile=" + jsonf] + pat + files
+        else:
+            argv = [binp, "--ci", "--json", "--outputFile=" + jsonf] + pat + ["--runTestsByPath"] + files
+        rc, text = run_cmd(argv, root, env, log)
+        try:
+            data = json.loads(read(jsonf) or "{}")
+        except ValueError:
+            data = {}
+        asserts = [a for tr in data.get("testResults", []) for a in tr.get("assertionResults", [])]
+        for i in ids:
+            n = name(i)
+            hit = [(a.get("status") == "passed" if a.get("status") in ("passed", "failed") else None,
+                    "\n".join(a.get("failureMessages") or []))
+                   for a in asserts if a.get("title") == n or (a.get("fullName") or "").endswith(n)]
+            out[i] = verdict(lang, hit, text)
+        return out
+    if lang == "java":
+        maven = os.path.exists(os.path.join(root, "pom.xml"))
+        jopts = "-Dfactory.prop.seed=%d -Dfactory.prop.cases=%d" % (seed, cases)
+        env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " " + jopts).strip()
+        cls = {}
+        for i in ids:
+            f = rel(i)
+            m = re.search(r"src/\w+/(?:java|kotlin)/(.+)\.(?:java|kt)$", f)
+            cls[i] = (m.group(1) if m else os.path.splitext(os.path.basename(f))[0]).replace("/", ".")
+        start = time.time() - 1
+        fresh = lambda d: [os.path.join(d, x) for x in os.listdir(d) if x.endswith(".xml") and os.path.getmtime(os.path.join(d, x)) >= start] if os.path.isdir(d) else []
+        if maven:
+            # The reports of this run only (newer than the start): target/surefire-reports is build output.
+            mvn = "./mvnw" if os.path.exists(os.path.join(root, "mvnw")) else "mvn"
+            sel = ",".join("%s#%s" % (cls[i], name(i)) if name(i) else cls[i] for i in ids)
+            argv = [mvn, "-q", "-B", "test", "-Dtest=" + sel, "-Dsurefire.failIfNoSpecifiedTests=false"]
+            rc, text = run_cmd(argv, root, env, log)
+            xmls = fresh(os.path.join(root, "target", "surefire-reports"))
+        else:
+            gw = "./gradlew" if os.path.exists(os.path.join(root, "gradlew")) else "gradle"
+            argv = [gw, "-q", "test", "--rerun", "--continue"]
+            for i in ids:
+                argv += ["--tests", "%s.%s" % (cls[i], name(i)) if name(i) else cls[i]]
+            rc, text = run_cmd(argv, root, env, log)
+            xmls = fresh(os.path.join(root, "build", "test-results", "test"))
+        res = junit_results(xmls)
+        for i in ids:
+            hit = [v for (c, nm), v in res.items() if c == cls[i] and nm.split("(")[0].split("[")[0] == name(i)]
+            out[i] = verdict(lang, hit, text)
+        return out
+    if lang == "rust":
+        env.update({"PROPTEST_CASES": str(cases), "PROPTEST_RNG_SEED": str(seed), "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "1"})
+        groups = {}
+        for i in ids:
+            f = rel(i)
+            m = re.match(r"^tests/([^/]+)\.rs$", f)
+            groups.setdefault(("--test", m.group(1)) if m else ("--lib",), []).append(i)
+        for sel, gids in groups.items():
+            rc, text = run_cmd(["cargo", "test"] + list(sel) + ["--"] + [name(i) for i in gids], root, env, log)
+            for i in gids:
+                n = name(i)
+                st = re.findall(r"(?m)^test (\S+) \.\.\. (ok|FAILED|ignored)$", text)
+                hit = []
+                for tn, s in st:
+                    if tn == n or tn.endswith("::" + n):
+                        sec = re.search(r"---- %s stdout ----\n(.*?)(?:\n---- |\nfailures:\n\s*\n|\Z)" % re.escape(tn), text, re.S)
+                        hit.append((None if s == "ignored" else s == "ok", sec.group(1) if sec else ""))
+                out[i] = verdict(lang, hit, text)
+        return out
+    if lang == "go":
+        # Version 4.6: pgregory.net/rapid with go test. One go test call for each package folder.
+        # -count=1 turns off the Go test cache. -rapid.checks sets the examples (fast 100, --deep 1000).
+        # -rapid.seed is a uint64, and 0 means a random seed: a negative factory seed wraps into
+        # 1..2^64-1, and seed 0 becomes 1, so the run stays deterministic.
+        if not shutil.which("go"):
+            return {i: ("ERROR", "go is not on PATH: install Go to run the rapid properties") for i in ids}
+        gseed = seed % (2 ** 64)
+        if gseed == 0:
+            gseed = 1
+        env["GOFLAGS"] = ""          # user GOFLAGS (for example -run or -count) must not change the run
+        env["GOPROXY"] = "off"       # never download a module: a missing module is an error for the user
+        env["GOTOOLCHAIN"] = "local" # never download a Go toolchain
+        bypkg = {}
+        for i in ids:
+            d = os.path.dirname(rel(i)).replace(os.sep, "/")
+            bypkg.setdefault("./" + d if d else ".", []).append(i)
+        for pkg, pids in bypkg.items():
+            names = [name(i) for i in pids]
+            pat = "^(%s)$" % "|".join(re.escape(n) for n in names) if all(names) else "."
+            # The package comes BEFORE the -rapid.* flags: go test passes every flag after the
+            # package to the test binary, and a -rapid.* flag before the package makes go test
+            # ignore the package. -rapid.nofailfile: rapid writes no testdata/rapid/*.fail file
+            # into the repo, and a later run uses the seed, not a saved failure.
+            argv = ["go", "test", "-count=1", "-v", "-run", pat, pkg, "-rapid.checks=%d" % cases,
+                    "-rapid.seed=%d" % gseed, "-rapid.nofailfile"]
+            rc, text = run_cmd(argv, root, env, log)
+            # go test -v prints the output of a test BEFORE its "--- FAIL: Name" line:
+            # take the text from "=== RUN   Name" to the result line of that test.
+            runs = list(re.finditer(r"(?m)^\s*=== RUN\s+(\S+)\s*$", text))
+            blocks = {}
+            for k, m in enumerate(runs):
+                end = runs[k + 1].start() if k + 1 < len(runs) else len(text)
+                seg = text[m.end():end]
+                res = re.search(r"(?m)^\s*--- (PASS|FAIL|SKIP): %s \(" % re.escape(m.group(1)), seg)
+                if res:
+                    blocks.setdefault(m.group(1), []).append((res.group(1), seg))
+            for i in pids:
+                n = name(i)
+                hit = []
+                for tn, bl in blocks.items():
+                    if not n or tn == n or tn.startswith(n + "/"):
+                        for s_, body in bl:
+                            hit.append((None if s_ == "SKIP" else s_ == "PASS", body))
+                if not hit and rc != 0:
+                    out[i] = ("ERROR", "the property did not run (build error or wrong ID): " + first_lines(text, 4))
+                elif not hit and re.search(r"no test files|no tests to run", text):
+                    out[i] = ("ERROR", "the property did not run (no Go test matched %s in %s): %s" % (n or "the file", pkg, first_lines(text, 3)))
+                else:
+                    out[i] = verdict(lang, hit, text)
+        return out
+    if lang == "bombadil":
+        conf, err = ui_config()
+        if err and err.startswith("CONFIG"):
+            return {i: ("ERROR", "ASK USER .factory/bombadil.txt is wrong: " + err[len("CONFIG "):]) for i in ids}
+        if err:
+            return {i: ("MISSING", "bombadil " + err) for i in ids}
+        if conf["browser"] == "session":
+            st, _, lines = preflight(conf)
+            if st == "CONFIG":
+                return {i: ("ERROR", "ASK USER " + " ".join(lines[:3])) for i in ids}
+            if st != "OK":
+                return {i: ("MISSING", "bombadil needs the user (ASK USER): " + " ".join(lines[:2])) for i in ids}
+        proc, err = start_app(conf, root, log)
+        if err:
+            return {i: ("ERROR", err) for i in ids}
+        try:
+            cmd = bombadil_cmd(root)
+            files = []
+            for i in ids:
+                if rel(i) not in files:
+                    files.append(rel(i))
+            for n, f in enumerate(files, 1):
+                fids = [i for i in ids if rel(i) == f]
+                body = read(os.path.join(root, f)) or ""
+                trace = os.path.join(UI_TRACE_DIR[0], "bombadil-%d.trace" % n) if UI_TRACE_DIR[0] else None
+                rc, text, viol, repro = run_bombadil(cmd, conf, root, f, cases > FAST_CASES, trace, False, log)
+                for i in fids:
+                    nm = name(i)
+                    if not re.search(r"(?m)^\s*export\s+const\s+%s\b" % re.escape(nm or "-"), body):
+                        out[i] = ("ERROR", "no 'export const %s' in %s" % (nm, f))
+                    elif nm in viol:
+                        out[i] = ("FAIL", viol[nm] + (" | replay: " + repro if repro else ""))
+                    elif rc in (0, 2):
+                        out[i] = ("PASS", "")
+                    else:
+                        out[i] = ("ERROR", "bombadil stopped (exit %d): %s" % (rc, first_lines(text, 3)))
+                names = set(name(i) for i in fids)
+                for v in sorted(viol):
+                    if v not in names:
+                        UI_NOTES.append("INFO web UI: %s::%s (no rule) was violated too; factory-rules --ui reports it" % (f, v))
+        finally:
+            stop_app(proc)
+        return out
+    return {i: ("ERROR", "no runner for %s" % lang) for i in ids}
+
+
+def verdict(lang, hit, text):
+    if not hit:
+        return "ERROR", "the property did not run (build error or wrong ID): " + first_lines(text, 4)
+    if any(ok is False for ok, _ in hit):
+        return "FAIL", counterexample(lang, next(t for ok, t in hit if ok is False))
+    if all(ok is None for ok, _ in hit):
+        return "ERROR", "the property was skipped by the test runner"
+    return "PASS", ""
+
+
+# ---------- Version 4.5 (Dec 16, 2026, t262u): validation property pairs ----------
+# A task that adds or changes input validation gets a validation AC. For each validator the tests hold a pair:
+#   "# VAL <field> reject"  (or "// VAL <field> reject"): generated invalid values are all rejected
+#   "# VAL <field> accept"  (or "// VAL <field> accept"): generated valid values, including the exact limits, are all accepted
+VAL_RE = re.compile(r"(?:#|//|\*)\s*VAL\s+([A-Za-z0-9_.\[\]-]+)\s+(reject|accept)\b")
+VAL_EXT = (".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt", ".kts", ".rs", ".go")
+VAL_SKIP = {".git", "node_modules", ".venv", "venv", "target", "build", "dist", ".factory", "vendor", "__pycache__"}
+
+def cmd_validation(argv):
+    """factory-rules --validation [TASK]: find the VAL pairs in the test files. Exit 0: every field has both halves
+    (or there is no VAL tag). Exit 1: a half is missing. With TASK (a task file or T-n), each field that a
+    "Validation: ..." line of the task names must have a pair."""
+    top = factory_git.run_git(["rev-parse", "--show-toplevel"]).stdout.strip() or os.getcwd()
+    found = {}
+    for d, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if x not in VAL_SKIP]
+        for f in files:
+            if not f.endswith(VAL_EXT):
+                continue
+            path = os.path.join(d, f)
+            try:
+                text = open(path, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                m = VAL_RE.search(line)
+                if m:
+                    found.setdefault(m.group(1), {}).setdefault(m.group(2), []).append("%s:%d" % (os.path.relpath(path, top), n))
+    want = []
+    if argv:
+        t = argv[0]
+        cands = [t, os.path.join(top, t), os.path.join(top, ".factory", "tasks", t if t.endswith(".md") else t + ".md")]
+        tf = next((c for c in cands if os.path.isfile(c)), None)
+        if tf is None:
+            print("validation: no task file %s" % t)
+            return 2
+        for line in open(tf, encoding="utf-8", errors="replace"):
+            m = re.match(r"\s*Validation:\s*(.+)", line)
+            if m and not m.group(1).strip().lower().startswith("none"):
+                for fld in re.split(r"[,;]", m.group(1)):
+                    parts = fld.strip().split()
+                    fld = parts[0].strip(chr(96)) if parts else ""
+                    if fld and fld not in want:
+                        want.append(fld)
+    bad = 0
+    for fld in sorted(set(found) | set(want)):
+        halves = found.get(fld, {})
+        miss = [h for h in ("reject", "accept") if h not in halves]
+        if miss:
+            bad += 1
+            print("MISSING VAL %s %s%s" % (fld, " and ".join(miss), "" if halves else " (no VAL tag for this field)"))
+        else:
+            print("PAIR VAL %s: reject %s, accept %s" % (fld, halves["reject"][0], halves["accept"][0]))
+    if not found and not want:
+        print("validation: no VAL tag found")
+    print("validation: %d field(s), %d with a missing half" % (len(set(found) | set(want)), bad))
+    return 1 if bad else 0
+
+def cmd_properties(argv):
+    def opt(name, conv=str):
+        if name in argv and argv.index(name) + 1 < len(argv):
+            return conv(argv[argv.index(name) + 1])
+        return None
+    try:
+        cases = opt("--cases", int) or (int(os.environ.get("FACTORY_PROP_DEEP_CASES", DEEP_CASES)) if "--deep" in argv
+                                         else int(os.environ.get("FACTORY_PROP_FAST_CASES", FAST_CASES)))
+        seed_s = opt("--seed") or (read(os.path.join(".factory", "property-seed")) or "").strip() or str(DEFAULT_SEED)
+        seed = int.from_bytes(os.urandom(4), "big") if seed_s == "random" else int(seed_s)
+    except ValueError:
+        sys.stderr.write("factory-rules: --cases and --seed need a number (or --seed random)\n")
+        return 2
+    only = opt("--rule")
+    text, rules, errors = load()
+    if text is None and "--libs" in argv:
+        return cmd_libs([])
+    if text is None:
+        print("properties: OK (no %s)" % RULES)
+        return 0
+    if errors:
+        for e in errors:
+            print("FAIL rules: " + e)
+        return 1
+    tagged = tagged_properties()
+    req = set()
+    for line in (read(os.path.join(".factory", "required-tools.txt")) or "").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            req.add(line)
+    plan, lines = [], []
+    npass = nfail = nwarn = nskip = 0
+    for r in rules:
+        if only and r["id"] != only:
+            continue
+        st = r.get("status", "approved")
+        if st != "approved":
+            lines.append((r["id"], "SKIP %s: status %s (only approved rules run)" % (r["id"], st)))
+            nskip += 1
+            continue
+        ids = rule_properties(r, tagged)
+        if not ids:
+            lines.append((r["id"], "WARN %s: no property (add one with the business-rules skill, step 4)" % r["id"]))
+            nwarn += 1
+            continue
+        plan.append((r, ids))
+    if "--libs" in argv:
+        return cmd_libs(plan)
+    groups = {}
+    for r, ids in plan:
+        for i in ids:
+            lang = lang_of(i)
+            key = (lang, project_root(i.split("::")[0], lang) if lang else ".")
+            groups.setdefault(key, [])
+            if i not in groups[key]:
+                groups[key].append(i)
+    if "--list" in argv:
+        for (lang, root), ids in sorted(groups.items(), key=lambda x: (str(x[0][0]), x[0][1])):
+            name, ver, inst, tool = library(lang, root) if lang else (None, None, "", None)
+            print("PLAN %s in %s (%s, %s %s): %s" % (lang, root, tool, name, ver or "MISSING", " ".join(ids)))
+        for _, l in lines:
+            print(l)
+        return 0
+    if ".factory" in os.listdir(".") and os.path.isdir(".factory"):
+        logdir = os.path.join(".factory", "properties")
+        os.makedirs(logdir, exist_ok=True)
+    else:
+        logdir = tempfile.mkdtemp(prefix="factory-properties.")
+    tmp = tempfile.mkdtemp(prefix="factory-prop-run.")
+    UI_TRACE_DIR[0] = logdir
+    results, info, log = {}, {}, []
+    try:
+        for (lang, root), ids in groups.items():
+            if not lang:
+                for i in ids:
+                    results[i] = ("ERROR", "unknown language (use .py, .js, .ts, .java, .kt, .rs or .go, or a Bombadil spec)")
+                continue
+            pins = [i for i in ids if is_pin(i)]
+            for i in pins:
+                results[i] = ("ERROR", "%s is a pin test (it records what the code does now): it is not proof of a rule" % i)
+            ids = [i for i in ids if i not in pins]
+            if not ids:
+                continue
+            if lang == "bombadil":
+                # Version 4.3: a wrong .factory/bombadil.txt (or a match: with no tab) stops first,
+                # before the library check: never a WARN or a SKIP for a wrong file.
+                bconf, berr = ui_config()
+                bmsg = None
+                if berr and berr.startswith("CONFIG"):
+                    bmsg = "ASK USER .factory/bombadil.txt is wrong: " + berr[len("CONFIG "):]
+                elif bconf and bconf["browser"] == "session" and bconf.get("match"):
+                    bst, _, blines = preflight(bconf)
+                    if bst == "CONFIG":
+                        bmsg = "ASK USER " + " ".join(blines[:3])
+                if bmsg:
+                    info[(lang, root)] = "web UI bombadil (setup file wrong)"
+                    for i in ids:
+                        results[i] = ("ERROR", bmsg)
+                    continue
+            name, ver, inst, tool = library(lang, root)
+            info[(lang, root)] = "%s %s %s" % (lang, tool, "%s %s" % (name, ver) if ver else name)
+            if lang == "bombadil" and ver:
+                conf, _ = ui_config()
+                info[(lang, root)] = "web UI bombadil %s (%s, time %s)" % (ver, tool, ui_time(conf or {}, cases > FAST_CASES))
+            if not ver:
+                for i in ids:
+                    results[i] = ("MISSING", missing_text(name, lang, root, inst))
+                continue
+            gtmp = os.path.join(tmp, "%s-%d" % (lang, len(info)))
+            os.makedirs(gtmp, exist_ok=True)
+            results.update(run_group(lang, root, ids, seed, cases, gtmp, log))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    logf = os.path.join(logdir, "last.log")
+    with factory_lock.safe_open_write(logf, "w", root=factory_lock.write_root(logdir)) as f:
+        f.write("seed %d, cases %d\n\n" % (seed, cases) + "\n\n".join(log))
+    for r, ids in plan:
+        st = [(i, results.get(i, ("ERROR", "not run"))) for i in ids]
+        bad = [(i, s) for i, s in st if s[0] in ("FAIL", "ERROR")]
+        miss = [(i, s) for i, s in st if s[0] == "MISSING"]
+        if bad:
+            i, (s, d) = bad[0]
+            what = "counterexample: %s" % d if s == "FAIL" else d
+            if lang_of(i) == "bombadil":
+                # Bombadil has no seed: the replay is its trace file (in the log folder).
+                lines.append((r["id"], "FAIL %s %s: %s" % (r["id"], i, ("violation: %s" % d) if s == "FAIL" else d)))
+            else:
+                lines.append((r["id"], "FAIL %s %s: %s | seed %d, %d cases | replay: factory-rules --properties --rule %s --seed %d --cases %d"
+                             % (r["id"], i, what, seed, cases, r["id"], seed, cases)))
+            nfail += 1
+        elif miss:
+            i, (s, d) = miss[0]
+            libname = d.split(" ", 1)[0]
+            # Version 4.6: a missing property library is always a WARN, also when required-tools.txt
+            # names it. The user gets the warning when tasks are created (factory-rules --plan-check).
+            lines.append((r["id"], "WARN %s: %s Run %s." % (r["id"], d, PBT_SETUP_CMD)))
+            nwarn += 1
+        else:
+            lines.append((r["id"], "PASS %s: %d %s (%s)" % (r["id"], len(ids), "property" if len(ids) == 1 else "properties", ", ".join(ids))))
+            npass += 1
+    order = [r["id"] for r in rules]
+    for _, l in sorted(lines, key=lambda x: order.index(x[0])):
+        print(l)
+    for n in UI_NOTES:
+        print(n)
+    verdict_s = "FAIL" if nfail else "OK"
+    print("properties: %s (passed %d, failed %d, warnings %d, skipped %d; seed %d, %d cases%s)%s"
+          % (verdict_s, npass, nfail, nwarn, nskip, seed, cases,
+             "; " + "; ".join(sorted(info.values())) if info else "", ("\n  (full output: %s)" % logf) if nfail else ""))
+    # Version 4.2: the short result for factory-feedback: the status and the rule ID of each
+    # line, and the counts. No counterexample, no property name, no path.
+    with factory_lock.safe_open_write(os.path.join(logdir, "last.txt"), "w", root=factory_lock.write_root(logdir)) as f:
+        for _, l in sorted(lines, key=lambda x: order.index(x[0])):
+            f.write(" ".join(l.split(" ")[:2]).rstrip(":") + "\n")
+        f.write("properties: %s (passed %d, failed %d, warnings %d, skipped %d; seed %d, %d cases)\n"
+                % (verdict_s, npass, nfail, nwarn, nskip, seed, cases))
+    return 1 if nfail else 0
+
+
+def label(lang):
+    return "web UI (Bombadil)" if lang == "bombadil" else lang
+
+
+def missing_text(name, lang, root, inst):
+    """The MISSING detail. It starts with the library name (the required-tools.txt check)."""
+    if lang == "bombadil" and inst.startswith("a browser: "):
+        return "bombadil needs a browser for %s (folder %s): %s" % (label(lang), root, inst[len("a browser: "):])
+    return "%s is missing for %s (folder %s). Suggested install (run it yourself): %s" % (name, label(lang), root, inst)
+
+
+def cmd_ui(argv):
+    """Version 4.3: run each Bombadil spec in full, with --exit-on-violation. Exit 0, 1, 2 or 3."""
+    for a in argv:
+        if a not in ("--deep", "--config", "--preflight") and (argv.index(a) == 0 or argv[argv.index(a) - 1] != "--config"):
+            sys.stderr.write("factory-rules: unknown --ui option %s\n" % a)
+            return 2
+    cfile = argv[argv.index("--config") + 1] if "--config" in argv and argv.index("--config") + 1 < len(argv) else None
+    if "--config" in argv and not cfile:
+        sys.stderr.write("factory-rules: --config needs a file\n")
+        return 2
+    deep = "--deep" in argv
+    conf, err = ui_config(cfile)
+    if err and err.startswith("CONFIG"):
+        for l in ui_config_lines(cfile):
+            print(l)
+        return 2
+    if err:
+        print("ui: MISSING bombadil %s" % err)
+        return 3
+    root = conf.get("root") or "."
+    session = conf["browser"] == "session"
+    if "--preflight" in argv and not session:
+        print("ui: preflight: browser: own (bombadil starts its own Chrome); no Chrome session to check")
+        return 0
+    if session:
+        st, tab, lines = preflight(conf)
+        if st == "CONFIG":
+            print("ui: CONFIG " + lines[0])
+            for l in lines[1:]:
+                print("  " + l)
+            print("ui: ASK USER correct the match: line or open the tab. The UI tests did not run.")
+            return 2
+        if st != "OK":
+            print("ui: ASK USER " + lines[0])
+            for l in lines[1:]:
+                print("  " + l)
+            return 4
+        if "--preflight" in argv:
+            print("ui: preflight OK: " + lines[0])
+            for l in lines[1:]:
+                print("  " + l)
+            return 0
+    name, ver, inst, tool = bombadil_library(root, session)
+    if not ver:
+        print("ui: MISSING " + missing_text(name, "bombadil", root, inst))
+        return 3
+    if conf.get("spec"):
+        specs = [x.strip() for x in conf["spec"].split(",") if x.strip()]
+    else:
+        rc, files = git(["ls-files"])
+        specs = [os.path.relpath(f, root) if root != "." else f
+                 for f in (files.splitlines() if rc == 0 else []) if re.search(UI_RE, f)]
+    if not specs:
+        print("ui: FAIL no Bombadil spec (add bombadil/<area>.ts, or a spec: line in %s)" % conf["_path"])
+        return 1
+    if os.path.isdir(".factory"):
+        logdir = os.path.join(".factory", "ui")
+        os.makedirs(logdir, exist_ok=True)
+    else:
+        logdir = tempfile.mkdtemp(prefix="factory-ui.")
+    log, fails = [], 0
+    proc, err = start_app(conf, root, log)
+    if err:
+        print("ui: FAIL " + err)
+        fails = 1
+    else:
+        try:
+            for n, spec in enumerate(specs, 1):
+                if not os.path.exists(os.path.join(root, spec)):
+                    print("FAIL %s: the spec file does not exist" % spec)
+                    fails += 1
+                    continue
+                trace = os.path.join(os.path.abspath(logdir), "ui-%d.trace" % n)
+                rc, text, viol, repro = run_bombadil(bombadil_cmd(root), conf, root, spec, deep, trace, True, log)
+                if viol:
+                    p, msg = next(iter(viol.items()))
+                    print("FAIL %s::%s: violation: %s%s" % (spec, p, msg, (" | replay: " + repro) if repro else ""))
+                    fails += 1
+                elif rc == 0:
+                    print("OK %s" % spec)
+                else:
+                    print("FAIL %s: bombadil stopped (exit %d): %s" % (spec, rc, first_lines(text, 3)))
+                    fails += 1
+        finally:
+            stop_app(proc)
+    logf = os.path.join(logdir, "last.log")
+    with factory_lock.safe_open_write(logf, "w", root=factory_lock.write_root(logdir)) as f:
+        f.write("\n\n".join(log))
+    print("ui: %s (%d specs, %d failed; bombadil %s, %s, time %s; %s)%s"
+          % ("FAIL" if fails else "OK", len(specs), fails, ver, tool, ui_time(conf, deep), conf["url"],
+             ("\n  (full output: %s)" % logf) if fails else ""))
+    if session:
+        print("  Close the factory Chrome after the tests (its debugging port exposes the authenticated session).")
+    return 1 if fails else 0
+
+
+
+# ---- Version 4.6: guided property-testing setup and the property status of the project ----
+# Three states for each detected language or web UI:
+#   MISSING     the property library or Bombadil is not installed (WARN only, never a gate failure)
+#   NEEDS_SETUP the library is installed, but property testing is not set up for the project yet
+#   READY       the library is installed and property testing is set up
+PBT_SETUP_CMD = "factory-init --properties"
+
+
+def go_rapid_version(root):
+    """The version of pgregory.net/rapid in a require line of go.mod, else None.
+    Lines in exclude, replace or retract blocks, // indirect lines and comments do not count."""
+    text = read(os.path.join(root, "go.mod"))
+    if text is None:
+        return None
+    block = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        indirect = re.search(r"//\s*indirect\b", line) is not None
+        line = line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if block is None:
+            m = factory_constants.GO_MOD_BLOCK_RE.match( line)
+            if m:
+                block = m.group(1)
+                continue
+            m = re.match(r"^require\s+(\S+)\s+(\S+)$", line)
+            if m and m.group(1) == "pgregory.net/rapid" and not indirect:
+                return m.group(2)
+        else:
+            if line == ")":
+                block = None
+                continue
+            if block == "require" and not indirect:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "pgregory.net/rapid":
+                    return parts[1]
+    return None
+
+
+def go_library(root):
+    ver = go_rapid_version(root)
+    return "rapid", ver, "go get pgregory.net/rapid", "go test"
+
+
+def pbt_languages(root="."):
+    """The property languages of the project at root, from its build files."""
+    langs = []
+    if any(os.path.exists(os.path.join(root, f)) for f in ROOT_FILES["python"]):
+        langs.append("python")
+    if os.path.exists(os.path.join(root, "package.json")):
+        langs.append("typescript" if os.path.exists(os.path.join(root, "tsconfig.json")) else "javascript")
+    if any(os.path.exists(os.path.join(root, f)) for f in ROOT_FILES["java"]):
+        langs.append("java")
+    if os.path.exists(os.path.join(root, "Cargo.toml")):
+        langs.append("rust")
+    if os.path.exists(os.path.join(root, "go.mod")):
+        langs.append("go")
+    return langs
+
+
+def pbt_library(lang, root="."):
+    if lang == "go":
+        return go_library(root)
+    return library(lang, root)
+
+
+def bombadil_specs(root="."):
+    """The Bombadil spec files under root (a bombadil folder or *.bombadil.ts), without node_modules."""
+    out = []
+    for d, dns, fs in os.walk(root):
+        dns[:] = [x for x in dns if x not in (".git", "node_modules", ".factory")]
+        for f in fs:
+            p = os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/")
+            if re.search(UI_RE, p):
+                out.append(p)
+    return sorted(out)
+
+
+def property_ids_by_lang():
+    """The set of languages that have a registered or tagged property test."""
+    langs = set()
+    ids = []
+    for ts in tagged_properties().values():
+        ids += ts
+    text = read(RULES) or ""
+    for line in text.splitlines():
+        m = re.match(r"^\s*properties\s*:\s*(.*)$", line)
+        if m:
+            ids += split_props(m.group(1))
+    for i in ids:
+        lang = lang_of(i) or ("go" if i.split("::")[0].endswith("_test.go") else None)
+        if lang:
+            langs.add(lang)
+            if lang in ("javascript", "typescript"):
+                langs.update(("javascript", "typescript"))
+    return langs
+
+
+def pbt_status():
+    """[(lang, library name, state, detail)] for each detected language and for the web UI."""
+    rows = []
+    have = None
+    for lang in pbt_languages("."):
+        name, ver, inst, tool = pbt_library(lang, ".")
+        if not ver:
+            rows.append((lang, name, "MISSING", "%s is not installed for %s. Suggested install (run it yourself): %s. "
+                         "Or run %s." % (name, label(lang), inst, PBT_SETUP_CMD)))
+            continue
+        if have is None:
+            have = property_ids_by_lang()
+        if lang in have:
+            rows.append((lang, name, "READY", "%s %s is installed for %s and property tests are set up" % (name, ver, label(lang))))
+        else:
+            why = []
+            if not os.path.isfile(RULES):
+                why.append("business-rules/RULES.md does not exist")
+            why.append("no registered or tagged property test for %s" % label(lang))
+            rows.append((lang, name, "NEEDS_SETUP", "%s %s is installed for %s, but property testing is not set up (%s). "
+                         "Add a planning task to work with the user to set up property testing for %s."
+                         % (name, ver, label(lang), "; ".join(why), label(lang))))
+    if os.path.exists("package.json") and web_ui("."):
+        name, ver, inst, tool = library("bombadil", ".")
+        bver = ver
+        if not bver:
+            # Installed Bombadil without Chrome is still installed: the state is about the project setup.
+            try:
+                bver = json.loads(read(os.path.join("node_modules", BOMBADIL_PKG, "package.json")))["version"]
+            except (ValueError, KeyError, TypeError):
+                bver = None
+            if not bver and bombadil_cmd("."):
+                bver = "?"
+        if not bver:
+            rows.append(("bombadil", "bombadil", "MISSING", "bombadil is not installed for the web UI (%s). Suggested install "
+                         "(run it yourself): %s. Or run %s." % (web_ui("."), inst, PBT_SETUP_CMD)))
+        else:
+            lack = []
+            if not os.path.isfile(os.path.join(".factory", "bombadil.txt")):
+                lack.append(".factory/bombadil.txt does not exist")
+            if not bombadil_specs("."):
+                lack.append("no bombadil spec (bombadil/*.ts) exists")
+            if lack:
+                rows.append(("bombadil", "bombadil", "NEEDS_SETUP", "bombadil %s is installed for the web UI (%s), but web UI "
+                             "property testing is not set up (%s). Add a planning task to work with the user to set up "
+                             "Bombadil web UI property testing." % (bver, web_ui("."), "; ".join(lack))))
+            else:
+                rows.append(("bombadil", "bombadil", "READY", "bombadil %s is installed and web UI property testing is set up" % bver))
+    return rows
+
+
+def pbt_setup_task_lines(rows=None):
+    """Version 4.6: the draft planning task for each NEEDS_SETUP item, written by the script so that
+    the planner copies it and does not build it with model reasoning. Nothing is written to disk."""
+    out = []
+    for lang, name, state, detail in (pbt_status() if rows is None else rows):
+        if state != "NEEDS_SETUP":
+            continue
+        what = label(lang)
+        out.append("property setup task draft for %s (the planner copies it to .factory/tasks/ and gives it an ID):" % name)
+        out.append("  # T-<request>-<n>: Set up property testing for %s" % what)
+        out.append("  Property setup: NEEDS_SETUP %s" % name)
+        out.append("  Type: test-infrastructure")
+        out.append("  Goal: work with the user to set up property testing for %s. The user can approve, adjust or drop this task." % what)
+        if lang == "bombadil":
+            out.append("  Steps: agree the app URL and the browser mode with the user; the user writes .factory/bombadil.txt"
+                       " (or runs factory-init --properties); write the bombadil/<area>.ts specs for the UI rules (the ui-properties skill).")
+            out.append("  Own test command: factory-rules --ui")
+        else:
+            out.append("  Steps: agree with the user which business rules get a property test; write or update business-rules/RULES.md"
+                       " with the user; write one property test for each chosen rule with a '# BR-n property' or '// BR-n property' tag"
+                       " (the rule-properties skill).")
+            out.append("  Own test command: factory-rules --properties")
+        out.append("  Done when: factory-rules --plan-check prints 'property status READY %s'." % name)
+    return out
+
+
+def pbt_status_lines():
+    out = []
+    rows = pbt_status()
+    for lang, name, state, detail in rows:
+        if state == "MISSING":
+            out.append("WARN: property status %s %s: %s" % (state, name, detail))
+        elif state == "NEEDS_SETUP":
+            out.append("property status %s %s: %s" % (state, name, detail))
+        else:
+            out.append("property status %s %s: %s" % (state, name, detail))
+    out += pbt_setup_task_lines(rows)
+    return out
+
+
+def _ask(prompt):
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return None
+
+
+def _yes(ans):
+    return ans is not None and ans.lower() in ("y", "yes")
+
+
+def cmd_pbt_setup(argv):
+    """factory-rules --pbt-setup [--interactive|--non-interactive] [--offer]: the guided setup that
+    factory-init --properties runs. It prints install commands and never installs a tool."""
+    interactive = "--interactive" in argv and "--non-interactive" not in argv
+    if "--interactive" not in argv and "--non-interactive" not in argv:
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    rows = pbt_status()
+    if "--offer" in argv:
+        # Offered by an interactive factory-init: ask only when something is missing or not set up.
+        todo = [r for r in rows if r[2] != "READY"]
+        ui_open = any(r[0] == "bombadil" and r[2] == "NEEDS_SETUP" for r in rows)
+        if not interactive or (not todo and not ui_open):
+            return 0
+        print("properties: guided property-testing setup is available (%d item(s) missing or not set up)." % len(todo))
+        if not _yes(_ask("Run the guided property-testing setup now? [y/N] ")):
+            print("properties: skipped. Run %s later." % PBT_SETUP_CMD)
+            return 0
+    print("properties: guided property-testing setup (%s)" % ("interactive" if interactive else "non-interactive"))
+    if not rows:
+        print("properties: no language with a property library found")
+    for lang, name, state, detail in rows:
+        print("properties: %s %s: %s" % (state if state != "READY" else "OK", name, detail))
+    if not os.path.isdir(".factory"):
+        print("properties: .factory is missing; run factory-init first. Nothing written.")
+        return 0
+    for lang, name, state, detail in rows:
+        if state != "MISSING":
+            continue
+        if not interactive:
+            continue
+        while True:
+            ans = _ask("%s is missing. Install it in another terminal, then press Enter to re-check (s = skip): " % name)
+            if ans is None or ans.lower() == "s":
+                print("properties: %s skipped" % name)
+                break
+            _, ver, _, _ = pbt_library(lang, ".")
+            if lang == "bombadil" and not ver:
+                try:
+                    ver = json.loads(read(os.path.join("node_modules", BOMBADIL_PKG, "package.json")))["version"]
+                except (ValueError, KeyError, TypeError):
+                    ver = None
+            if ver:
+                print("properties: PASS %s %s is installed" % (name, ver))
+                break
+            print("properties: %s is still MISSING" % name)
+    # Guided Bombadil setup: only for a web UI, only on a terminal, only when the file is missing.
+    if interactive and os.path.exists("package.json") and web_ui(".") \
+            and not os.path.exists(os.path.join(".factory", "bombadil.txt")):
+        if _yes(_ask("Configure .factory/bombadil.txt for the web UI (%s)? [y/N] " % web_ui("."))):
+            url = _ask("Local app URL (for example http://localhost:3000): ") or ""
+            mode = (_ask("Browser mode: own (headless Chrome) or session (an authenticated tab) [own]: ") or "own").lower() or "own"
+            spec = _ask("Spec path (optional, for example bombadil/app.ts): ") or ""
+            lines = ["# .factory/bombadil.txt: the web UI property setup (Bombadil)", "url: %s" % url,
+                     "browser: %s" % mode]
+            if spec:
+                lines.append("spec: %s" % spec)
+            text = "\n".join(lines) + "\n"
+            _, errs = ui_check(text, ".factory/bombadil.txt")
+            # A spec that does not exist yet is written later by the property setup task: note it, do not refuse.
+            later = [e for e in errs if e[0].startswith("spec ") and e[0].endswith(" does not exist")]
+            errs = [e for e in errs if e not in later]
+            print("properties: preview of .factory/bombadil.txt:")
+            for l in lines:
+                print("  | " + l)
+            for e in later:
+                print("properties: note: %s. The property setup task writes it later." % e[0])
+            if errs:
+                for e in errs:
+                    print("properties: .factory/bombadil.txt would be wrong: %s (suggestion: %s). Nothing written." % e)
+            elif _yes(_ask("Write .factory/bombadil.txt as shown? [y/N] ")):
+                with factory_lock.safe_open_write(os.path.join(".factory", "bombadil.txt"), "w", root=os.getcwd()) as f:
+                    f.write(text)
+                print("properties: wrote .factory/bombadil.txt")
+                p = subprocess.run([sys.executable, os.path.abspath(__file__), "--ui", "--preflight"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   universal_newlines=True)
+                print("properties: factory-rules --ui --preflight (exit %d):" % p.returncode)
+                for l in p.stdout.splitlines():
+                    print("  | " + l)
+            else:
+                print("properties: .factory/bombadil.txt not written")
+    # Optional .factory/property-seed.
+    seedf = os.path.join(".factory", "property-seed")
+    if not os.path.exists(seedf):
+        if interactive:
+            ans = _ask("Create .factory/property-seed with the seed %d? [y/N] " % DEFAULT_SEED)
+            if _yes(ans) or (ans or "").isdigit():
+                val = ans if (ans or "").isdigit() else str(DEFAULT_SEED)
+                with factory_lock.safe_open_write(seedf, "w", root=os.getcwd()) as f:
+                    f.write(val + "\n")
+                print("properties: wrote .factory/property-seed (%s)" % val)
+            else:
+                print("properties: .factory/property-seed not written (the default seed %d is used)" % DEFAULT_SEED)
+        else:
+            print("properties: .factory/property-seed is not present (optional; the default seed %d is used). "
+                  "Run %s on a terminal to create it." % (DEFAULT_SEED, PBT_SETUP_CMD))
+    if not interactive:
+        miss = [r for r in pbt_status() if r[2] == "MISSING"]
+        if miss:
+            print("properties: install each missing tool yourself, then run %s again." % PBT_SETUP_CMD)
+    print("properties: .factory/required-tools.txt is not changed (property tools never fail the gate when missing).")
+    for l in pbt_status_lines():
+        print(l)
+    return 0
+
+def cmd_libs(plan):
+    """Print each missing property library and its install command. Never install."""
+    seen, missing = set(), 0
+    for r, ids in plan:
+        for i in ids:
+            lang = lang_of(i)
+            if not lang:
+                continue
+            root = project_root(i.split("::")[0], lang)
+            if (lang, root) in seen:
+                continue
+            seen.add((lang, root))
+            name, ver, inst, tool = library(lang, root)
+            if ver:
+                print("properties: %s %s found for %s in %s (%s)" % (name, ver, label(lang), root, tool))
+            else:
+                missing += 1
+                print("properties: " + missing_text(name, lang, root, inst))
+    top = []
+    if any(os.path.exists(f) for f in ROOT_FILES["python"]):
+        top.append("python")
+    if os.path.exists("package.json"):
+        top.append("typescript" if os.path.exists("tsconfig.json") else "javascript")
+    if any(os.path.exists(f) for f in ROOT_FILES["java"]):
+        top.append("java")
+    if os.path.exists("Cargo.toml"):
+        top.append("rust")
+    if os.path.exists("go.mod"):
+        top.append("go")
+    if os.path.exists("package.json") and web_ui("."):
+        top.append("bombadil")      # version 4.3: a JS or TS web UI gets Bombadil for its UI properties
+    for lang in top:
+        if (lang, ".") in seen or (lang == "typescript" and ("javascript", ".") in seen) or (lang == "javascript" and ("typescript", ".") in seen):
+            continue
+        seen.add((lang, "."))
+        name, ver, inst, tool = library(lang, ".")
+        if ver:
+            print("properties: %s %s found for %s (%s)" % (name, ver, label(lang), tool))
+        else:
+            print("properties: " + missing_text(name, lang, ".", inst).replace(" (folder .)", ""))
+    if os.path.exists("package.json") and web_ui("."):
+        print("properties: web UI found (%s in package.json): write its UI properties in bombadil/<area>.ts "
+              "(the rule-properties skill). %s" % (web_ui("."), BROWSER_NEED))
+        conf, err = ui_config()
+        print("properties: Bombadil %s" % (err or "setup file %s: url %s" % (conf["_path"], conf["url"])))
+    if not seen:
+        print("properties: no language with a property library found")
+    if os.path.exists("go.mod"):
+        name, ver, inst, tool = go_library(".")
+        if ver:
+            print("properties: rapid %s found for go (%s)" % (ver, tool))
+        else:
+            print("properties: " + missing_text(name, "go", ".", inst).replace(" (folder .)", ""))
+    # Version 4.6: the three-state property status.
+    for l in pbt_status_lines():
+        print(l)
+    return 0
+
+
+
+# ---- 4.3: no repeated work in the tasks of one spec (Dec 12, 2026) ------------------
+# "Sequential tasks do not contain steps that were completed by a previous task."
+PLAN_NEAR = 0.9
+
+
+def _plan_norm(t):
+    t = re.sub(r"`", "", t.strip().lower())
+    t = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", t)
+    return re.sub(r"\s+", " ", t).strip(" .;:")
+
+
+def _plan_value(v):
+    v = v.strip()
+    if not v or "<" in v or v.lower().startswith(("none", "example")):
+        return ""
+    return v
+
+
+def _plan_order(tid):
+    m = re.search(r"(\d+)$", tid)
+    return (int(m.group(1)) if m else 10 ** 6, tid)
+
+
+def plan_parse(tid, text):
+    """One task file -> {id, spec, steps, pairs, tests, props}. Placeholders and examples are ignored."""
+    t = {"id": tid, "spec": "", "steps": [], "pairs": [], "tests": [], "props": [],
+         "lines": None, "lines_raw": None, "files": [], "kind": None, "own": None, "boundary": None, "owasp": None,
+         "cmds": [], "pin": None, "unit": []}
+    sec, files, changes = "", [], []
+    for raw in text.splitlines():
+        l = raw.strip()
+        m = re.match(r"^OWASP:\s*(.*?)(?:\s{2,}\(.*)?$", l)
+        if m and t["owasp"] is None:
+            t["owasp"] = m.group(1).strip()
+        m = re.match(r"^Spec:\s*(\S+)", l)
+        if m and not t["spec"]:
+            t["spec"] = "" if "<" in m.group(1) else m.group(1)
+        if l.startswith("## "):
+            sec = l[3:].strip().lower()
+            continue
+        if not l or "example:" in l.lower():
+            continue
+        if sec.startswith("steps") and re.match(r"^(?:[-*]|\d+[.)])\s+", l):
+            v = _plan_value(re.sub(r"^(?:[-*]|\d+[.)])\s+", "", l))
+            if v:
+                t["steps"].append(v)
+        m = re.match(r"^-?\s*Files:\s*(.*?)(?:\s{2,}\(.*)?$", l)
+        if m and _plan_value(m.group(1)):
+            files += [f.strip() for f in m.group(1).split(",") if f.strip()]
+        m = re.match(r"^-?\s*Add or change:\s*(.*)$", l)
+        if m and _plan_value(m.group(1)):
+            changes.append(m.group(1).strip())
+        m = re.match(r"^-?\s*New tests:\s*(.*)$", l)
+        if m and _plan_value(m.group(1)):
+            t["tests"] += [x.strip() for x in m.group(1).split(",") if x.strip()]
+        m = re.match(r"^-?\s*Lines:\s*(.*)$", l)
+        if m and t["lines_raw"] is None:
+            t["lines_raw"] = m.group(1).strip()
+            n = re.search(r"\d+", m.group(1))
+            if n and "<" not in m.group(1):
+                t["lines"] = int(n.group(0))
+        m = re.match(r"^-?\s*Kind:\s*(.*?)(?:\s{2,}\(.*)?$", l)
+        if m and t["kind"] is None:
+            t["kind"] = "" if m.group(1).strip().startswith("(") else m.group(1).strip()
+        m = re.match(r"^-?\s*Own test command:\s*(.*)$", l)
+        if m and t["own"] is None:
+            t["own"] = m.group(1).strip()
+        m = re.match(r"^-?\s*Boundary:\s*(.*)$", l)
+        if m and t["boundary"] is None:
+            t["boundary"] = m.group(1).strip()
+        m = re.match(r"^-?\s*Properties:\s*(.*)$", l)
+        if m and _plan_value(m.group(1)):
+            t["props"] += [x.strip() for x in m.group(1).split(",") if x.strip()]
+        # Version 4.5 (Dec 15, 2026, t241u): the verification commands of the task, for plan_verify_dups.
+        m = re.match(r"^-?\s*Pin(?: \(refactor only\))?:\s*(.*)$", l)
+        if m and t["pin"] is None and _plan_value(m.group(1)):
+            t["pin"] = m.group(1).strip()
+        m = re.match(r"^-?\s*Unit tests in:\s*(.*)$", l)
+        if m and _plan_value(m.group(1)):
+            t["unit"] += [x.strip() for x in m.group(1).split(",") if x.strip()]
+        if sec.startswith("tests") and not l.startswith(("-", "*")) and _plan_value(l) and l not in PLAN_EXAMPLE_CMDS:
+            t["cmds"].append(l)
+    if t["own"] and _plan_value(t["own"]):
+        t["cmds"].append(t["own"])
+    t["files"] = sorted(set(files))
+    for c in changes:
+        for f in (files or ["(no file)"]):
+            t["pairs"].append("%s: %s" % (f, c))
+    return t
+
+
+# Version 4.5 (t241u): the example commands of the task template. A copy of them is not a verification step.
+PLAN_EXAMPLE_CMDS = {"./gradlew test --tests 'com.acme.parser.ParserTest'", "./mvnw -Dtest=ParserTest test",
+                     "uv run pytest tests/test_parser.py", "npm run test -- parser", "cargo nextest run parser",
+                     "helm template charts/app -f charts/app/values.yaml | kubeconform -strict -summary -"}
+PLAN_FULL_RE = re.compile(r"factory-gate full|full regression|full test suite|whole test suite|run all (?:the )?tests|"
+                          r"all tests again|every test again|the entire (?:test )?suite", re.I)
+PLAN_AGAIN_RE = re.compile(r"\b(?:re-?run|re-?runs|re-?verify|re-?verifies|re-?test|re-?check|run again|runs again|"
+                           r"verify again|check again|test again|again)\b", re.I)
+PLAN_VERIFY_RE = re.compile(r"\b(?:test|tests|verify|verifies|check|checks|run|runs|gate|regression|assert)\b", re.I)
+PLAN_TESTPATH_RE = re.compile(r"[\w./-]*(?:test|spec)[\w./-]*\.(?:py|[cm]?[jt]sx?|rs|go|kt|java|rb)\b|"
+                              r"--tests\s+'?([\w.$*]+)'?|-Dtest=([\w.$*,]+)", re.I)
+
+
+def _plan_cmd(c):
+    s = re.sub(r"\s+", " ", re.sub(r"[`]", "", c.strip())).strip(" .;")
+    return re.sub(r"(?i)(--frozen|--no-sync)(?=\s|$)", lambda m: m.group(1).lower(), s)
+
+
+def _plan_test_refs(cmd):
+    out = set()
+    for m in PLAN_TESTPATH_RE.finditer(cmd):
+        v = m.group(1) or m.group(2) or m.group(0)
+        out.add(v.strip("'\"").lower())
+    return out
+
+
+def plan_verify_dups(tasks):
+    """Version 4.5 (Dec 15, 2026, t241u): duplicate verification in a plan. Returns (task ID, 'plan: DUP ...').
+    Each task verifies only its own new work, one time. The verifier runs factory-gate full (the one full regression)
+    for each task; a later task never runs again the tests or the checks of an earlier task on code that it does not
+    change."""
+    out = []
+    order = sorted(tasks, key=lambda t: (t["spec"] or "", _plan_order(t["id"])))
+    ids = set(t["id"] for t in tasks)
+    seen = {}   # command -> first task ID
+    for i, t in enumerate(order):
+        tid = t["id"]
+        mine = set(f.lower() for f in t["files"]) | set(u.lower() for u in t["unit"])
+        cmds = []
+        for c in t["cmds"] + ([t["pin"]] if t["pin"] else []):
+            n = _plan_cmd(c)
+            if n and n not in cmds:
+                cmds.append(n)
+        for n in cmds:
+            if PLAN_FULL_RE.search(n):
+                out.append((tid, 'plan: DUP %s verification: "%s" is a full regression. The verifier runs factory-gate full one time for each task; a task lists only the command of its own new tests.' % (tid, n)))
+                continue
+            if n in seen and seen[n] != tid:
+                out.append((tid, 'plan: DUP %s verification: the command "%s" is also a verification step of %s. Two tasks never verify the same thing: keep it in one task, or give this task its own test command.' % (tid, n, seen[n])))
+            else:
+                seen.setdefault(n, tid)
+            for e in order[:i]:
+                if e["spec"] != t["spec"]:
+                    continue
+                theirs = set(f.lower() for f in e["files"]) | set(u.lower() for u in e["unit"])
+                for ref in sorted(_plan_test_refs(n)):
+                    hit = [f for f in theirs if f == ref or f.endswith("/" + ref) or ref.endswith("/" + f)
+                           or (("/" not in ref and "." in ref) and os.path.splitext(os.path.basename(f))[0].lower() == ref.split(".")[-1])]
+                    if hit and not any(f == ref or f.endswith("/" + ref) or ref.endswith("/" + f) for f in mine):
+                        out.append((tid, 'plan: DUP %s verification: "%s" runs the tests of %s (%s), and %s does not change that code. Those tests passed when %s was approved, and factory-gate full runs them again as the one regression check.' % (tid, n, e["id"], hit[0], tid, e["id"])))
+                        break
+        steps_seen = set()
+        for st in t["steps"]:
+            ns = _plan_norm(st)
+            if PLAN_FULL_RE.search(st):
+                out.append((tid, 'plan: DUP %s verification: the step "%s" is a full regression. The verifier runs it one time for each task (factory-gate full); drop the step.' % (tid, st)))
+            elif PLAN_AGAIN_RE.search(st) and PLAN_VERIFY_RE.search(st) and (
+                    any(x != tid and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(x), st) for x in ids)
+                    or re.search(r"\b(?:earlier|previous|prior|done) tasks?\b|\bT-(?:[a-z0-9][a-z0-9-]*-)?\d+\b", st, re.I)):
+                out.append((tid, 'plan: DUP %s verification: the step "%s" verifies earlier work again. A done task is verified; write "Builds on:" instead.' % (tid, st)))
+            elif ns in steps_seen and PLAN_VERIFY_RE.search(st):
+                out.append((tid, 'plan: DUP %s verification: the step "%s" is in the task two times.' % (tid, st)))
+            steps_seen.add(ns)
+    return out
+
+
+def plan_dups(tasks):
+    """tasks: parsed tasks. Returns DUP lines: a later task of the same spec repeats earlier work."""
+    out = []
+    by = {}
+    for t in tasks:
+        if t["spec"]:
+            by.setdefault(t["spec"], []).append(t)
+    for spec in sorted(by):
+        group = sorted(by[spec], key=lambda t: _plan_order(t["id"]))
+        for i, t in enumerate(group):
+            for e in group[:i]:
+                for kind, label in (("steps", "step"), ("pairs", "file and change"), ("tests", "new test"), ("props", "property")):
+                    for v in t[kind]:
+                        nv = _plan_norm(v)
+                        for ev in e[kind]:
+                            ne = _plan_norm(ev)
+                            same = nv == ne
+                            near = (not same and kind == "steps" and len(nv) >= 12 and
+                                    difflib.SequenceMatcher(None, nv, ne).ratio() >= PLAN_NEAR)
+                            if same or near:
+                                out.append((t["id"], 'plan: DUP %s %s "%s" %s %s %s "%s" (spec %s). The planner merges or drops it before the user approves.' % (
+                                    t["id"], label, v, "repeats" if same else "is nearly the same as", e["id"], label, ev, spec)))
+                                break
+    return out
+
+
+KINDS = ("behavior", "test-infrastructure", "configuration")
+
+
+def _plan_real(v):
+    v = (v or "").strip()
+    return bool(v) and "<" not in v and not v.lower().startswith(("none", "example", "tbd"))
+
+
+def plan_sizes(tasks, targets):
+    """Version 4.3 task size rule. tasks: all parsed tasks; targets: set of task IDs to check.
+    Returns (fail lines, warn lines) as (task ID, text)."""
+    fails, warns = [], []
+    by = {}
+    for t in tasks:
+        if t["spec"]:
+            by.setdefault(t["spec"], []).append(t)
+    for t in tasks:
+        if t["id"] not in targets:
+            continue
+        i = t["id"]
+        group = sorted(by.get(t["spec"], [t]), key=lambda x: _plan_order(x["id"]))
+        if t["lines"] is None:
+            fails.append((i, 'plan: SIZE %s: no "Lines: about <n>" line (the changed lines with the tests; 150 to 250, 300 at most). The planner adds it.' % i))
+        elif t["lines"] > TASK_LINES_MAX:
+            fails.append((i, "plan: SIZE %s: about %d changed lines is over the limit of %d. Split at a boundary where each part has its own test command, never by file count." % (i, t["lines"], TASK_LINES_MAX)))
+        elif t["lines"] > TASK_LINES_TARGET:
+            warns.append((i, "plan: WARN %s: about %d changed lines is over the target of %d (the limit is %d). Keep it only when it is one behavior with no boundary that can be checked alone." % (i, t["lines"], TASK_LINES_TARGET, TASK_LINES_MAX)))
+        elif t["lines"] < 60 and len(group) > 1:
+            warns.append((i, "plan: WARN %s: only about %d changed lines in a spec of %d tasks. Merge it with its neighbor task unless it has its own test command and a real boundary." % (i, t["lines"], len(group))))
+        if len(t["files"]) > TASK_FILES_MAX:
+            fails.append((i, "plan: SIZE %s: %d files is over the limit of %d. Split at a verifiable boundary, never by file count." % (i, len(t["files"]), TASK_FILES_MAX)))
+        elif not t["files"]:
+            fails.append((i, 'plan: SIZE %s: no "Files:" line.' % i))
+        if not _plan_real(t["own"]):
+            fails.append((i, 'plan: SIZE %s: no "Own test command:" (one command that checks only this task).' % i))
+        else:
+            for e in group:
+                if e["id"] != i and _plan_order(e["id"]) < _plan_order(i) and _plan_real(e["own"]) and _plan_norm(e["own"]) == _plan_norm(t["own"]):
+                    fails.append((i, 'plan: SIZE %s: the own test command "%s" is the same as the one of %s. Then they are one behavior: merge them, or give each task a command that checks only that task.' % (i, t["own"], e["id"])))
+                    break
+        k = (t["kind"] or "").strip().lower()
+        if not _plan_real(t["kind"]):
+            fails.append((i, 'plan: SIZE %s: no "Kind:" line (one of: %s).' % (i, ", ".join(KINDS))))
+        elif re.search(r"[,+&/|]|\band\b|\bor\b", k) or k not in KINDS:
+            fails.append((i, 'plan: SIZE %s: Kind "%s" is not one of: %s. One task has one kind of change; the tests of its own behavior stay in the same task.' % (i, t["kind"], ", ".join(KINDS))))
+        elif k != "configuration":
+            hit = next((f for f in t["files"] if any(match(x, f) for x in LANE_BUILD)), None)
+            if hit:
+                fails.append((i, 'plan: SIZE %s: the file %s is a configuration or build file, but the Kind is %s. Do not mix kinds in one task: put it in its own configuration task.' % (i, hit, k)))
+        if len(group) > 2 and group.index(t) > 0 and not _plan_real(t["boundary"]):
+            fails.append((i, 'plan: SIZE %s: spec %s has %d tasks. One connected change is 1 or 2 tasks. A task after the first needs a "Boundary:" line that names the separate behavior that it checks alone.' % (i, t["spec"], len(group))))
+    return fails, warns
+
+
+# ---- version 4.4 (Dec 15, 2026): the OWASP line of each task ----
+OWASP_IDS = tuple("A%02d" % i for i in range(1, 11)) + tuple("LLM%02d" % i for i in range(1, 11))
+
+
+def owasp_items(value):
+    """The OWASP: value -> (items, error). "none" -> ([], None). Items: A01..A10 (Top 10:2025) and
+    LLM01..LLM10 (Top 10 for LLM Applications 2026)."""
+    v = (value or "").strip()
+    if not v or "<" in v:
+        return None, "no OWASP: line"
+    if v.lower() == "none":
+        return [], None
+    items = [x.strip().upper() for x in re.split(r"[,\s]+", v) if x.strip()]
+    bad = [x for x in items if x not in OWASP_IDS]
+    if bad or not items:
+        return None, "unknown OWASP item %s" % ", ".join(bad or [v])
+    return sorted(set(items), key=OWASP_IDS.index), None
+
+
+def owasp_skills(items):
+    """The OWASP skills that a task loads: owasp-web for an A item, owasp-llm for an LLM item, none for OWASP: none."""
+    out = []
+    if any(i.startswith("A") for i in items or []):
+        out.append("owasp-web")
+    if any(i.startswith("LLM") for i in items or []):
+        out.append("owasp-llm")
+    return out
+
+
+def plan_owasp(tasks, targets):
+    """(fail lines, warn lines): a draft task needs a valid OWASP: line. OWASP: none is allowed (Dec 15,
+    2026); with a high-risk path it gives a WARN line only."""
+    fails, warns = [], []
+    risk = lane_risk_patterns()
+    for t in tasks:
+        if t["id"] not in targets:
+            continue
+        items, err = owasp_items(t.get("owasp"))
+        if err:
+            fails.append((t["id"], 'plan: OWASP %s: %s. Write "OWASP: <items>" (A01 to A10, LLM01 to LLM10, comma separated) or "OWASP: none".' % (t["id"], err)))
+        elif not items:
+            hit = next((f for f in t["files"] if any(match(x, f) for x in risk)), None)
+            if hit:
+                warns.append((t["id"], "plan: WARN %s: OWASP: none, but %s is a high-risk path. Check that no OWASP item applies." % (t["id"], hit)))
+    return fails, warns
+
+
+
+def cmd_skills(argv):
+    """factory-rules --skills TASKFILE --role builder|verifier [--resolve]: deterministic skill list (4.6)."""
+    role = None
+    resolve = False
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--role":
+            if i + 1 >= len(argv):
+                sys.stderr.write("usage: factory-rules --skills TASKFILE --role builder|verifier [--resolve]\n")
+                return 2
+            role = argv[i + 1]
+            i += 2
+        elif a == "--resolve":
+            resolve = True
+            i += 1
+        elif a.startswith("-"):
+            sys.stderr.write("factory-rules: unknown option %s for --skills\n" % a)
+            return 2
+        else:
+            pos.append(a)
+            i += 1
+    if len(pos) != 1 or role not in ("builder", "verifier"):
+        sys.stderr.write("usage: factory-rules --skills TASKFILE --role builder|verifier [--resolve]\n")
+        return 2
+    taskfile = pos[0]
+    # PO-2: walk every component from repo root to leaf and verify realpath stays inside repo root
+    real_root = os.path.realpath(os.getcwd())
+    def _check_safe(p):
+        abs_p = os.path.abspath(p)
+        try:
+            rel = os.path.relpath(abs_p, real_root)
+        except ValueError:
+            return False
+        if rel == ".." or rel.startswith(".." + os.sep) or os.path.isabs(rel):
+            return False
+        cur = real_root
+        if rel != ".":
+            for part in rel.split(os.sep):
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    return False
+        rp = os.path.realpath(cur)
+        return rp == real_root or rp.startswith(real_root + os.sep)
+    if not _check_safe(".factory") or not _check_safe(taskfile):
+        sys.stderr.write("factory-rules: refused symlink or path outside repo root\n")
+        return 1
+    if not os.path.isfile(taskfile):
+        sys.stderr.write("factory-rules: task file not found: %s\n" % taskfile)
+        return 1
+    raw = read(taskfile) or ""
+    t = plan_parse("task", raw)
+    items, err = owasp_items(t.get("owasp"))
+    if err:
+        sys.stderr.write("factory-rules: %s in %s\n" % (err, taskfile))
+        return 1
+    owasp_sk = owasp_skills(items)
+    has_bombadil = _check_safe(".factory/bombadil.txt") and os.path.isfile(".factory/bombadil.txt")
+    has_load = _check_safe(".factory/load.txt") and os.path.isfile(".factory/load.txt")
+    has_br = bool(re.search(r"^Rules:\s*.*\bBR-\d+\b", raw, re.M | re.I))
+    is_bug = bool(re.search(r"^Type:\s*bug\b", raw, re.M | re.I))
+    is_blast = bool(re.search(r"^Blast:\s*yes\b", raw, re.M | re.I))
+
+    # Read active stacks from .factory/languages (4.6 lang-context-filter + lang-best-practices-skills)
+    _CANON_STACKS = ("python", "java", "js-ts", "rust", "go", "web-ui", "docker", "helm", "k8s")
+    _PBT_LANGS = ("python", "java", "js-ts", "rust", "go")
+    active_stacks = []
+    if _check_safe(".factory/languages") and os.path.isfile(".factory/languages"):
+        for _ln in (read(".factory/languages") or "").splitlines():
+            _s = _ln.strip().lower()
+            if _s and not _s.startswith("#") and _s in _CANON_STACKS and _s not in active_stacks:
+                active_stacks.append(_s)
+    elif _check_safe(".opencode/opencode.json") and os.path.isfile(".opencode/opencode.json"):
+        try:
+            _oc = json.loads(read(".opencode/opencode.json") or "{}")
+            for _inst in _oc.get("instructions", []):
+                _m = re.search(r"standards/langs/([a-z0-9-]+)\.md$", str(_inst))
+                if _m and _m.group(1) in _CANON_STACKS and _m.group(1) not in active_stacks:
+                    active_stacks.append(_m.group(1))
+        except Exception:
+            pass
+    active_pbt = [s for s in active_stacks if s in _PBT_LANGS]
+
+    skills = []
+    judge = []
+    def _add_sk(name):
+        if name not in skills:
+            skills.append(name)
+
+    if role == "builder":
+        _add_sk("factory-gate")
+        for _st in active_stacks:
+            _add_sk("best-practices-%s" % _st)
+        if has_br:
+            _add_sk("rule-properties")
+            for _lg in active_pbt:
+                _add_sk("rule-properties-%s" % _lg)
+        if resolve:
+            _add_sk("resolving-merge-conflicts")
+        for s in owasp_sk:
+            _add_sk(s)
+        if is_bug:
+            judge.append("tdd (Type: bug; add if task names a cheap local test target)")
+        if has_bombadil:
+            judge.append("ui-properties (.factory/bombadil.txt exists; add if task changes web UI)")
+        if active_pbt:
+            cl_extra = ", ".join("concurrency-load-%s" % lg for lg in active_pbt)
+            judge.append("concurrency-load, %s (add if lane line said LOAD needed or task touches shared state of a rule)" % cl_extra)
+        else:
+            judge.append("concurrency-load (add if lane line said LOAD needed or task touches shared state of a rule)")
+    else:
+        _add_sk("factory-gate")
+        for _st in active_stacks:
+            _add_sk("best-practices-%s" % _st)
+        _add_sk("rule-properties")
+        for _lg in active_pbt:
+            _add_sk("rule-properties-%s" % _lg)
+        for s in ("diagnosing-bugs", "code-review", "test-behavior"):
+            _add_sk(s)
+        if has_bombadil:
+            _add_sk("ui-properties")
+        if has_load:
+            _add_sk("concurrency-load")
+            for _lg in active_pbt:
+                _add_sk("concurrency-load-%s" % _lg)
+        if is_blast:
+            _add_sk("blast-radius")
+        for s in owasp_sk:
+            _add_sk(s)
+
+    print("role: %s" % role)
+    print("skills: %s" % (", ".join(skills) if skills else "none"))
+    print("judge: %s" % ("; ".join(judge) if judge else "none"))
+    return 0
+
+
+def cmd_owasp_skills(argv):
+    """factory-rules --owasp-skills TASKFILE: the OWASP skills of one task (4.4). Exit 1: no valid OWASP: line."""
+    if len(argv) != 1:
+        sys.stderr.write("usage: factory-rules --owasp-skills TASKFILE\n")
+        return 2
+    t = plan_parse("task", read(argv[0]) or "")
+    items, err = owasp_items(t.get("owasp"))
+    if err:
+        print("owasp: %s in %s" % (err, argv[0]))
+        return 1
+    print("owasp: %s" % (", ".join(items) if items else "none"))
+    print("skills: %s" % (", ".join(owasp_skills(items)) or "none"))
+    return 0
+
+
+def cmd_plan_check(argv):
+    task = None
+    if "--task" in argv:
+        k = argv.index("--task")
+        if k + 1 >= len(argv):
+            sys.stderr.write("factory-rules: --task needs a task ID\n")
+            return 2
+        task = argv[k + 1]
+        argv = argv[:k] + argv[k + 2:]
+    dirs = argv or [".factory/approved", ".factory/tasks"]
+    files = {}
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".md") and f != "TEMPLATE.md" and not f.startswith("BRC-"):
+                files[f[:-3]] = os.path.join(d, f)   # a later DIR wins: the draft in .factory/tasks
+    tasks = [plan_parse(tid, read(p) or "") for tid, p in sorted(files.items())]
+    # A task is checked for size when it is a draft (in .factory/tasks or in a DIR that you give), or the named task.
+    # A task that the user approved before 4.3 is not measured again.
+    if argv:
+        targets = set(files)
+    else:
+        approved_only = set(f[:-3] for f in (os.listdir(".factory/approved") if os.path.isdir(".factory/approved") else []))
+        draft = set(f[:-3] for f in (os.listdir(".factory/tasks") if os.path.isdir(".factory/tasks") else []))
+        targets = set(files) - (approved_only - draft)
+    if task is not None:
+        targets = set([task])
+    dups = [l for tid, l in plan_dups(tasks) + plan_verify_dups(tasks) if task is None or tid == task]
+    # Version 4.6: the property status (MISSING, NEEDS_SETUP, READY). It never changes the exit code.
+    for l in pbt_status_lines():
+        print(l)
+    sf, sw = plan_sizes(tasks, targets)
+    of, ow = plan_owasp(tasks, targets)
+    sw = sw + ow
+    for tid, l in sw:
+        print(l)
+    for l in dups:
+        print(l)
+    for tid, l in sf + of:
+        print(l)
+    if dups or sf or of:
+        if of:
+            print("plan: %d OWASP line(s). Each task names its OWASP items or says OWASP: none (version 4.4)." % len(of))
+        if dups:
+            print("plan: %d DUP line(s). Each task holds only new work; an earlier task already did this." % len(dups))
+        if sf:
+            print("plan: %d SIZE line(s). One task is one behavior with its own test command, 150 to 250 changed lines with the tests, at most 300 lines and 5 files, one kind of change." % len(sf))
+        return 1
+    print("plan: OK (%d task file(s); the size rule holds, each task has its OWASP line, no task repeats the work of an earlier task of its spec, and no task repeats a verification)" % len(tasks))
+    return 0
+
+
+def cmd_split_check(argv):
+    """factory-rules --split-check LINES VERDICT: the split on failure rule (4.3)."""
+    if len(argv) != 2 or not argv[0].isdigit() or argv[1] not in ("CHANGES", "GATE-FAIL"):
+        sys.stderr.write("usage: factory-rules --split-check CHANGED_LINES CHANGES|GATE-FAIL\n")
+        return 2
+    n = int(argv[0])
+    if n > SPLIT_ON_FAILURE_LINES:
+        print("split: yes. The task has %d changed lines (over %d) and got %s. Before the rework, the planner splits the remaining work at a boundary where each part has its own test command. The approved tasks stay approved; the new tasks hold only new work (factory-rules --plan-check)." % (n, SPLIT_ON_FAILURE_LINES, argv[1]))
+    else:
+        print("split: no. The task has %d changed lines (%d or fewer): rework it as it is." % (n, SPLIT_ON_FAILURE_LINES))
+    return 0
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    rc, top = git(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        sys.stderr.write("factory-rules: not in a git work tree.\n")
+        return 2
+    os.chdir(top.strip())
+    a = argv[0]
+    if a == "--init":
+        try:
+            owner_name = factory_lock.git_user_name(required=True)
+        except RuntimeError as e:
+            sys.stderr.write("factory-rules: %s\n" % e)
+            return 1
+        sys.stdout.write(TEMPLATE % owner_name)
+        return 0
+    if a in ("--for", "--tests"):
+        if len(argv) < 2:
+            sys.stderr.write("factory-rules: give one or more paths\n")
+            return 2
+        return cmd_for(argv[1:], tests_only=(a == "--tests"))
+    if a == "--paths":
+        _, rules, _ = load()
+        for r in active(rules):
+            for p in split_list(r.get("paths")):
+                print(p)
+        return 0
+    if a == "--validation":
+        return cmd_validation(argv[1:])
+    if a == "--properties":
+        return cmd_properties(argv[1:])
+    if a == "--ui":
+        return cmd_ui(argv[1:])
+    if a == "--lane":
+        return cmd_lane(argv[1:])
+    if a == "--split-check":
+        return cmd_split_check(argv[1:])
+    if a == "--plan-check":
+        return cmd_plan_check(argv[1:])
+    if a == "--pbt-setup":
+        return cmd_pbt_setup(argv[1:])
+    if a == "--owasp-skills":
+        return cmd_owasp_skills(argv[1:])
+    if a == "--skills":
+        return cmd_skills(argv[1:])
+    if a == "--check":
+        base = argv[argv.index("--base") + 1] if "--base" in argv and argv.index("--base") + 1 < len(argv) else None
+        return cmd_check(base, "--approval-only" in argv)
+    if a == "--render-brc" and len(argv) >= 2:
+        rules_file = argv[argv.index("--rules") + 1] if "--rules" in argv else RULES
+        try:
+            out = render(read(argv[1]) or "", read(rules_file) or "")
+            sys.stdout.write(sha(out) + "\n" if "--sha" in argv else out)
+        except ValueError as e:
+            sys.stderr.write("factory-rules: %s\n" % e)
+            return 1
+        return 0
+    if a == "--verify-break" and len(argv) >= 3:
+        check = argv[argv.index("--check") + 1] if "--check" in argv and argv.index("--check") + 1 < len(argv) else ""
+        return cmd_verify_break(argv[1], argv[2], check)
+    sys.stderr.write("factory-rules: unknown option %s (see --help)\n" % a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

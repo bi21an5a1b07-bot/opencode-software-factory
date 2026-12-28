@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-path: manage and verify the saved factory PATH list.
+
+Usage:
+  factory-path --refresh [--kit DIR] [--no-login-shell]
+      Build ~/.config/factory/path.sh from the kit bin, path.local, current shell PATH,
+      one-time login shell PATH, and known tool directories. Prints optional service env
+      commands (never runs them). Never installs tools.
+  factory-path --check
+      Check path.sh, rc staleness, global plugin link, repo plugins, and factory tools
+      (OK, NOT ON PATH, MISSING with install hint).
+  factory-path --print
+      Print the colon-separated safe PATH from path.sh (or fallback if absent).
+"""
+import os as _os
+import sys as _sys
+
+_ORIG_PATH = _os.environ.pop("_FACTORY_PATH_ORIG_PATH", None)
+if _ORIG_PATH is None:
+    _ORIG_PATH = _os.environ.get("PATH", "")
+
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+
+if _sys.version_info < (3, 14):  # version 4.5: the factory needs Python 3.14 or newer
+    import shutil as _sh, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _sh.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.environ["_FACTORY_PATH_ORIG_PATH"] = _ORIG_PATH
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-path: Python 3.14 or newer is necessary (this is %d.%d). Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n" % _sys.version_info[:2])
+    _sys.exit(2)
+
+import datetime
+import glob
+import os
+import shlex
+import subprocess
+import sys
+import factory_lock  # noqa: E402
+
+BEGIN_MARK = "__FP_BEGIN__"
+END_MARK = "__FP_END__"
+SYSTEM_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+CORE_REQUIRED = ("git", "jq", "wt", "python3.14")
+OPTIONAL_TOOLS = (
+    "opencode", "pi", "node", "uv", "ruff", "pytest", "cargo",
+    "gh", "glab", "gitleaks", "semgrep", "trivy", "hadolint", "shellcheck",
+)
+INSTALL_HINTS = {
+    "git": "brew install git",
+    "jq": "brew install jq",
+    "wt": "brew install worktrunk",
+    "python3.14": "brew install python@3.14 (or: uv python install 3.14)",
+    "opencode": "see OpenCode install docs",
+    "pi": "curl -fsSL https://pi.dev/install.sh | sh (or: npm install -g --ignore-scripts @earendil-works/pi-coding-agent)",
+    "node": "install Node.js 22.19 or newer",
+    "uv": "brew install uv",
+    "ruff": "brew install ruff (or: uv tool install ruff)",
+    "pytest": "uv tool install pytest",
+    "cargo": "install rustup from rustup.rs",
+    "gh": "brew install gh",
+    "glab": "brew install glab",
+    "gitleaks": "brew install gitleaks",
+    "semgrep": "brew install semgrep",
+    "trivy": "brew install trivy",
+    "hadolint": "brew install hadolint",
+    "shellcheck": "brew install shellcheck",
+}
+RC_FILES = (
+    ".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".profile",
+    os.path.join(".config", "fish", "config.fish"),
+)
+
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "factory")
+
+
+def opencode_config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "opencode")
+
+
+def path_file():
+    return os.path.join(config_dir(), "path.sh")
+
+
+def local_override_file():
+    return os.path.join(config_dir(), "path.local")
+
+
+def detect_kit(explicit_kit=""):
+    if explicit_kit:
+        return os.path.abspath(os.path.expanduser(explicit_kit))
+    env_kit = os.environ.get("FACTORY_KIT", "").strip()
+    if env_kit:
+        return os.path.abspath(os.path.expanduser(env_kit))
+    here_bin = os.path.dirname(os.path.realpath(__file__))
+    if os.path.basename(here_bin) == "bin":
+        return os.path.dirname(here_bin)
+    kp = os.path.join(config_dir(), "kit-path")
+    if os.path.isfile(kp):
+        try:
+            saved = open(kp, encoding="utf-8").read().strip()
+            if saved:
+                return os.path.abspath(os.path.expanduser(saved))
+        except OSError:
+            pass
+    return os.path.join(os.path.expanduser("~"), "factory-kit")
+
+
+def is_in_project_git_repo(path_str, kit_real):
+    """Return True if path_str is inside a git work tree other than kit_real."""
+    try:
+        cur = os.path.realpath(path_str)
+    except OSError:
+        cur = os.path.abspath(path_str)
+    while cur and cur != "/":
+        if os.path.exists(os.path.join(cur, ".git")):
+            if kit_real and cur == kit_real:
+                return False
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def clean_candidate(raw, kit_real, require_exists=True):
+    """Validate one directory candidate. Rejects empty, relative, ., .., and repo-internal dirs."""
+    if not raw or not isinstance(raw, str):
+        return None
+    d = raw.strip()
+    if not d or not d.startswith("/"):
+        return None
+    parts = d.split("/")
+    if "." in parts or ".." in parts:
+        return None
+    while d != "/" and d.endswith("/"):
+        d = d[:-1]
+    if require_exists and not os.path.isdir(d):
+        return None
+    if is_in_project_git_repo(d, kit_real):
+        return None
+    return d
+
+
+def resolve_nvm_bin(home):
+    nvm_dir = os.path.join(home, ".nvm")
+    alias_file = os.path.join(nvm_dir, "alias", "default")
+    versions_dir = os.path.join(nvm_dir, "versions", "node")
+    if not os.path.isfile(alias_file) or not os.path.isdir(versions_dir):
+        return []
+    try:
+        target = open(alias_file, encoding="utf-8").read().strip()
+    except OSError:
+        return []
+    seen = set()
+    while target and target not in seen:
+        seen.add(target)
+        cand_alias = os.path.join(nvm_dir, "alias", target)
+        if os.path.isfile(cand_alias):
+            try:
+                target = open(cand_alias, encoding="utf-8").read().strip()
+                continue
+            except OSError:
+                break
+        break
+    if not target:
+        return []
+    try:
+        entries = sorted(os.listdir(versions_dir), reverse=True)
+    except OSError:
+        return []
+    if target in ("node", "stable", "lts/*"):
+        for e in entries:
+            b = os.path.join(versions_dir, e, "bin")
+            if os.path.isdir(b):
+                return [b]
+        return []
+    pref = target if target.startswith("v") else "v" + target
+    for e in entries:
+        if e == pref or e.startswith(pref + "."):
+            b = os.path.join(versions_dir, e, "bin")
+            if os.path.isdir(b):
+                return [b]
+    return []
+
+
+def known_tool_dirs():
+    home = os.path.expanduser("~")
+    dirs = []
+    if sys.platform == "darwin":
+        dirs.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin"])
+    dirs.extend([
+        "/usr/local/bin",
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, "bin"),
+        os.path.join(home, ".cargo", "bin"),
+        os.path.join(home, "go", "bin"),
+        os.path.join(home, ".pyenv", "shims"),
+        os.path.join(home, ".local", "share", "mise", "shims"),
+        os.path.join(home, ".asdf", "shims"),
+        os.path.join(home, ".rbenv", "shims"),
+        os.path.join(home, ".volta", "bin"),
+        os.path.join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
+        os.path.join(home, "Library", "Application Support", "fnm", "aliases", "default", "bin"),
+    ])
+    dirs.extend(resolve_nvm_bin(home))
+    dirs.extend(sorted(glob.glob(os.path.join(home, ".sdkman", "candidates", "*", "current", "bin"))))
+    dirs.extend([
+        os.path.join(home, ".nix-profile", "bin"),
+        "/nix/var/nix/profiles/default/bin",
+        "/run/current-system/sw/bin",
+    ])
+    if sys.platform != "darwin":
+        dirs.extend(["/home/linuxbrew/.linuxbrew/bin", "/snap/bin"])
+    return dirs
+
+
+def extract_marked_path(text):
+    start = text.find(BEGIN_MARK)
+    if start < 0:
+        return []
+    start += len(BEGIN_MARK)
+    end = text.find(END_MARK, start)
+    if end < 0:
+        return []
+    raw = text[start:end].strip()
+    return [p for p in raw.split(":") if p]
+
+
+def capture_login_shell_path():
+    """Run the user's login shell once with a timeout to capture PATH. Returns (dirs, warnings)."""
+    shell = os.environ.get("SHELL", "").strip()
+    if not shell or not os.path.isfile(shell) or not os.access(shell, os.X_OK):
+        if sys.platform == "darwin" and os.path.isfile("/bin/zsh"):
+            shell = "/bin/zsh"
+        else:
+            shell = "/bin/bash"
+    base = os.path.basename(shell)
+    try:
+        timeout_sec = float(os.environ.get("FACTORY_PATH_LOGIN_TIMEOUT", "5"))
+    except ValueError:
+        timeout_sec = 5.0
+
+    if base == "zsh":
+        cmds = [[shell, "-lic", f"print -r -- {BEGIN_MARK}$PATH{END_MARK}"]]
+    elif base == "fish":
+        cmds = [[shell, "-lc", f"printf '{BEGIN_MARK}%s{END_MARK}\n' (string join : $PATH)"]]
+    elif base == "bash":
+        cmds = [
+            [shell, "-lic", f'printf "{BEGIN_MARK}%s{END_MARK}\n" "$PATH"'],
+            [shell, "-ic", f'printf "{BEGIN_MARK}%s{END_MARK}\n" "$PATH"'],
+        ]
+    else:
+        cmds = [[shell, "-lc", f'printf "{BEGIN_MARK}%s{END_MARK}\n" "$PATH"']]
+
+    found = []
+    warnings = []
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            warnings.append(f"WARN: login shell capture timed out after {timeout_sec:g}s ({' '.join(cmd[:2])})")
+            continue
+        except OSError as exc:
+            warnings.append(f"WARN: login shell capture failed ({exc})")
+            continue
+        extracted = extract_marked_path(proc.stdout)
+        if extracted:
+            found.extend(extracted)
+        elif proc.returncode != 0:
+            warnings.append(f"WARN: login shell exited {proc.returncode} ({' '.join(cmd[:2])})")
+    return found, warnings
+
+
+def read_local_overrides():
+    fp = local_override_file()
+    if not os.path.isfile(fp):
+        return []
+    out = []
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                out.append(s)
+    except OSError:
+        return []
+    return out
+
+
+def read_saved_path_file():
+    fp = path_file()
+    if not os.path.isfile(fp):
+        return None
+    dirs = []
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.rstrip("\r\n")
+                if s.startswith("dir=/"):
+                    dirs.append(s[4:])
+    except OSError:
+        return None
+    return dirs
+
+
+
+
+
+def _semantic_lines(text):
+    """Lines of path.sh without the generated timestamp comment."""
+    return [ln for ln in text.splitlines() if not ln.startswith("# factory-path v1")]
+
+
+def do_refresh(explicit_kit="", no_login_shell=False):
+    kit = detect_kit(explicit_kit)
+    kit_real = os.path.realpath(kit) if os.path.exists(kit) else os.path.abspath(kit)
+    home = os.path.expanduser("~")
+
+    entries = []
+    seen_real = {}
+    sources_used = []
+
+    def add_dir(raw, source_label):
+        cleaned = clean_candidate(raw, kit_real, require_exists=True)
+        if not cleaned:
+            return
+        real = os.path.realpath(cleaned)
+        if real in seen_real:
+            return
+        seen_real[real] = len(entries)
+        entries.append((cleaned, source_label))
+        if source_label not in sources_used:
+            sources_used.append(source_label)
+
+    # 1. Kit bin and ~/bin first (same order as C1)
+    add_dir(os.path.join(kit, "bin"), "kit-bin")
+    add_dir(os.path.join(home, "bin"), "home-bin")
+
+    # 2. Manual overrides from ~/.config/factory/path.local
+    for d in read_local_overrides():
+        add_dir(d, "path.local")
+
+    # 3. Current shell PATH (captured before factory_env loaded any prior path.sh)
+    for seg in _ORIG_PATH.split(os.pathsep):
+        add_dir(seg, "install-shell")
+
+    # 4. Login shell PATH (one-time capture with timeout)
+    if not no_login_shell and os.environ.get("FACTORY_PATH_NO_LOGIN_SHELL") != "1":
+        login_dirs, warns = capture_login_shell_path()
+        for w in warns:
+            sys.stderr.write(w + "\n")
+        for d in login_dirs:
+            add_dir(d, "login-shell")
+
+    # 5. Known tool directories that exist
+    for d in known_tool_dirs():
+        add_dir(d, "known-dirs")
+
+    # 6. Standard system dirs at the end if absent
+    for d in SYSTEM_DIRS:
+        add_dir(d, "system-dirs")
+
+    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    lines = [
+        f"# factory-path v1  generated {now_iso}  kit 4.5",
+        f"kit={kit}",
+        f"source={','.join(sources_used)}",
+    ]
+    for d, _src in entries:
+        lines.append(f"dir={d}")
+    content = "\n".join(lines) + "\n"
+
+    target = path_file()
+    # Idempotent: keep the existing file (content and mtime) when only the timestamp differs.
+    unchanged = False
+    if os.path.isfile(target):
+        try:
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                old_text = fh.read()
+            unchanged = _semantic_lines(old_text) == _semantic_lines(content)
+        except OSError:
+            unchanged = False
+    if unchanged:
+        print(f"factory-path: unchanged ({len(entries)} directories in {target})")
+    else:
+        factory_lock.safe_atomic_write(target, content, root=os.path.dirname(os.path.dirname(os.path.abspath(target))))
+        print(f"factory-path: wrote {len(entries)} directories to {target}")
+    for d, src_label in entries:
+        print(f"  {d}  ({src_label})")
+
+    joined = os.pathsep.join(d for d, _ in entries)
+    print("")
+    print("Optional (for OpenCode background service, PTY terminals, and local MCP servers):")
+    print(f"  opencode service set env PATH {shlex.quote(joined)}")
+    print("  opencode service restart")
+    return 0
+
+
+def find_python314_in_dirs(dirs):
+    for d in dirs:
+        for name in ("python3", "python3.14", "python3.15", "python3.16"):
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                try:
+                    rc = subprocess.run(
+                        [cand, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    ).returncode
+                    if rc == 0:
+                        return cand
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+    return None
+
+
+def find_tool_in_dirs(tool, dirs):
+    if tool == "python3.14":
+        return find_python314_in_dirs(dirs)
+    for d in dirs:
+        cand = os.path.join(d, tool)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_current_repo_root(kit_real):
+    cur = os.path.realpath(os.getcwd())
+    while cur and cur != "/":
+        if os.path.exists(os.path.join(cur, ".git")):
+            if kit_real and cur == kit_real:
+                return ""
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def do_check(explicit_kit=""):
+    kit = detect_kit(explicit_kit)
+    kit_real = os.path.realpath(kit) if os.path.exists(kit) else os.path.abspath(kit)
+    fp = path_file()
+    saved_raw = read_saved_path_file()
+
+    if saved_raw is None:
+        print(f"WARN: {fp} does not exist. Run: factory-path --refresh")
+        saved_dirs = []
+    else:
+        saved_dirs = []
+        for d in saved_raw:
+            c = clean_candidate(d, kit_real, require_exists=True)
+            if c and c not in saved_dirs:
+                saved_dirs.append(c)
+        print(f"OK path-file {fp} ({len(saved_dirs)} directories)")
+
+        try:
+            fp_mtime = os.path.getmtime(fp)
+            home = os.path.expanduser("~")
+            for rc_rel in RC_FILES:
+                rc_path = os.path.join(home, rc_rel)
+                if os.path.isfile(rc_path) and os.path.getmtime(rc_path) > fp_mtime:
+                    print(f"WARN: {fp} is older than {rc_path}; run: factory-path --refresh")
+        except OSError:
+            pass
+
+    plugin_link = os.path.join(opencode_config_dir(), "plugins", "factory-path.js")
+    if os.path.islink(plugin_link) and os.path.isfile(plugin_link):
+        print(f"OK plugin {plugin_link} -> {os.readlink(plugin_link)}")
+    elif os.path.isfile(plugin_link):
+        print(f"WARN: {plugin_link} exists but is not a link into the kit")
+    else:
+        print(f"WARN: global OpenCode plugin not linked ({plugin_link}). Run: factory-install")
+
+    repo_root = find_current_repo_root(kit_real)
+    repo_required = []
+    if repo_root:
+        rp_dir = os.path.join(repo_root, ".opencode", "plugins")
+        if os.path.isdir(rp_dir):
+            try:
+                for name in sorted(os.listdir(rp_dir)):
+                    if name.startswith("."):
+                        continue
+                    print(f"WARN: repo plugin in .opencode/plugins/{name} (can alter PATH for direct agent commands)")
+            except OSError:
+                pass
+        req_file = os.path.join(repo_root, ".factory", "required-tools.txt")
+        if os.path.isfile(req_file):
+            try:
+                for line in open(req_file, encoding="utf-8", errors="replace"):
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    tok = s.split()[0]
+                    if tok not in repo_required:
+                        repo_required.append(tok)
+            except OSError:
+                pass
+
+    saved_reals = {os.path.realpath(d) for d in saved_dirs if os.path.isdir(d)}
+    extra_dirs = []
+    for d in known_tool_dirs() + list(SYSTEM_DIRS):
+        c = clean_candidate(d, kit_real, require_exists=True)
+        if c and os.path.realpath(c) not in saved_reals:
+            extra_dirs.append(c)
+
+    required_set = set(CORE_REQUIRED) | set(repo_required)
+    all_tools = []
+    for t in list(CORE_REQUIRED) + repo_required + list(OPTIONAL_TOOLS):
+        if t not in all_tools:
+            all_tools.append(t)
+
+    req_fails = 0
+    for tool in all_tools:
+        found = find_tool_in_dirs(tool, saved_dirs)
+        if found:
+            print(f"OK {tool} {found}")
+            continue
+        other = find_tool_in_dirs(tool, extra_dirs)
+        if other:
+            print(f"NOT ON PATH {tool} {other} (run: factory-path --refresh)")
+            if tool in required_set:
+                req_fails += 1
+            continue
+        hint = INSTALL_HINTS.get(tool, "install it yourself and run: factory-path --refresh")
+        print(f"MISSING {tool} (install: {hint})")
+        if tool in required_set:
+            req_fails += 1
+
+    return 1 if req_fails > 0 else 0
+
+
+def do_print(explicit_kit=""):
+    kit = detect_kit(explicit_kit)
+    kit_real = os.path.realpath(kit) if os.path.exists(kit) else os.path.abspath(kit)
+    saved_raw = read_saved_path_file()
+    out = []
+    seen = set()
+    if saved_raw:
+        for d in saved_raw:
+            c = clean_candidate(d, kit_real, require_exists=False)
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+    else:
+        for d in [os.path.join(kit, "bin"), os.path.join(os.path.expanduser("~"), "bin")] + known_tool_dirs() + list(SYSTEM_DIRS):
+            c = clean_candidate(d, kit_real, require_exists=True)
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+    print(os.pathsep.join(out))
+    return 0
+
+
+def main(argv):
+    mode = ""
+    explicit_kit = ""
+    no_login = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--refresh", "--check", "--print"):
+            mode = a
+        elif a == "--kit" and i + 1 < len(argv):
+            explicit_kit = argv[i + 1]
+            i += 1
+        elif a == "--no-login-shell":
+            no_login = True
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            sys.stderr.write(f"factory-path: unknown option {a}\n")
+            return 2
+        i += 1
+
+    if mode == "--refresh":
+        return do_refresh(explicit_kit=explicit_kit, no_login_shell=no_login)
+    if mode == "--check":
+        return do_check(explicit_kit=explicit_kit)
+    if mode == "--print":
+        return do_print(explicit_kit=explicit_kit)
+
+    sys.stderr.write("usage: factory-path [--refresh | --check | --print]\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

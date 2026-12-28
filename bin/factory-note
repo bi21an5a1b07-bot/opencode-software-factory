@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-note: write a verdict note on the git notes ref "factory" (version 4.5, Dec 16, 2026, t264u).
+
+All worktrees of a repo share refs/notes/factory. git notes writes that ref with no check of its old value, so two
+notes that two requests write at the same time can lose one of them with no error. factory-note writes one note at a
+time for the whole repo: it holds an flock on <git common folder>/factory-notes.lock, writes the note with
+"git notes --ref=factory add -f", reads it back, and fails when the note on the commit is not the text it wrote.
+Python 3.14 or newer, standard library only.
+
+  factory-note add [-m TEXT | -F FILE] [COMMIT]   COMMIT: default HEAD. The verifier uses it for each verdict.
+Exit: 0 written and read back, 1 failed (the message says why), 2 usage.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-note: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n" % _sys.version_info[:2])
+    _sys.exit(2)
+
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+
+def git(args, inp=None):
+    p = factory_git.run_git(args, input=inp, text=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def clean(t):
+    """The text as git stores a note message: no trailing space on a line, no blank lines at the start or the end."""
+    ls = [l.rstrip() for l in t.replace("\r\n", "\n").split("\n")]
+    while ls and not ls[0]:
+        ls.pop(0)
+    while ls and not ls[-1]:
+        ls.pop()
+    out = []
+    for l in ls:  # git also joins blank lines that follow each other into one
+        if l or (out and out[-1]):
+            out.append(l)
+    return "\n".join(out)
+
+
+def usage():
+    sys.stderr.write("usage: factory-note add [-m TEXT | -F FILE] [COMMIT]\n")
+    return 2
+
+
+def main(argv):
+    if argv[:1] != ["add"]:
+        return usage()
+    text, commit, i = None, "HEAD", 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "-f":
+            i += 1  # always on (the verdict replaces an older note of the same commit, as before)
+        elif a in ("-m", "-F") and i + 1 < len(argv) and text is None:
+            if a == "-m":
+                text = argv[i + 1]
+            else:
+                try:
+                    text = open(argv[i + 1], encoding="utf-8").read()
+                except OSError as e:
+                    sys.stderr.write("factory-note: cannot read %s (%s)\n" % (argv[i + 1], e))
+                    return 1
+            i += 2
+        elif not a.startswith("-") and commit == "HEAD" and i == len(argv) - 1:
+            commit = a
+            i += 1
+        else:
+            return usage()
+    if text is None or not clean(text):
+        return usage()
+    rc, sha, _ = git(["rev-parse", "--verify", "--quiet", commit + "^{commit}"])
+    if rc != 0:
+        sys.stderr.write("factory-note: %s is not a commit.\n" % commit)
+        return 1
+    sha = sha.strip()
+    rc, cd, _ = git(["rev-parse", "--git-common-dir"])
+    cd = os.path.abspath(cd.strip())
+    want = clean(text)
+    try:
+        lk = factory_lock.FileLock(os.path.join(cd, "factory-notes.lock"), timeout=120, what="factory-note %s" % sha[:12]).acquire()
+    except factory_lock.LockTimeout as e:
+        sys.stderr.write("factory-note: STOP. The notes lock stayed busy for 120 seconds (%s). No note was written.\n" % e.holder)
+        return 1
+    try:
+        err = ""
+        for n in range(5):
+            rc, _, err = git(["notes", "--ref=factory", "add", "-f", "-F", "-", sha], inp=want + "\n")
+            rc2, got, _ = git(["notes", "--ref=factory", "show", sha])
+            if rc == 0 and rc2 == 0 and clean(got) == want:
+                print("factory-note: the note on %s is written and read back." % sha[:12])
+                return 0
+            time.sleep(0.2 * (n + 1))  # a git process outside the factory held the ref lock ("cannot lock ref")
+        sys.stderr.write("factory-note: FAIL. The note on %s is not the text that was written (%s). Run it again.\n" % (
+            sha[:12], err.strip()[:200] or "read back differs"))
+        return 1
+    finally:
+        lk.release()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1995 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-later: the later-work list and the user stories (version 4.5).
+
+Dec 15, 2026 (t230u, t231u): "Write items that need to be addressed later in sqlite, so that a fresh run of
+the factory can read them and suggest them. Help the user create tickets (title and description to copy and paste).
+Help the user create user stories from the state of the application code."
+
+The list is one SQLite file for each project: .factory/later.db in the home (the worktree of the main branch; the same
+home rule as factory-issue). The file is not in git. It is a COPY of the records that the gate and the agents read: the
+markdown issue files (.factory/issues/ISSUE-n.md) and the security baseline (.factory/security-findings.md) stay the source
+of truth. The database also holds the user's own todos, deferred tasks and approved user stories (only there).
+No network. No model (except the planner that writes story drafts). Python standard library only.
+
+  factory-later sync                  Copy the issues, the accepted findings and the ignored findings of all tools into the list.
+                                      A record that is gone from its source becomes done (or closed, when the user closed it).
+  factory-later start                 Sync, then print the items to suggest at the start of a session (10 at most): the
+                                      ignored security findings, then the open items (high, medium, low; oldest first),
+                                      then the accepted findings, then the deferred items. A linked item is not suggested.
+  factory-later list [--all] [--kind K] [--md]     One line for each open item. --all adds done and closed items.
+                                      --md also writes .factory/later-work.md.
+  factory-later show L-n              Print one item and its history.
+  factory-later add --title TEXT [--detail TEXT] [--where FILE:LINE] [--severity low|medium|high] [--kind todo|deferred_task] [--by NAME]
+                                      the user (in their terminal) or the orchestrator (only when the user asks in chat) adds a todo.
+  factory-later link L-n REQ          A request works on the item. It is not suggested while it is linked.
+                                      It is done when the request is merged into the main branch.
+  factory-later ignores [--for REQ]  Version 4.5 (the user, t246u): model free. Sync, then list each open ignore (an ignored finding of
+                                      any security tool, or a lint suppression that the user allowed) with a proposed fix task, for the
+                                      orchestrator to offer at the intake of each new feature request. SUGGEST: not asked yet,
+                                      declined before, or included in a request that is merged while the ignore is still open.
+                                      IN-REQUEST: included in a request that is not merged yet (not suggested again).
+  factory-later ignore-answer L-n include|decline REQ
+                                      Record the user's answer for one ignore at the intake of request REQ (the orchestrator runs it
+                                      with the user's answer in chat). A declined ignore is suggested again at the next new request,
+                                      until it is fixed (the row goes away) or the user closes it (factory-security --close).
+  factory-later future-save --title TEXT --request-file FILE --spec SPEC-ID --tasks T-a[,T-b...]
+                                      Version 4.5 (the user, t248u): the orchestrator saves a planned future feature F-n instead of
+                                      starting it. It moves the spec and the (not approved) task files into .factory/future/F-n/,
+                                      and writes .factory/future/F-n.md (the source): the user's request text, the date, the base
+                                      commit, each file of the plan with its blob at save, and each open ignore as a proposed fix.
+  factory-later futures               List the future features (later.db mirrors the markdown files).
+  factory-later future-start --show F-n
+                                      Model free re-check (nothing changes): each file of the plan that changed or is gone since
+                                      the save, and the ignores (still open, fixed or closed since, opened since). Prints the code.
+  factory-later future-start F-n [--code CODE]
+                                      Only the user: their terminal (they type "start F-n"), or their click on the OpenCode prompt of the
+                                      orchestrator (--code from --show). It puts the plan files back in .factory/specs/ and
+                                      .factory/tasks/, prints the re-check and the SUGGEST lines of the open ignores.
+  factory-later future-close F-n --reason TEXT
+                                      the user only (their terminal, they type "close F-n").
+  factory-later defer L-n             the user only (their terminal, they type "defer L-n").
+  factory-later close L-n --reason TEXT
+                                      the user only (their terminal, they type "close L-n"). A todo, a deferred task or a story.
+                                      An issue is closed with factory-issue close, a finding with factory-security --close.
+  factory-later ticket L-n [--system S] [--part title|description]
+                                      Print a ticket TITLE and DESCRIPTION to copy and paste (no file, no push).
+                                      S is github, gitlab, youtrack, jira (Jira Cloud, markdown with tables) or jira-wiki
+                                      (Jira Server, Data Center or the old editor, wiki markup).
+                                      The ticket system is asked one time and kept in .factory/ticket-system.
+  factory-later ticket-system [S]     Show or set the ticket system of this project.
+  factory-later ticket-ref L-n ID     Record the ticket ID that the user got after they pasted the ticket.
+  factory-later facts [FOLDER]        Model free: write .factory/stories/facts.md (endpoints, modules, business rules, tests,
+                                      open items; each with file:line) for the story draft.
+  factory-later stories-check [US-n]  Model free: refuse a story draft that has no evidence, a wrong file or line, or a BR that
+                                      does not exist. Print each GUESS line.
+  factory-later story-approve US-n    the user only (their terminal, they type "approve US-n"): the draft becomes an approved story and an item.
+  factory-later story-reject US-n     the user only (their terminal, they type "reject US-n"): the draft moves to rejected/.
+Exit: 0 done, 1 refused or failed, 2 usage, 3 the ticket system is not known (ask the user).
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-later: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n"
+                      % _sys.version_info[:2])
+    _sys.exit(2)
+
+import importlib.machinery, importlib.util
+import json, os, re, sqlite3, subprocess, sys, tempfile, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import factory_lock  # noqa: E402  (version 4.5, t264u: flock and safe writes)
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+BT = chr(96)
+FENCE = BT * 3
+KINDS = ("issue", "ignored_finding", "accepted_finding", "todo", "deferred_task", "story")
+MIRROR = ("issue", "ignored_finding", "accepted_finding")
+STATUSES = ("open", "linked", "deferred", "done", "closed")
+SEV = ("low", "medium", "high")
+CAP = 10
+SCHEMA = 2   # 2 (t246u, t248u): the tables ignore_answers and futures
+MAIN_NAMES = ("main", "master")
+SECRET = factory_constants.SECRET_TOKEN_RE
+IGN_MARK = "## Ignored security findings"
+IGN_MARK_OLD = "## Ignored semgrep ERROR findings"   # the first 4.5 build (semgrep only, 7 columns)
+BASELINE = ".factory/security-findings.md"
+SECLOG = ".factory/security-findings.log"
+# Version 4.5 (Dec 15, 2026, t258u): the suggested config fixes (factory-gate and factory-complexity write them).
+CFGFILE = ".factory/config-fixes.tsv"
+CFG_COLS = ["key", "writer", "stack", "files", "warn", "suggestion", "first_seen", "status"]
+FLAVORS = ("github", "gitlab", "youtrack", "jira", "jira-wiki")
+ALIASES = {"jira-cloud": "jira", "jira-markdown": "jira", "jira-md": "jira", "jira-server": "jira-wiki",
+           "jira-dc": "jira-wiki", "jira-datacenter": "jira-wiki", "jira-data-center": "jira-wiki", "jira-legacy": "jira-wiki",
+           "github-flavored-markdown": "github", "gh": "github", "gl": "gitlab", "yt": "youtrack"}
+ASK_TEXT = ("which ticket system does the user use? Choices: github, gitlab, youtrack, jira (Jira Cloud: markdown) or "
+            "jira-wiki (Jira Server, Jira Data Center or the old Jira editor: wiki markup).")
+
+
+def die(msg, rc=1):
+    sys.stderr.write("factory-later: %s\n" % msg)
+    sys.exit(rc)
+
+
+def _git_run(args, cwd=None):
+    try:
+        p = factory_git.run_git(args, cwd=cwd, stderr=subprocess.DEVNULL, timeout=60)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def run(cmd, cwd=None):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def top():
+    rc, out = _git_run(["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        die("not in a git work tree.", 2)
+    return out.strip()
+
+
+def worktrees(here):
+    rc, out = run(["wt", "-C", here, "list", "--format=json"])
+    if rc != 0:
+        return {}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {}
+    items = data.get("items", []) if isinstance(data, dict) else data
+    res = {}
+    for i in items:
+        b = i.get("branch")
+        p = (i.get("worktree") or {}).get("path") or i.get("path")
+        if b and p:
+            res[b] = p
+    return res
+
+
+def default_branch(here):
+    rc, out = _git_run(["-C", here, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+    return out.strip().split("/", 1)[-1] if rc == 0 and out.strip() else ""
+
+
+def home_of(here):
+    for f, key in ((".factory/HOME", None), (".factory/REQUEST", "home=")):
+        p = os.path.join(here, f)
+        if os.path.isfile(p):
+            for l in open(p):
+                l = l.strip()
+                if key is None and l:
+                    return l
+                if key and l.startswith(key):
+                    return l[len(key):]
+    return here
+
+
+def main_dir(here):
+    """(folder, branch): the worktree of the main branch (the same order as factory-issue)."""
+    wts = worktrees(here)
+    names = list(MAIN_NAMES)
+    d = default_branch(here)
+    if d and d not in names:
+        names.append(d)
+    req = os.path.join(here, ".factory", "REQUEST")
+    if os.path.isfile(req):
+        for l in open(req):
+            if l.startswith("target="):
+                t = l.strip()[len("target="):]
+                if t and t not in names:
+                    names.append(t)
+    for n in names:
+        if n in wts and os.path.isdir(wts[n]):
+            return wts[n], n
+    rc, out = _git_run(["-C", here, "config", "--get", "factory.main"])
+    m = out.strip()
+    if rc == 0 and m and os.path.isdir(m):
+        rc, b = _git_run(["-C", m, "symbolic-ref", "--quiet", "--short", "HEAD"])
+        return m, b.strip() or "?"
+    die("no worktree on main or master and no factory.main. The user decides where the main checkout is.")
+
+
+HOMES = []
+
+
+def homes_of(main):
+    """The main-branch worktree and the home that this command runs in (they can differ): the security baseline, the
+    decision log and the request files can be in either one."""
+    res = []
+    for h in [main] + HOMES:
+        h = os.path.realpath(h)
+        if h not in res and os.path.isdir(h):
+            res.append(h)
+    return res
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def today():
+    return time.strftime("%Y-%m-%d")
+
+
+def clean(v, n=600):
+    v = re.sub(r"[\r\t]+", " ", v or "").strip()
+    if SECRET.search(v):
+        die("a field looks like a token or a key. Write no secret in the list.")
+    return v[:n]
+
+
+def one_line(v, n=300):
+    return re.sub(r"\s+", " ", clean(v, 4000)).strip()[:n]
+
+
+def user_terminal(what):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("%s needs the user's own terminal. No agent does this." % what)
+
+
+def git_user(cwd):
+    try:
+        return factory_lock.git_user_name(cwd=cwd, required=True)
+    except RuntimeError as e:
+        die(str(e))
+
+
+def flog(home, decision, why, evidence, result):
+    kit = os.path.dirname(os.path.realpath(__file__))
+    rc, _ = run([os.path.join(kit, "factory-log"), "later", "other", decision[:300], why[:300], evidence[:300], result[:300]], cwd=home)
+    return rc == 0
+
+
+# ---------------------------------------------------------------------------------------------------- database
+SQL = """
+CREATE TABLE IF NOT EXISTS items (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('issue','ignored_finding','accepted_finding','todo','deferred_task','story')),
+  source_key TEXT NOT NULL,
+  title TEXT NOT NULL CHECK (length(title) > 0),
+  detail TEXT NOT NULL DEFAULT '',
+  where_ref TEXT NOT NULL DEFAULT '',
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK (severity IN ('low','medium','high')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','linked','deferred','done','closed')),
+  source TEXT NOT NULL DEFAULT '',
+  request TEXT NOT NULL DEFAULT '',
+  task TEXT NOT NULL DEFAULT '',
+  fixed_by TEXT NOT NULL DEFAULT '',
+  introduced_by TEXT NOT NULL DEFAULT '',
+  rule_idea TEXT NOT NULL DEFAULT '',
+  ticket_ref TEXT NOT NULL DEFAULT '',
+  ticket_shown_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  closed_at TEXT NOT NULL DEFAULT '',
+  closed_by TEXT NOT NULL DEFAULT '',
+  close_reason TEXT NOT NULL DEFAULT '',
+  UNIQUE (kind, source_key)
+);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES items(id),
+  at TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS events_item ON events (item_id);
+CREATE TABLE IF NOT EXISTS ignore_answers (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES items(id),
+  at TEXT NOT NULL,
+  answer TEXT NOT NULL CHECK (answer IN ('include','decline')),
+  request TEXT NOT NULL CHECK (length(request) > 0),
+  actor TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ignore_answers_item ON ignore_answers (item_id);
+CREATE TABLE IF NOT EXISTS futures (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('planned','started','closed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  base TEXT NOT NULL DEFAULT '',
+  fixes INTEGER NOT NULL DEFAULT 0,
+  path TEXT NOT NULL
+);
+"""
+
+
+def backup(con, path):
+    """A copy of the database with the SQLite backup API (safe while other processes write)."""
+    # Version 4.5 (t264u): a private temporary name (two backups at the same time used the same ".tmp" file).
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    os.close(fd)
+    dst = sqlite3.connect(tmp)
+    try:
+        con.backup(dst)
+    finally:
+        dst.close()
+    os.replace(tmp, path)
+
+
+def healthy(path):
+    try:
+        c = sqlite3.connect(path, timeout=5)
+        try:
+            ok = c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            c.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        finally:
+            c.close()
+        return ok
+    except sqlite3.DatabaseError:
+        return False
+
+
+def open_db(main):
+    """Open (and make) .factory/later.db. A damaged file is moved aside and a copy is restored or the list is made again."""
+    d = os.path.join(main, ".factory")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "later.db")
+    note = ""
+    if os.path.exists(path) and not healthy(path):
+        bad = "%s.bad-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        os.replace(path, bad)
+        for suf in ("-wal", "-shm"):
+            if os.path.exists(path + suf):
+                os.replace(path + suf, bad + suf)
+        bak = path + ".bak"
+        if os.path.exists(bak) and healthy(bak):
+            with open(bak, "rb") as a, factory_lock.safe_open_write(path, "wb", root=main) as b:
+                b.write(a.read())
+            note = "the database was damaged; it was moved to %s and restored from %s (up to one day old)" % (bad, bak)
+        else:
+            note = "the database was damaged; it was moved to %s and a new one was made (the user's own items are only in the old file)" % bad
+        sys.stderr.write("factory-later: WARN: %s.\n" % note)
+    con = sqlite3.connect(path, timeout=5, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")  # version 4.5 (t264u): up to 5 requests write at the same time
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA foreign_keys=ON")
+    ver = con.execute("PRAGMA user_version").fetchone()[0]
+    if ver > SCHEMA:
+        die("%s has schema %d. This kit knows schema %d. Update the kit." % (path, ver, SCHEMA))
+    if ver < SCHEMA:
+        if con.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0] > 0:
+            backup(con, path + ".before-schema-%d" % SCHEMA)
+        con.execute("BEGIN IMMEDIATE")
+        for stmt in [s for s in SQL.split(";\n") if s.strip()]:
+            con.execute(stmt)
+        con.execute("PRAGMA user_version=%d" % SCHEMA)
+        con.execute("COMMIT")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(items)")}
+    if "rule_idea" not in cols:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("ALTER TABLE items ADD COLUMN rule_idea TEXT NOT NULL DEFAULT ''")
+        con.execute("COMMIT")
+    return con, path, note
+
+
+def event(con, item_id, actor, action, note=""):
+    con.execute("INSERT INTO events (item_id, at, actor, action, note) VALUES (?,?,?,?,?)", (item_id, now(), actor, action, note[:300]))
+
+
+def tx(con, fn):
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        r = fn()
+        con.execute("COMMIT")
+        return r
+    except BaseException:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def lid(txt):
+    m = re.match(r"^L-(\d+)$", txt or "")
+    if not m:
+        die("an item ID is L-<number>", 2)
+    return int(m.group(1))
+
+
+def get_item(con, txt):
+    r = con.execute("SELECT * FROM items WHERE id=?", (lid(txt),)).fetchone()
+    if not r:
+        die("%s is not in the list." % txt)
+    return r
+
+
+# ---------------------------------------------------------------------------------------------------- sources
+def parse_issue(path):
+    d = {}
+    for l in open(path):
+        m = factory_constants.HEADER_KV_RE.match( l.rstrip("\n"))
+        if m:
+            d.setdefault(m.group(1).lower(), m.group(2))
+    return d
+
+
+def merged(main, req, branch):
+    sha = ""
+    for home in homes_of(main):
+        rf = os.path.join(home, ".factory", "requests", req)
+        if os.path.isfile(rf):
+            for l in open(rf):
+                if l.startswith("shipped="):
+                    sha = l.split("=", 1)[1].split()[0]
+    home = main
+    if not sha:
+        return False
+    refs = ["refs/heads/%s" % branch]
+    rc, out = _git_run(["-C", home, "for-each-ref", "--format=%(refname)", "refs/remotes/*/%s" % branch])
+    refs += [r for r in out.split() if r]
+    for r in refs:
+        if _git_run(["-C", home, "merge-base", "--is-ancestor", sha, r])[0] == 0:
+            return True
+    return False
+
+
+def baseline_rows(path):
+    acc, ign, mode = [], [], None
+    if not os.path.isfile(path):
+        return acc, ign
+    for l in open(path):
+        l = l.rstrip("\n")
+        if l.startswith(IGN_MARK):
+            mode = "new"
+            continue
+        if l.startswith(IGN_MARK_OLD):
+            mode = "old"
+            continue
+        if not l.startswith("| ") or l.startswith("| Fingerprint") or l.startswith("| ---"):
+            continue
+        c = [x.strip() for x in l.strip().strip("|").split("|")]
+        if not (len(c) >= 7 and re.match(r"^[0-9a-f]{16}$", c[0])):
+            continue
+        if mode is None:
+            acc.append({"fp": c[0], "tool": c[1], "owasp": c[2], "file": c[3], "rule": c[4], "first": c[5], "status": c[6]})
+            continue
+        if mode == "old":
+            tool, rest = "semgrep", c[1:7]
+        elif len(c) >= 8:
+            tool, rest = c[1], c[2:8]
+        else:
+            continue
+        rule, loc, date, req, reason, status = rest
+        f, _, n = loc.rpartition(":")
+        ign.append({"fp": c[0], "tool": tool, "rule": rule, "file": f if (f and n.isdigit()) else loc, "line": n if (f and n.isdigit()) else "",
+                    "date": date, "req": req, "reason": reason, "status": status})
+    return acc, ign
+
+
+def cfg_rows(path):
+    out = []
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return out
+    for l in lines:
+        if l and not l.startswith("#"):
+            c = l.split("\t")
+            if len(c) == len(CFG_COLS) and c[0].startswith("CFG-"):
+                out.append(dict(zip(CFG_COLS, c)))
+    return out
+
+
+def cfg_close(main, key):
+    """The user closed a config suggestion: the status in every home file is closed, so a writer keeps it closed."""
+    for h in homes_of(main):
+        p = os.path.join(h, CFGFILE)
+        if not os.path.isfile(p):
+            continue
+        with factory_lock.FileLock(p + ".lock", timeout=60, what="config-fixes close"):  # version 4.5 (t264u)
+            rows = cfg_rows(p)
+            if not any(r["key"] == key for r in rows):
+                continue
+            txt = open(p, encoding="utf-8").read().splitlines()
+            new = []
+            for l in txt:
+                c = l.split("\t")
+                if not l.startswith("#") and len(c) == len(CFG_COLS) and c[0] == key:
+                    c[-1] = "closed"
+                    l = "\t".join(c)
+                new.append(l)
+            factory_lock.atomic_write(p, "\n".join(new) + "\n", root=h)  # version 4.5 (t264u)
+
+
+def collect(main):
+    """Every record of the sources: {(kind, key): fields}."""
+    src = {}
+    idir = os.path.join(main, ".factory", "issues")
+    if os.path.isdir(idir):
+        for f in sorted(os.listdir(idir)):
+            if not re.match(r"^ISSUE-\d+\.md$", f):
+                continue
+            d = parse_issue(os.path.join(idir, f))
+            key = f[:-3]
+            fb = d.get("found by", "")
+            m = re.search(r"request (\S+?),", fb + ",")
+            t = re.search(r"task (\S+)", fb)
+            sev = d.get("severity", "medium")
+            fixed = d.get("fixed by request", "none")
+            detail = "Evidence: %s\nWhy out of scope: %s\nSuggested action: %s" % (d.get("evidence", ""), d.get("why out of scope", ""), d.get("suggested action", ""))
+            src[("issue", key)] = {"title": d.get("title", key), "detail": detail, "where": d.get("where", ""),
+                                   "severity": sev if sev in SEV else "medium", "source": d.get("found by", ""),
+                                   "request": m.group(1) if m else "", "task": t.group(1) if t else "",
+                                   "introduced_by": d.get("introduced by", ""), "rule_idea": d.get("rule idea", ""), "fixed_by": "" if fixed in ("", "none") else fixed,
+                                   "date": (d.get("date", "") or today())[:10]}
+    acc, ign, seen = [], [], set()
+    for h in homes_of(main):
+        a1, i1 = baseline_rows(os.path.join(h, BASELINE))
+        for r in a1:
+            if r["fp"] not in seen:
+                seen.add(r["fp"])
+                acc.append(r)
+        for r in i1:
+            if r["fp"] not in seen:
+                seen.add(r["fp"])
+                ign.append(r)
+    for r in acc:
+        if r["status"] != "open":
+            continue
+        src[("accepted_finding", r["fp"])] = {
+            "title": "Resolve security finding: %s %s in %s" % (r["tool"], r["rule"], r["file"]),
+            "detail": "Accepted baseline finding (the user accepted it).\nTool: %s\nOWASP: %s\nRule: %s\nFingerprint: %s\nFirst seen: %s" % (
+                r["tool"], r["owasp"], r["rule"], r["fp"], r["first"]),
+            "where": r["file"], "severity": "medium", "source": "security baseline", "request": "", "task": "", "introduced_by": "",
+            "fixed_by": "", "date": r["first"][:10] if re.match(r"^\d{4}-\d\d-\d\d", r["first"]) else today()}
+    for r in ign:
+        if r["status"] != "open":
+            continue
+        src[("ignored_finding", r["fp"])] = {
+            "title": "Resolve ignored security finding: %s %s at %s" % (r["tool"], r["rule"], r["file"] + (":" + r["line"] if r["line"] else "")),
+            "detail": "ignored %s in request %s; reason: %s" % (r["date"], r["req"], r["reason"]),
+            "where": r["file"] + (":" + r["line"] if r["line"] else ""), "severity": "high", "source": "security baseline (ignored)",
+            "request": r["req"], "task": "", "introduced_by": "", "fixed_by": "", "rule": r["rule"],
+            "date": r["date"] if re.match(r"^\d{4}-\d\d-\d\d", r["date"]) else today()}
+    # Version 4.5 (t258u): an open suggested config fix is an ignore of the gate WARN (the same table and include or
+    # decline pattern). Fixed (the WARN is gone) or closed (the user) rows are not sources, so sync marks them done or closed.
+    cseen = set()
+    for h in homes_of(main):
+        for r in cfg_rows(os.path.join(h, CFGFILE)):
+            if r["key"] in cseen:
+                continue
+            cseen.add(r["key"])
+            if r["status"] != "open":
+                continue
+            src[("ignored_finding", r["key"])] = {
+                "title": "Apply suggested config fix: config %s at %s" % (r["stack"], r["files"]),
+                "detail": "%s; suggested: %s" % (r["warn"], r["suggestion"]),
+                "where": r["files"], "severity": "medium", "source": "suggested config fix (%s)" % r["writer"],
+                "request": "", "task": "", "introduced_by": "", "fixed_by": "", "rule": r["stack"],
+                "date": r["first_seen"] if re.match(r"^\d{4}-\d\d-\d\d", r["first_seen"]) else today()}
+    return src
+
+
+def closed_by_user(main, kind, key):
+    if key.startswith("CFG-"):
+        if not any(r["key"] == key and r["status"] == "closed" for h in homes_of(main) for r in cfg_rows(os.path.join(h, CFGFILE))):
+            return ""
+        pat = r"(?m)(?:^|\t)close L-\d+ %s \(([^\t\r\n]+)\)\t" % re.escape(key)
+        for h in homes_of(main):
+            try:
+                ms = re.findall(pat, open(os.path.join(h, ".factory", "decisions", "later.tsv")).read())
+                if ms:
+                    return ms[-1]
+            except OSError:
+                pass
+        return factory_lock.git_user_name(cwd=main, required=False) or "sync"
+    for h in homes_of(main):
+        if kind == "issue":
+            p, pat = os.path.join(h, ".factory", "decisions", "issues.tsv"), r"(?m)(?:^|\t)close %s \(([^\t\r\n]+)\)\t" % re.escape(key)
+        else:
+            p, pat = os.path.join(h, SECLOG), r"(?m)CLOSE %s \(([^\r\n]+?)\): " % re.escape(key)
+        try:
+            ms = re.findall(pat, open(p).read())
+            if ms:
+                return ms[-1]
+        except OSError:
+            pass
+    return ""
+
+
+def sync(con, main, branch):
+    src = collect(main)
+    changes = []
+
+    def work():
+        rows = {(r["kind"], r["source_key"]): r for r in con.execute("SELECT * FROM items")}
+        t = now()
+        for (kind, key), f in src.items():
+            r = rows.get((kind, key))
+            want = "linked" if f["fixed_by"] else "open"
+            ri = f.get("rule_idea", "")
+            if r is None:
+                cur = con.execute("INSERT INTO items (kind, source_key, title, detail, where_ref, severity, status, source, request, task, fixed_by, "
+                                  "introduced_by, rule_idea, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (kind, key, f["title"][:300], f["detail"], f["where"], f["severity"], want, f["source"][:300], f["request"], f["task"],
+                                   f["fixed_by"], f["introduced_by"], ri, f["date"] + " 00:00:00", t))
+                event(con, cur.lastrowid, "sync", "added", "copied from the %s" % ("issue file" if kind == "issue" else "security baseline"))
+                changes.append("added L-%d %s %s" % (cur.lastrowid, kind, key))
+                continue
+            st = r["status"]
+            note = ""
+            if st in ("done", "closed"):
+                st, note = want, "the source record is back"
+            elif st != "deferred":
+                st = want
+            if (r["title"], r["detail"], r["where_ref"], r["severity"], r["status"], r["fixed_by"], r["rule_idea"]) != (f["title"][:300], f["detail"], f["where"], f["severity"], st, f["fixed_by"], ri):
+                con.execute("UPDATE items SET title=?, detail=?, where_ref=?, severity=?, status=?, fixed_by=?, rule_idea=?, request=?, updated_at=?, closed_at='', "
+                            "closed_by='', close_reason='' WHERE id=?",
+                            (f["title"][:300], f["detail"], f["where"], f["severity"], st, f["fixed_by"], ri, f["request"], t, r["id"]))
+                if st != r["status"]:
+                    event(con, r["id"], "sync", "status " + st, note or "the source record changed")
+                    changes.append("L-%d is now %s" % (r["id"], st))
+        for (kind, key), r in rows.items():
+            if kind in MIRROR and (kind, key) not in src and r["status"] in ("open", "linked", "deferred"):
+                by = closed_by_user(main, kind, key)
+                st = "closed" if by else "done"
+                con.execute("UPDATE items SET status=?, closed_at=?, closed_by=?, close_reason=?, updated_at=? WHERE id=?",
+                            (st, t, by if by else "sync", ("%s closed the source record" % by) if by else "the source record is gone (fixed or removed)", t, r["id"]))
+                event(con, r["id"], "sync", st, "the source record is gone")
+                changes.append("L-%d is now %s" % (r["id"], st))
+            elif kind not in MIRROR and r["status"] == "linked" and r["fixed_by"] and merged(main, r["fixed_by"], branch):
+                con.execute("UPDATE items SET status='done', closed_at=?, closed_by='sync', close_reason=?, updated_at=? WHERE id=?",
+                            (t, "request %s is merged into %s" % (r["fixed_by"], branch), t, r["id"]))
+                event(con, r["id"], "sync", "done", "request %s is merged" % r["fixed_by"])
+                changes.append("L-%d is now done" % r["id"])
+    tx(con, work)
+    return changes
+
+
+def daily_backup(con, path):
+    bak = path + ".bak"
+    try:
+        if not os.path.exists(bak) or time.time() - os.path.getmtime(bak) > 86400:
+            backup(con, bak)
+    except (OSError, sqlite3.Error) as e:
+        sys.stderr.write("factory-later: WARN: no backup copy (%s).\n" % e)
+
+
+def context(here):
+    main, branch = main_dir(here)
+    con, path, note = open_db(main)
+    if note:
+        sync(con, main, branch)
+    return main, branch, con, path
+
+
+# ---------------------------------------------------------------------------------------------------- list
+def sev_rank(s):
+    return {"high": 0, "medium": 1, "low": 2}.get(s, 1)
+
+
+def start_rows(con):
+    rows = [r for r in con.execute("SELECT * FROM items WHERE status IN ('open','deferred')")]
+
+    def key(r):
+        if r["kind"] == "ignored_finding" and r["status"] == "open":
+            g = 0
+        elif r["status"] == "deferred":
+            g = 5
+        elif r["kind"] == "accepted_finding":
+            g = 4
+        else:
+            g = 1
+        return (g, sev_rank(r["severity"]) if g in (1, 5) else 0, r["created_at"], r["id"])
+    return sorted(rows, key=key)
+
+
+def line_of(r):
+    kind = r["kind"] if r["status"] != "deferred" else r["kind"] + ",deferred"
+    mid = " ".join(x for x in (r["source_key"] if r["kind"] in MIRROR else "", r["where_ref"], r["title"]) if x)
+    return "L-%d %-6s %-8s %s (open since %s)" % (r["id"], r["severity"], kind, mid, r["created_at"][:10])
+
+
+def cmd_start(here):
+    try:
+        main, branch, con, path = context(here)
+        sync(con, main, branch)
+        daily_backup(con, path)
+        rows = start_rows(con)
+    except sqlite3.Error as e:
+        print("factory: WARN the later-work list was not read (%s). Run factory-later sync." % e)
+        return 0
+    try:
+        futs = [d for d in fut_sync(con, here) if d["status"] == "planned"]
+    except (sqlite3.Error, OSError):
+        futs = []
+    if futs:
+        print("factory: %d future feature(s) are planned. Only the user starts one (factory-later future-start F-n, or they tell you to start it)." % len(futs))
+        for d in futs:
+            print("  FUTURE %s %s (planned %s; %d proposed fix task(s) at save)" % (d["id"], d["title"], d["date"][:10], len(d["fixes"])))
+    if not rows:
+        return 0
+    shown = rows[:CAP]
+    ign = [r for r in shown if r["kind"] == "ignored_finding" and r["status"] == "open"]
+    total_ign = len([r for r in rows if r["kind"] == "ignored_finding" and r["status"] == "open"])
+    rest = [r for r in shown if r not in ign]
+    if ign:
+        print("factory: %d ignored security finding(s) are still open (the user ignored them or allowed a lint suppression; the gate shows a WARN). "
+              "Suggestion: resolve %s in a request. Fix the code, then factory-security --prune removes the row when the fix is merged, "
+              "or the user closes it (factory-security --close FP --reason TEXT)." % (total_ign, "it" if total_ign == 1 else "each one"))
+        for r in ign:
+            tl = r["title"].split(": ", 1)[-1].rsplit(" at ", 1)[0].split(" ", 1)
+            print("  IGNORED %s %s %s %s (%s)" % (r["source_key"], tl[0], r["where_ref"], tl[1] if len(tl) > 1 else "", r["detail"]))
+    if rest:
+        n_rest = len([r for r in rows if r not in ign and not (r["kind"] == "ignored_finding" and r["status"] == "open")])
+        print("factory: later work: %d item(s) wait. Suggestion: tell the user, and offer to plan a request for one item or to write a ticket "
+              "(factory-later ticket L-n). Start nothing without the user." % n_rest)
+        for r in rest:
+            print("  LATER " + line_of(r))
+    more = len(rows) - len(shown)
+    if more > 0:
+        print("  ... and %d more: factory-later list" % more)
+    return 0
+
+
+def cmd_list(here, args):
+    allf, kind, md = False, None, False
+    i = 0
+    while i < len(args):
+        if args[i] == "--all":
+            allf = True
+        elif args[i] == "--md":
+            md = True
+        elif args[i] == "--kind" and i + 1 < len(args) and args[i + 1] in KINDS:
+            kind = args[i + 1]
+            i += 1
+        else:
+            die("usage: factory-later list [--all] [--kind K] [--md]", 2)
+        i += 1
+    main, branch, con, path = context(here)
+    q = "SELECT * FROM items" + ("" if allf else " WHERE status IN ('open','linked','deferred')")
+    rows = [r for r in con.execute(q) if kind in (None, r["kind"])]
+    rows.sort(key=lambda r: (r["status"] in ("done", "closed"), r["status"] == "deferred", sev_rank(r["severity"]), r["created_at"], r["id"]))
+    for r in rows:
+        print("L-%-4d %-8s %-6s %-16s %s %s  %s%s" % (r["id"], r["status"], r["severity"], r["kind"], r["source_key"] if r["kind"] in MIRROR else "",
+                                                     r["where_ref"], r["title"], ("  [ticket " + r["ticket_ref"] + "]") if r["ticket_ref"] else ""))
+    print("factory-later: %d item(s) in %s" % (len(rows), path))
+    if md:
+        out = ["# Later work", "", "Written by factory-later list --md on %s. The list is %s. Do not edit this file." % (now(), path), ""]
+        for r in rows:
+            out.append("- L-%d (%s, %s, %s) %s%s: %s" % (r["id"], r["status"], r["severity"], r["kind"], r["source_key"] + " " if r["kind"] in MIRROR else "",
+                                                       r["where_ref"], r["title"]))
+        p = os.path.join(main, ".factory", "later-work.md")
+        factory_lock.safe_open_write(p, "w", root=main).write("\n".join(out) + "\n")
+        print("factory-later: wrote %s" % p)
+    return 0
+
+
+def cmd_show(here, args):
+    if len(args) != 1:
+        die("usage: factory-later show L-n", 2)
+    main, branch, con, path = context(here)
+    r = get_item(con, args[0])
+    for k in ("id", "kind", "source_key", "title", "status", "severity", "where_ref", "source", "request", "task", "fixed_by", "introduced_by",
+              "ticket_ref", "ticket_shown_at", "created_at", "updated_at", "closed_at", "closed_by", "close_reason"):
+        v = r[k]
+        if v not in ("", None):
+            print("%s: %s" % (k, ("L-%d" % v) if k == "id" else v))
+    print("detail:\n%s" % r["detail"])
+    print("history:")
+    for e in con.execute("SELECT * FROM events WHERE item_id=? ORDER BY id", (r["id"],)):
+        print("  %s %s %s %s" % (e["at"], e["actor"], e["action"], e["note"]))
+    return 0
+
+
+def cmd_add(here, args):
+    vals = {"severity": "medium", "kind": "todo", "detail": "", "where": "", "by": ""}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith("--") or a[2:] not in ("title", "detail", "where", "severity", "kind", "by") or i + 1 >= len(args):
+            die("usage: factory-later add --title TEXT [--detail TEXT] [--where FILE:LINE] [--severity low|medium|high] [--kind todo|deferred_task] [--by NAME]", 2)
+        vals[a[2:]] = args[i + 1]
+        i += 2
+    title = one_line(vals["title"] if "title" in vals else "", 200)
+    if not title:
+        die("give --title TEXT", 2)
+    if vals["severity"] not in SEV:
+        die("severity is low, medium or high", 2)
+    if vals["kind"] not in ("todo", "deferred_task"):
+        die("kind is todo or deferred_task", 2)
+    detail, where = clean(vals["detail"], 2000), one_line(vals["where"], 200)
+    by = one_line(vals["by"], 120) or (git_user(here) if sys.stdin.isatty() else "orchestrator")
+    main, branch, con, path = context(here)
+
+    def work():
+        key = "%s-%s" % (vals["kind"], os.urandom(6).hex())
+        cur = con.execute("INSERT INTO items (kind, source_key, title, detail, where_ref, severity, status, source, created_at, updated_at) "
+                          "VALUES (?,?,?,?,?,?,'open',?,?,?)", (vals["kind"], key, title, detail, where, vals["severity"], by, now(), now()))
+        event(con, cur.lastrowid, by, "added", "")
+        return cur.lastrowid
+    n = tx(con, work)
+    flog(home_of(here), "add L-%d (%s, by %s)" % (n, vals["kind"], by), title, where or "-", "item written to later.db")
+    print("factory-later: wrote L-%d (%s, %s). It is suggested at the start of the next session." % (n, vals["kind"], vals["severity"]))
+    return 0
+
+
+def cmd_link(here, args):
+    if len(args) != 2 or not factory_constants.REQUEST_ID_RE.match( args[1]):
+        die("usage: factory-later link L-n REQ (REQ is a request name: a-z, 0-9, -)", 2)
+    main, branch, con, path = context(here)
+    r = get_item(con, args[0])
+    if r["status"] in ("done", "closed"):
+        die("%s is %s." % (args[0], r["status"]))
+    if r["kind"] in MIRROR:
+        die("%s mirrors %s. Link the source: %s" % (args[0], r["source_key"], "factory-issue link %s REQ" % r["source_key"] if r["kind"] == "issue"
+                                                  else "fix it in a request; factory-security --prune removes it when the fix is merged"))
+
+    def work():
+        con.execute("UPDATE items SET status='linked', fixed_by=?, updated_at=? WHERE id=?", (args[1], now(), r["id"]))
+        event(con, r["id"], "orchestrator", "linked", "request " + args[1])
+    tx(con, work)
+    print("factory-later: %s is linked to request %s. It is done when that request is merged into %s." % (args[0], args[1], branch))
+    return 0
+
+
+def cmd_defer(here, args):
+    if len(args) != 1:
+        die("usage: factory-later defer L-n", 2)
+    main, branch, con, path = context(here)
+    r = get_item(con, args[0])
+    if r["status"] not in ("open", "linked"):
+        die("%s is %s." % (args[0], r["status"]))
+    user_terminal("defer")
+    sys.stdout.write('Type "defer %s" to put it after the open items: ' % args[0])
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "defer %s" % args[0]:
+        die("not confirmed. Nothing changed.")
+    actor = git_user(here)
+    tx(con, lambda: (con.execute("UPDATE items SET status='deferred', updated_at=? WHERE id=?", (now(), r["id"])), event(con, r["id"], actor, "deferred")))
+    flog(home_of(here), "defer %s (%s)" % (args[0], actor), r["title"], "%s typed defer %s" % (actor, args[0]), "item deferred")
+    print("factory-later: %s is deferred." % args[0])
+    return 0
+
+
+def cmd_close(here, args):
+    if len(args) != 3 or args[1] != "--reason" or not args[2].strip():
+        die("usage: factory-later close L-n --reason TEXT", 2)
+    reason = one_line(args[2])
+    main, branch, con, path = context(here)
+    r = get_item(con, args[0])
+    if r["kind"] == "ignored_finding" and r["source_key"].startswith("CFG-") and r["status"] not in ("done", "closed"):
+        user_terminal("close")
+        sys.stdout.write('Type "close %s" to close it: ' % args[0])
+        sys.stdout.flush()
+        if sys.stdin.readline().strip() != "close %s" % args[0]:
+            die("not confirmed. Nothing changed.")
+        cfg_close(main, r["source_key"])
+
+        actor = git_user(here)
+        def work_cfg():
+            con.execute("UPDATE items SET status='closed', closed_at=?, closed_by=?, close_reason=?, updated_at=? WHERE id=?", (now(), actor, reason, now(), r["id"]))
+            event(con, r["id"], actor, "closed", reason)
+        tx(con, work_cfg)
+        flog(home_of(here), "close %s %s (%s)" % (args[0], r["source_key"], actor), reason, "%s typed close %s" % (actor, args[0]), "config suggestion closed")
+        print("factory-later: %s (%s) closed by the user and logged. The gate still prints its WARN, but it is not offered again." % (args[0], r["source_key"]))
+        return 0
+    if r["kind"] in MIRROR:
+        die("%s mirrors %s. Close the source: %s" % (args[0], r["source_key"], "factory-issue close %s --reason TEXT" % r["source_key"]
+                                                   if r["kind"] == "issue" else "factory-security --close %s --reason TEXT" % r["source_key"]))
+    if r["status"] in ("done", "closed"):
+        die("%s is %s." % (args[0], r["status"]))
+    user_terminal("close")
+    sys.stdout.write('Type "close %s" to close it: ' % args[0])
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "close %s" % args[0]:
+        die("not confirmed. Nothing changed.")
+
+    actor = git_user(here)
+    def work():
+        con.execute("UPDATE items SET status='closed', closed_at=?, closed_by=?, close_reason=?, updated_at=? WHERE id=?", (now(), actor, reason, now(), r["id"]))
+        event(con, r["id"], actor, "closed", reason)
+    tx(con, work)
+    flog(home_of(here), "close %s (%s)" % (args[0], actor), reason, "%s typed close %s" % (actor, args[0]), "item closed in later.db")
+    print("factory-later: %s closed by the user and logged. The row stays in the history." % args[0])
+    return 0
+
+
+def cmd_ticket_ref(here, args):
+    if len(args) != 2:
+        die("usage: factory-later ticket-ref L-n TICKET-ID", 2)
+    main, branch, con, path = context(here)
+    r = get_item(con, args[0])
+    ref = one_line(args[1], 80)
+    actor = git_user(here)
+    tx(con, lambda: (con.execute("UPDATE items SET ticket_ref=?, updated_at=? WHERE id=?", (ref, now(), r["id"])), event(con, r["id"], actor, "ticket", ref)))
+    print("factory-later: %s has the ticket %s." % (args[0], ref))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- stories
+def stories_dir(main):
+    return os.path.join(main, ".factory", "stories")
+
+
+CITE = r"(?:[\w./@+-]+:\d+|BR-\d+)"
+
+
+def parse_story(text, name=""):
+    s = {"id": "", "title": "", "status": "", "as": "", "want": "", "so": "", "acs": [], "evidence": [], "guesses": [], "errors": []}
+    sec = ""
+    lines = text.splitlines()
+    for ln, l in enumerate(lines, 1):
+        m = re.match(r"^# (US-\d+): (.+)$", l)
+        if m:
+            s["id"], s["title"] = m.group(1), m.group(2).strip()
+            continue
+        if l.startswith("## "):
+            sec = l[3:].strip().lower()
+            continue
+        m = re.match(r"^Status: (\S+)", l)
+        if m and not sec:
+            s["status"] = m.group(1)
+            continue
+        for key, lab in (("as", "As a"), ("want", "I want"), ("so", "So that")):
+            if not sec and l.startswith(lab + ": "):
+                s[key] = l[len(lab) + 2:].strip()
+        if sec.startswith("acceptance"):
+            m = re.match(r"^- (AC-\d+): (.*)$", l)
+            if m:
+                body = m.group(2).strip()
+                cites = []
+                mm = re.search(r"\[([^\]]+)\]\s*$", body)
+                if mm and re.fullmatch(r"\s*%s(?:\s*[, ]\s*%s)*\s*" % (CITE, CITE), mm.group(1)):
+                    cites = re.findall(CITE, mm.group(1))
+                    body = body[:mm.start()].strip()
+                guess = body.startswith("GUESS:")
+                g = re.match(r"^(?:GUESS:\s*)?Given (.+?), When (.+?), Then (.+)$", body)
+                s["acs"].append({"id": m.group(1), "line": ln, "given": g.group(1) if g else "", "when": g.group(2) if g else "",
+                                 "then": g.group(3) if g else "", "cites": cites, "guess": guess, "text": body})
+        elif sec.startswith("evidence"):
+            m = re.match(r"^- (%s)(?:: (.*))?$" % CITE, l)
+            if m:
+                s["evidence"].append({"ref": m.group(1), "note": (m.group(2) or "").strip(), "line": ln})
+            elif l.startswith("- "):
+                s["errors"].append("line %d: an evidence line is \"- FILE:LINE: note\" or \"- BR-n: note\"" % ln)
+        elif sec.startswith("unproven"):
+            m = re.match(r"^- GUESS: (.*)$", l)
+            if m:
+                s["guesses"].append(m.group(1).strip())
+            elif l.startswith("- "):
+                s["errors"].append("line %d: an unproven line is \"- GUESS: text\"" % ln)
+    return s
+
+
+class Code:
+    """The committed code of the main branch (the facts come from here), and the business rules."""
+    def __init__(self, main, branch):
+        self.main, self.branch = main, branch
+        self.fm = None
+        self.ref = "refs/heads/" + branch
+        rc, out = _git_run(["-C", main, "rev-parse", "--verify", "--quiet", "--end-of-options", self.ref + "^{commit}"]) if not self.ref.startswith("-") else (1, "")
+        if rc != 0:
+            die("no branch %s in %s." % (branch, main))
+        self.sha = out.strip()
+        self._text = {}
+        self._tree = None
+        self._br = None
+
+    def fmod(self):
+        if self.fm is None:
+            p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "factory-map")
+            ld = importlib.machinery.SourceFileLoader("factory_map_mod", p)
+            self.fm = importlib.util.module_from_spec(importlib.util.spec_from_loader("factory_map_mod", ld))
+            ld.exec_module(self.fm)
+        return self.fm
+
+    def tree(self):
+        if self._tree is None:
+            self._tree = self.fmod().read_tree(self.main, self.ref)
+        return self._tree
+
+    def text(self, path):
+        if path not in self._text:
+            self._text.update(self.fmod().read_blobs(self.main, self.ref, [path]) or {})
+            self._text.setdefault(path, None)
+        return self._text[path]
+
+    def rules(self):
+        if self._br is None:
+            t = self.text("business-rules/RULES.md")
+            self._br = {}
+            if t:
+                for n, l in enumerate(t.splitlines(), 1):
+                    m = factory_constants.BR_HEADING_RE.match( l)
+                    if m:
+                        self._br[m.group(1)] = n
+        return self._br
+
+
+def check_story(s, code, name, approved_ids):
+    """(fails, warns) for one story. Model free."""
+    f, w = [], []
+    if s["id"] != name:
+        f.append("the heading must be \"# %s: <title>\"" % name)
+    for k, lab in (("as", "As a"), ("want", "I want"), ("so", "So that")):
+        if not s[k]:
+            f.append("no \"%s: ...\" line" % lab)
+    if name in approved_ids:
+        f.append("%s is already approved or has an item. Use the next free number." % name)
+    f += s["errors"]
+    if not s["acs"]:
+        f.append("no acceptance criteria (\"- AC-1: Given ..., When ..., Then ... [FILE:LINE]\")")
+    if not s["evidence"]:
+        f.append("no evidence: a story needs at least one \"- FILE:LINE: note\" or \"- BR-n: note\" line under \"## Evidence\"")
+    proven = 0
+    for a in s["acs"]:
+        if not (a["given"] and a["when"] and a["then"]):
+            f.append("%s (line %d): write it as \"Given ..., When ..., Then ...\"" % (a["id"], a["line"]))
+        if a["guess"]:
+            w.append("%s is a GUESS: %s" % (a["id"], a["text"][:140]))
+        elif not a["cites"]:
+            f.append("%s (line %d) cites no code. Add [FILE:LINE] or [BR-n], or start the text with GUESS:" % (a["id"], a["line"]))
+        else:
+            proven += 1
+    if s["acs"] and not proven:
+        f.append("every acceptance criterion is a GUESS: nothing in the code supports this story")
+    for g in s["guesses"]:
+        w.append("GUESS: %s" % g[:140])
+    for key, lab in (("as", "As a"), ("want", "I want"), ("so", "So that")):
+        if s[key].startswith("GUESS:"):
+            w.append("\"%s\" is a GUESS: %s" % (lab, s[key][6:].strip()[:120]))
+    refs = [(e["ref"], "evidence line %d" % e["line"]) for e in s["evidence"]]
+    for a in s["acs"]:
+        refs += [(c, a["id"]) for c in a["cites"]]
+    seen = set()
+    for ref, where in refs:
+        if (ref, where) in seen:
+            continue
+        seen.add((ref, where))
+        if ref.startswith("BR-"):
+            if ref not in code.rules():
+                f.append("%s (%s): %s is not in business-rules/RULES.md" % (ref, where, ref))
+            continue
+        path, _, ln = ref.rpartition(":")
+        if path.startswith(".factory/") or path.startswith("/") or ".." in path.split("/"):
+            f.append("%s (%s): cite a file of the code, not %s" % (ref, where, path))
+            continue
+        t = code.text(path)
+        if t is None:
+            f.append("%s (%s): the file %s is not in branch %s (commit %s)" % (ref, where, path, code.branch, code.sha[:10]))
+            continue
+        lines = t.splitlines()
+        n = int(ln)
+        if n < 1 or n > len(lines):
+            f.append("%s (%s): the file has %d line(s)" % (ref, where, len(lines)))
+        elif not lines[n - 1].strip():
+            f.append("%s (%s): line %d is blank" % (ref, where, n))
+    return f, w
+
+
+def story_files(main):
+    sd = stories_dir(main)
+    res = {"drafts": [], "approved": [], "rejected": []}
+    for k in res:
+        d = os.path.join(sd, k)
+        if os.path.isdir(d):
+            res[k] = sorted(f[:-3] for f in os.listdir(d) if re.match(r"^US-\d+\.md$", f))
+    return res
+
+
+def cmd_stories_check(here, args):
+    if len(args) > 1 or (args and not re.match(r"^US-\d+$", args[0])):
+        die("usage: factory-later stories-check [US-n]", 2)
+    main, branch = main_dir(here)
+    sf = story_files(main)
+    names = [args[0]] if args else sf["drafts"]
+    if args and args[0] not in sf["drafts"]:
+        die("%s is not in %s" % (args[0], os.path.join(stories_dir(main), "drafts")))
+    if not names:
+        print("factory-later: no story draft in %s" % os.path.join(stories_dir(main), "drafts"))
+        return 0
+    code = Code(main, branch)
+    con, path, note = open_db(main)
+    approved = set(sf["approved"]) | {r[0] for r in con.execute("SELECT source_key FROM items WHERE kind='story'")}
+    bad = 0
+    for n in names:
+        s = parse_story(open(os.path.join(stories_dir(main), "drafts", n + ".md")).read(), n)
+        f, w = check_story(s, code, n, approved)
+        for x in f:
+            print("FAIL %s: %s" % (n, x))
+        for x in w:
+            print("WARN %s: %s" % (n, x))
+        print("%s %s: %d AC, %d evidence line(s), %d FAIL, %d GUESS" % ("FAIL" if f else "OK  ", n, len(s["acs"]), len(s["evidence"]), len(f), len(w)))
+        bad += 1 if f else 0
+    print("factory-later: %d draft(s) checked against branch %s (commit %s): %d refused. The user approves each story: factory-later story-approve US-n." % (
+        len(names), branch, code.sha[:10], bad))
+    return 1 if bad else 0
+
+
+def cmd_story_approve(here, args, reject=False):
+    if len(args) != 1 or not re.match(r"^US-\d+$", args[0]):
+        die("usage: factory-later story-%s US-n" % ("reject" if reject else "approve"), 2)
+    n = args[0]
+    main, branch = main_dir(here)
+    sf = story_files(main)
+    if n not in sf["drafts"]:
+        die("%s is not in %s" % (n, os.path.join(stories_dir(main), "drafts")))
+    p = os.path.join(stories_dir(main), "drafts", n + ".md")
+    text = open(p).read()
+    s = parse_story(text, n)
+    if not reject:
+        code = Code(main, branch)
+        con, dbp, note = open_db(main)
+        approved = set(sf["approved"]) | {r[0] for r in con.execute("SELECT source_key FROM items WHERE kind='story'")}
+        f, w = check_story(s, code, n, approved)
+        if f:
+            for x in f:
+                print("FAIL %s: %s" % (n, x))
+            die("%s fails the evidence check. Nothing changed." % n)
+        user_terminal("approve")
+        print(text)
+        for x in w:
+            print("WARN %s: %s" % (n, x))
+    else:
+        user_terminal("reject")
+    word = "reject" if reject else "approve"
+    sys.stdout.write('Type "%s %s" to %s this story: ' % (word, n, word))
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "%s %s" % (word, n):
+        die("not confirmed. Nothing changed.")
+    home = home_of(here)
+    if reject:
+        os.makedirs(os.path.join(stories_dir(main), "rejected"), exist_ok=True)
+        os.replace(p, os.path.join(stories_dir(main), "rejected", n + ".md"))
+        actor = git_user(here)
+        flog(home, "reject %s (%s)" % (n, actor), s["title"], "%s typed reject %s" % (actor, n), "draft moved to rejected/")
+        print("factory-later: %s rejected. The file is in %s" % (n, os.path.join(stories_dir(main), "rejected")))
+        return 0
+    body = re.sub(r"(?m)^Status: \S+", "Status: approved", text, count=1)
+    os.makedirs(os.path.join(stories_dir(main), "approved"), exist_ok=True)
+    ap = os.path.join(stories_dir(main), "approved", n + ".md")
+    factory_lock.safe_open_write(ap, "w", root=main).write(body if body.endswith("\n") else body + "\n")
+    os.remove(p)
+    first = (s["evidence"][0]["ref"] if s["evidence"] else "")
+
+    actor = git_user(here)
+    def work():
+        cur = con.execute("INSERT INTO items (kind, source_key, title, detail, where_ref, severity, status, source, created_at, updated_at) "
+                          "VALUES ('story',?,?,?,?, 'medium','open',?,?,?)",
+                          (n, s["title"][:300], body, first if not first.startswith("BR-") else "", "user story (approved by %s)" % actor, now(), now()))
+        event(con, cur.lastrowid, actor, "approved", n)
+        return cur.lastrowid
+    item = tx(con, work)
+    flog(home, "approve %s (%s)" % (n, actor), s["title"], "%s typed approve %s" % (actor, n), "story is L-%d" % item)
+    print("factory-later: %s approved by the user. It is L-%d (kind story). Ticket text: factory-later ticket L-%d" % (n, item, item))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- facts
+TEST_PY = re.compile(r"^\s*(?:async\s+)?def (test_\w+)")
+TEST_JS = re.compile(r"\b(?:it|test)(?:\.\w+)?\(\s*(['\"" + BT + r"])(.+?)\1")
+TEST_JVM = re.compile(r"\b(?:void|fun)\s+(\w+)\s*\(")
+
+
+def tests_of(path, text):
+    res, ext = [], os.path.splitext(path)[1]
+    lines = text.splitlines()
+    for i, l in enumerate(lines, 1):
+        if ext == ".py":
+            m = TEST_PY.match(l)
+            if m:
+                res.append((i, m.group(1)))
+        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"):
+            m = TEST_JS.search(l)
+            if m:
+                res.append((i, m.group(2)))
+        elif ext in (".java", ".kt"):
+            if re.search(r"@Test\b", l):
+                for j in range(i, min(i + 4, len(lines)) + 1):
+                    m = TEST_JVM.search(lines[j - 1])
+                    if m:
+                        res.append((j, m.group(1)))
+                        break
+        elif ext == ".rs":
+            if re.search(r"#\[(?:\w+::)?test\]", l):
+                for j in range(i, min(i + 4, len(lines)) + 1):
+                    m = re.search(r"\bfn\s+(\w+)", lines[j - 1])
+                    if m:
+                        res.append((j, m.group(1)))
+                        break
+    return res
+
+
+def import_line(text, target):
+    stem = os.path.splitext(os.path.basename(target))[0]
+    if stem in ("__init__", "index", "mod"):
+        stem = os.path.basename(os.path.dirname(target)) or stem
+    for i, l in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*(import|from|use|mod|pub mod|export|package)\b|require\(", l) and stem in l:
+            return i
+    return 1
+
+
+def cmd_facts(here, args):
+    if len(args) > 1:
+        die("usage: factory-later facts [FOLDER]", 2)
+    prefix = ""
+    if args:
+        prefix = args[0].strip().strip("/")
+        if prefix.startswith("/") or ".." in prefix.split("/"):
+            die("give a folder inside the repo, for example src/orders", 2)
+    main, branch = main_dir(here)
+    code = Code(main, branch)
+    fm = code.fmod()
+    con, dbp, note = open_db(main)
+    sync(con, main, branch)
+    sizes = code.tree()
+    inside = lambda p: not prefix or p == prefix or p.startswith(prefix + "/")
+    scan = sorted(p for p in sizes if fm.LANG.get(os.path.splitext(p)[1]) and sizes[p] <= fm.MAX_BYTES)
+    texts = fm.read_blobs(main, code.ref, scan)
+    edges = fm.py_edges(texts) | fm.jvm_edges(texts) | fm.js_edges(texts) | fm.rust_edges(texts)
+    out = ["# Facts for the user stories", "",
+           "Written by factory-later facts on %s. Model free: a program found these facts; no model wrote them." % now(),
+           "Branch %s, commit %s. Folder: %s." % (branch, code.sha[:10], prefix or "the whole repo"),
+           "A story may cite only a line of this code (FILE:LINE) or a business rule (BR-n). A statement with no fact is a GUESS.", ""]
+    capn = 300
+    eps = []
+    for p in scan:
+        if inside(p) and not fm.TEST_RE.search(p):
+            for (meth, route, ln, how) in fm.endpoints(p, texts.get(p, "")):
+                eps.append("- %s:%d: endpoint %s %s (%s)" % (p, ln, meth, route, how))
+    out += ["## Endpoints (%d)" % len(eps)] + eps[:capn] + (["- ... %d more not shown" % (len(eps) - capn)] if len(eps) > capn else []) + [""]
+    mods = {}
+    for a, b, k in sorted(edges):
+        if inside(a) and not fm.TEST_RE.search(a):
+            mods.setdefault(a, []).append(b)
+    lines = []
+    for a in sorted(mods):
+        lines.append("- %s:%d: imports %s" % (a, import_line(texts.get(a, ""), mods[a][0]), ", ".join(mods[a][:6]) + (" and %d more" % (len(mods[a]) - 6) if len(mods[a]) > 6 else "")))
+    out += ["## Modules and their imports (%d files with a link)" % len(lines)] + lines[:capn] + (["- ... %d more not shown" % (len(lines) - capn)] if len(lines) > capn else []) + [""]
+    rules_text = code.text("business-rules/RULES.md")
+    rl = []
+    if rules_text:
+        ln_of = code.rules()
+        for r in fm.rules_of(rules_text):
+            if r["id"] in ln_of:
+                rl.append("- business-rules/RULES.md:%d: %s (%s) %s [paths: %s]" % (ln_of[r["id"]], r["id"], r.get("status", "approved"), r.get("rule", ""), r.get("paths", "")))
+    out += ["## Business rules (%d)" % len(rl)] + rl[:capn] + [""]
+    ts = []
+    for p in scan:
+        if inside(p) and fm.TEST_RE.search(p):
+            for ln, name in tests_of(p, texts.get(p, "")):
+                ts.append("- %s:%d: test %s" % (p, ln, name))
+    out += ["## Tests (%d)" % len(ts)] + ts[:capn] + (["- ... %d more not shown" % (len(ts) - capn)] if len(ts) > capn else []) + [""]
+    items = [r for r in con.execute("SELECT * FROM items WHERE status IN ('open','linked','deferred') ORDER BY id")]
+    out += ["## Open later-work items (%d)" % len(items)] + ["- %s: L-%d %s %s: %s" % (r["where_ref"] or "no place", r["id"], r["severity"], r["kind"], r["title"]) for r in items[:capn]] + [""]
+    sf = story_files(main)
+    nxt = 1 + max([int(x[3:]) for k in sf for x in sf[k]] + [int(r[0][3:]) for r in con.execute("SELECT source_key FROM items WHERE kind='story'")] + [0])
+    out += ["## Stories", "- Next free story ID: US-%d" % nxt, "- Existing: %d draft, %d approved, %d rejected" % (len(sf["drafts"]), len(sf["approved"]), len(sf["rejected"])), ""]
+    sd = stories_dir(main)
+    for k in ("drafts", "approved", "rejected"):
+        os.makedirs(os.path.join(sd, k), exist_ok=True)
+    fp = os.path.join(sd, "facts.md")
+    factory_lock.safe_open_write(fp, "w", root=main).write("\n".join(out) + "\n")
+    print("factory-later: facts written to %s" % fp)
+    print("  %d endpoint(s), %d file(s) with links, %d business rule(s), %d test(s), %d open item(s)." % (len(eps), len(lines), len(rl), len(ts), len(items)))
+    print("  drafts folder: %s   next story ID: US-%d" % (os.path.join(sd, "drafts"), nxt))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- tickets
+class MD:
+    """GitHub Flavored Markdown (GitHub, GitLab) and YouTrack Markdown: headings, tables, task lists, fenced code."""
+    label = "Markdown"
+
+    def esc(self, t):
+        return re.sub(r"\s+", " ", t or "").strip()
+
+    def b(self, t):
+        return "**%s**" % t
+
+    def c(self, t):
+        t = t or ""
+        fence = BT * (2 if BT in t else 1)
+        return "%s%s%s" % (fence, (" " + t + " ") if BT in t else t, fence)
+
+    def h(self, t):
+        return "## %s" % t
+
+    def p(self, t):
+        return t
+
+    def ul(self, items):
+        return "\n".join("- %s" % i for i in items)
+
+    def tasks(self, items):
+        return "\n".join("- [ ] %s" % i for i in items)
+
+    def kv(self, rows):
+        return "\n".join(["| Field | Value |", "| --- | --- |"] + ["| %s | %s |" % (k, v.replace("|", "\\|")) for k, v in rows])
+
+    def fields(self, pairs):
+        """Details as "key: value" items. A flavor with tables can override it."""
+        return self.ul(["%s %s" % (self.b(k + ":"), v) for k, v in pairs])
+
+    def code(self, t):
+        f = FENCE
+        while f in t:
+            f += BT
+        return "%s\n%s\n%s" % (f, t, f)
+
+
+class GitHub(MD):
+    label = "GitHub Flavored Markdown (GitHub)"
+
+
+class GitLab(MD):
+    label = "GitLab Flavored Markdown (GitLab)"
+
+
+class YouTrack(MD):
+    label = "YouTrack Markdown (CommonMark with checklists and tables)"
+
+
+class JiraCloud(MD):
+    """Jira Cloud (t236u). The Atlassian editor converts markdown that is pasted into a rich text field (Atlassian Support,
+    "Markdown and keyboard shortcuts": "You can copy raw markdown into the Atlassian editor"). Headings, bold, bullet lists,
+    block quotes, inline code and fenced code convert. A pipe table converts when it has the header row, the separator row and the
+    outer pipes (an Atlassian Community answer, and a paste test of Nov 24, 2026 by a third party). A pasted task list
+    ("- [ ]") stays text: the action item is only a typed shortcut ("[]" and a space). So this format uses tables and bullet
+    lists, never a task list, never a backslash escape, and no pipe character inside a cell."""
+    label = "Jira Cloud markdown with tables (paste into the Description field of the Visual editor; the editor converts it on paste)"
+
+    def tasks(self, items):
+        return "\n".join("- %s" % i for i in items)
+
+    def kv(self, rows):
+        return "\n".join(["| Field | Value |", "| --- | --- |"] + ["| %s | %s |" % (k, (v or " ").replace("|", "/")) for k, v in rows])
+
+    def fields(self, pairs):
+        return self.kv([(k, v) for k, v in pairs])
+
+
+class JiraWiki(MD):
+    """Jira wiki markup: Jira Server, Jira Data Center and the old editor of Jira Cloud."""
+    label = "Jira wiki markup (Jira Server, Data Center or the old editor)"
+
+    def esc(self, t):
+        return re.sub(r"([{}\[\]|\\])", r"\\\1", re.sub(r"\s+", " ", t or "").strip())
+
+    def b(self, t):
+        return "*%s*" % t
+
+    def c(self, t):
+        return "{{%s}}" % re.sub(r"([{}])", r"\\\1", t or "")
+
+    def h(self, t):
+        return "h2. %s" % t
+
+    def ul(self, items):
+        return "\n".join("* %s" % i for i in items)
+
+    def tasks(self, items):
+        return "\n".join("* %s" % i for i in items)
+
+    def kv(self, rows):
+        return "\n".join(["||Field||Value||"] + ["|%s|%s|" % (k, v if v else " ") for k, v in rows])
+
+    def code(self, t):
+        return "{code}\n%s\n{code}" % t
+
+
+RENDER = {"github": GitHub, "gitlab": GitLab, "youtrack": YouTrack, "jira": JiraCloud, "jira-wiki": JiraWiki}
+
+
+def ticket_text(r, flavor):
+    R = RENDER[flavor]()
+    e, c, b = R.esc, R.c, R.b
+    parts = []
+    rows = [("Later-work ID", "L-%d" % r["id"]), ("Kind", r["kind"]), ("Severity", r["severity"])]
+    if r["kind"] in MIRROR:
+        rows.append(("Source", e(r["source_key"])))
+    if r["request"]:
+        rows.append(("Request", e(r["request"])))
+    rows.append(("Recorded", r["created_at"][:10]))
+    title = r["title"]
+    if r["kind"] == "story":
+        s = parse_story(r["detail"], r["source_key"])
+        title = s["title"] or r["title"]
+        parts.append(R.h("User story"))
+        parts.append(R.ul([b("As a") + " " + e(s["as"]), b("I want") + " " + e(s["want"]), b("So that") + " " + e(s["so"])]))
+        ac = []
+        for a in s["acs"]:
+            if a["given"]:
+                t = "%s %s, %s %s, %s %s" % (b("Given"), e(a["given"]), b("When"), e(a["when"]), b("Then"), e(a["then"]))
+            else:
+                t = e(a["text"])
+            if a["guess"]:
+                t = b("To confirm:") + " " + t
+            if a["cites"]:
+                t += " (" + ", ".join(c(x) for x in a["cites"]) + ")"
+            ac.append(t)
+        parts += [R.h("Acceptance criteria"), R.tasks(ac)]
+        if s["evidence"]:
+            parts += [R.h("Evidence in the code"), R.ul([c(x["ref"]) + ((": " + e(x["note"])) if x["note"] else "") for x in s["evidence"]])]
+        if s["guesses"] or any(a["guess"] for a in s["acs"]):
+            parts += [R.h("To confirm (the code does not prove it)"), R.ul([e(x) for x in s["guesses"]] or ["See the criteria marked To confirm."])]
+    else:
+        parts.append(R.h("Summary"))
+        parts.append(R.p(e(title)))
+        lines = [l for l in (r["detail"] or "").splitlines() if l.strip()]
+        if lines:
+            parts.append(R.h("Details"))
+            if all(re.match(r"^[A-Za-z][A-Za-z ]{1,30}: ", l) for l in lines):
+                pairs = []
+                for l in lines:
+                    k, v = l.split(": ", 1)
+                    pairs.append((k, c(v) if re.fullmatch(r"[\w./-]+:\d+", v.strip()) else e(v)))
+                parts.append(R.fields(pairs))
+            else:
+                parts.append(R.p(e(" ".join(lines))))
+        if r["where_ref"]:
+            parts += [R.h("Where"), R.p(c(r["where_ref"]))]
+    parts += [R.h("Record in the factory later-work list"), R.kv(rows)]
+    return e(title)[:200], "\n\n".join(parts) + "\n", R.label
+
+
+def ticket_file(main):
+    return os.path.join(main, ".factory", "ticket-system")
+
+
+def read_system(main):
+    try:
+        for l in open(ticket_file(main)):
+            m = re.match(r"^system=(\S+)", l)
+            if m and m.group(1) in FLAVORS:
+                return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
+def norm_flavor(v):
+    v = (v or "").strip().lower()
+    v = ALIASES.get(v, v)
+    return v if v in FLAVORS else ""
+
+
+def cmd_ticket_system(here, args):
+    main, branch = main_dir(here)
+    if not args:
+        cur = read_system(main)
+        if cur:
+            print("factory-later: the ticket system of this project is %s (%s). Change it: factory-later ticket-system FLAVOR" % (cur, RENDER[cur].label))
+            return 0
+        print("factory-later: the ticket system of this project is not set. ASK USER: %s Then run: factory-later ticket-system FLAVOR" % ASK_TEXT)
+        return 3
+    if len(args) != 1 or not norm_flavor(args[0]):
+        die("usage: factory-later ticket-system github|gitlab|youtrack|jira|jira-wiki", 2)
+    f = norm_flavor(args[0])
+    os.makedirs(os.path.dirname(ticket_file(main)), exist_ok=True)
+    factory_lock.safe_open_write(ticket_file(main), "w", root=main).write("system=%s\n" % f)
+    print("factory-later: the ticket system of this project is now %s (%s). It is kept in %s." % (f, RENDER[f].label, ticket_file(main)))
+    return 0
+
+
+def ask_system(main):
+    sys.stderr.write("Which ticket system do you use?\n  1 github\n  2 gitlab\n  3 youtrack\n  4 jira      (Jira Cloud: markdown)\n"
+                     "  5 jira-wiki (Jira Server, Jira Data Center or the old editor: wiki markup)\nType a number or a name: ")
+    sys.stderr.flush()
+    a = sys.stdin.readline().strip().lower()
+    f = norm_flavor(FLAVORS[int(a) - 1] if a.isdigit() and 1 <= int(a) <= 5 else a)
+    if not f:
+        die("not a ticket system. Nothing saved.", 2)
+    factory_lock.safe_open_write(ticket_file(main), "w", root=main).write("system=%s\n" % f)
+    sys.stderr.write("factory-later: saved the ticket system %s in %s (ask again with: factory-later ticket-system FLAVOR).\n" % (f, ticket_file(main)))
+    return f
+
+
+def cmd_ticket(here, args):
+    flavor, part, iid = "", "", ""
+    i = 0
+    while i < len(args):
+        if args[i] == "--system" and i + 1 < len(args):
+            flavor = norm_flavor(args[i + 1])
+            if not flavor:
+                die("--system is github, gitlab, youtrack, jira or jira-wiki", 2)
+            i += 1
+        elif args[i] == "--part" and i + 1 < len(args) and args[i + 1] in ("title", "description"):
+            part = args[i + 1]
+            i += 1
+        elif not iid and re.match(r"^L-\d+$", args[i]):
+            iid = args[i]
+        else:
+            die("usage: factory-later ticket L-n [--system S] [--part title|description]", 2)
+        i += 1
+    if not iid:
+        die("usage: factory-later ticket L-n [--system S] [--part title|description]", 2)
+    main, branch, con, path = context(here)
+    r = get_item(con, iid)
+    if not flavor:
+        flavor = read_system(main)
+    if not flavor:
+        if sys.stdin.isatty():
+            flavor = ask_system(main)
+        else:
+            sys.stderr.write("factory-later: ASK USER: %s Then run: factory-later ticket-system FLAVOR (one time for this project), "
+                             "or add --system FLAVOR to this command.\n" % ASK_TEXT)
+            return 3
+    title, desc, label = ticket_text(r, flavor)
+    if part == "title":
+        print(title)
+    elif part == "description":
+        sys.stdout.write(desc)
+    else:
+        print("factory-later: ticket for %s in the format %s. Nothing is sent: copy and paste it into your ticket system." % (iid, label))
+        print("  (Only the title or only the description: factory-later ticket %s --part title|description, for example into pbcopy.)" % iid)
+        print("\nTITLE (copy this line):\n%s\n\nDESCRIPTION (copy everything below this line):\n" % title)
+        sys.stdout.write(desc)
+        print("\n(end of the description)")
+    if part != "title":
+        actor = git_user(here)
+        tx(con, lambda: (con.execute("UPDATE items SET ticket_shown_at=?, updated_at=? WHERE id=?", (now(), now(), r["id"])), event(con, r["id"], actor, "ticket text shown", flavor)))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- ignores (t246u)
+REQ_RE = r"^[a-z0-9][a-z0-9-]{0,39}$"
+
+
+def last_answer(con, item_id):
+    return con.execute("SELECT * FROM ignore_answers WHERE item_id=? ORDER BY id DESC LIMIT 1", (item_id,)).fetchone()
+
+
+def fix_task(r):
+    tl = r["title"].split(": ", 1)[-1].rsplit(" at ", 1)[0].split(" ", 1)
+    tool, rule = tl[0], (tl[1] if len(tl) > 1 else "")
+    if tool == "config":
+        sug = r["detail"].split("; suggested: ", 1)[-1]
+        what = ("Apply the suggested config fix that the user approved (%s): %s. Edit only %s, and write the line "
+                "\"Config: allowed %s\" in the task. A build plugin that Gradle or Maven downloads is a project dependency of "
+                "the repo, not a tool install; the factory installs no system tool." % (rule, sug, r["where_ref"], r["where_ref"]))
+        return tool, rule, what + " Done when the gate of the request no longer prints the WARN (the record then goes away). Fixes config: %s (L-%d)" % (
+            r["source_key"], r["id"])
+    if tool == "suppression":
+        what = "Remove the lint suppression at %s that the user allowed (%s) and fix the code that it hides." % (r["where_ref"], rule)
+    else:
+        what = "Fix the ignored %s finding %s at %s (%s)." % (tool, r["source_key"], r["where_ref"], rule)
+    return tool, rule, what + " Done when the gate of the request no longer finds it (the ignore row then goes away). Fixes ignore: %s (L-%d)" % (
+        r["source_key"], r["id"])
+
+
+def cmd_ignores(here, args):
+    req = ""
+    if args:
+        if len(args) != 2 or args[0] != "--for" or not re.match(REQ_RE, args[1]):
+            die("usage: factory-later ignores [--for REQ]", 2)
+        req = args[1]
+    main, branch, con, path = context(here)
+    sync(con, main, branch)
+    rows = [r for r in con.execute("SELECT * FROM items WHERE kind='ignored_finding' AND status IN ('open','linked','deferred') ORDER BY created_at, id")]
+    sug, inreq = [], []
+    for r in rows:
+        a = last_answer(con, r["id"])
+        if a is None:
+            sug.append((r, "never asked"))
+        elif a["answer"] == "decline":
+            sug.append((r, "declined on %s for request %s" % (a["at"][:10], a["request"])))
+        elif merged(main, a["request"], branch):
+            sug.append((r, "included in request %s on %s, but that request is merged and the ignore is still open" % (a["request"], a["at"][:10])))
+        else:
+            inreq.append((r, a))
+    if not rows:
+        print("factory-later: no open ignore and no open suggested config fix. Nothing to suggest.")
+        return 0
+    ncfg = len([r for r in rows if r["source_key"].startswith("CFG-")])
+    print("factory-later: %d open ignore(s)%s: %d to suggest%s, %d already in a request." % (
+        len(rows), " (%d of them suggested config fixes, t258u)" % ncfg if ncfg else "", len(sug), " for request " + req if req else "", len(inreq)))
+    if sug:
+        print("Suggestion: offer the user a fix task for each SUGGEST line in this new request. They include or declines each one. Record each answer: "
+              "factory-later ignore-answer L-n include %s | factory-later ignore-answer L-n decline %s" % (req or "REQ", req or "REQ"))
+    for r, why in sug:
+        tool, rule, task = fix_task(r)
+        print("SUGGEST L-%d %s %s %s %s (%s; %s)" % (r["id"], r["source_key"], tool, r["where_ref"], rule, r["detail"], why))
+        print("  TASK: " + task)
+    for r, a in inreq:
+        tool, rule, task = fix_task(r)
+        print("IN-REQUEST L-%d %s %s %s %s (included in request %s on %s; not suggested again until that request is merged. If the user dropped it, ask them again.)" % (
+            r["id"], r["source_key"], tool, r["where_ref"], rule, a["request"], a["at"][:10]))
+    return 0
+
+
+def cmd_ignore_answer(here, args):
+    if len(args) != 3 or args[1] not in ("include", "decline") or not re.match(REQ_RE, args[2]):
+        die("usage: factory-later ignore-answer L-n include|decline REQ (REQ is the new request: a-z, 0-9, -)", 2)
+    main, branch, con, path = context(here)
+    sync(con, main, branch)
+    r = get_item(con, args[0])
+    if r["kind"] != "ignored_finding":
+        die("%s is a %s, not an ignore. Only an ignore gets an include or decline answer." % (args[0], r["kind"]))
+    if r["status"] in ("done", "closed"):
+        die("%s is %s: the ignore is fixed or closed. Nothing to answer." % (args[0], r["status"]))
+    ans, req = args[1], args[2]
+
+    actor = git_user(here)
+    act_label = "orchestrator (%s)" % actor
+    def work():
+        con.execute("INSERT INTO ignore_answers (item_id, at, answer, request, actor) VALUES (?,?,?,?,?)", (r["id"], now(), ans, req, act_label))
+        event(con, r["id"], act_label, "ignore fix " + ("included" if ans == "include" else "declined"), "request " + req)
+    tx(con, work)
+    flog(home_of(here), "ignore %s %s: fix %s in request %s (%s)" % (args[0], r["source_key"], "included" if ans == "include" else "declined", req, actor),
+         r["title"], "%s answered at the intake of request %s" % (actor, req), "answer recorded in later.db")
+    if ans == "include":
+        print("factory-later: %s (%s) is included in request %s. Give the planner its TASK line. It is not suggested again until %s is merged." % (
+            args[0], r["source_key"], req, req))
+    else:
+        print("factory-later: %s (%s) is declined for request %s. It is suggested again at the next new request, until it is fixed or the user closes it." % (
+            args[0], r["source_key"], req))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------- future features (t248u)
+FUT_RE = r"^F-(\d+)$"
+PATH_TOKEN = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*[A-Za-z0-9_]")
+
+
+def fut_dir(here):
+    return os.path.join(home_of(here), ".factory", "future")
+
+
+def fut_parse(path):
+    d = {"path": path, "status": "", "title": "", "date": "", "base": "", "files": [], "fixes": [], "spec": "", "tasks": []}
+    sec = ""
+    for l in open(path).read().splitlines():
+        m = re.match(r"^# (F-\d+): (.*)$", l)
+        if m:
+            d["id"], d["title"] = m.group(1), m.group(2)
+            continue
+        if l.startswith("## "):
+            sec = l[3:]
+            continue
+        m = re.match(r"^(Status|Date|Base|Spec|Tasks): (.*)$", l)
+        if m and not sec:
+            d[m.group(1).lower()] = m.group(2).strip()
+            continue
+        if sec.startswith("Plan files") and l.startswith("- "):
+            parts = l[2:].split()
+            if len(parts) == 2:
+                d["files"].append((parts[0], parts[1]))
+        if sec.startswith("Proposed fix tasks") and re.match(r"^- L-\d+ [0-9a-f]{16} ", l):
+            parts = l[2:].split()
+            d["fixes"].append((parts[0], parts[1]))
+    d["tasks"] = [t.strip() for t in d.get("tasks", "").split(",") if t.strip()] if isinstance(d.get("tasks"), str) else d["tasks"]
+    return d
+
+
+def fut_all(here):
+    fd = fut_dir(here)
+    res = []
+    if os.path.isdir(fd):
+        for f in os.listdir(fd):
+            if re.match(r"^F-\d+\.md$", f):
+                try:
+                    res.append(fut_parse(os.path.join(fd, f)))
+                except OSError:
+                    pass
+    return sorted(res, key=lambda d: int(d.get("id", "F-0")[2:]))
+
+
+def fut_sync(con, here):
+    fs = fut_all(here)
+
+    def work():
+        for d in fs:
+            n = int(d["id"][2:])
+            st = d["status"] if d["status"] in ("planned", "started", "closed") else "planned"
+            con.execute("INSERT INTO futures (id, title, status, created_at, updated_at, base, fixes, path) VALUES (?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(id) DO UPDATE SET title=excluded.title, status=excluded.status, updated_at=excluded.updated_at, "
+                        "base=excluded.base, fixes=excluded.fixes, path=excluded.path",
+                        (n, d["title"][:300], st, d["date"], now(), d["base"], len(d["fixes"]), d["path"]))
+    tx(con, work)
+    return fs
+
+
+def fut_get(here, fid):
+    if not re.match(FUT_RE, fid or ""):
+        die("a future feature ID is F-<number>", 2)
+    p = os.path.join(fut_dir(here), fid + ".md")
+    if not os.path.isfile(p):
+        die("%s is not a future feature of this home (%s)." % (fid, fut_dir(here)))
+    return fut_parse(p)
+
+
+def open_ignores(con):
+    return [r for r in con.execute("SELECT * FROM items WHERE kind='ignored_finding' AND status IN ('open','linked','deferred') ORDER BY created_at, id")]
+
+
+def plan_paths(main, texts):
+    """The files of the main branch that the plan names, with the blob of each one now."""
+    rc, out = _git_run(["-C", main, "ls-files"])
+    tracked = set(out.splitlines()) if rc == 0 else set()
+    found = []
+    for t in texts:
+        for tok in PATH_TOKEN.findall(t):
+            tok = tok.strip("./") if tok.startswith("./") else tok
+            if tok in tracked and tok not in found:
+                found.append(tok)
+    res = []
+    for f in sorted(found):
+        rc, b = _git_run(["-C", main, "rev-parse", "HEAD:" + f])
+        res.append((f, b.strip() if rc == 0 else "-"))
+    return res
+
+
+def cmd_future_save(here, args):
+    vals = {}
+    i = 0
+    while i < len(args):
+        if args[i] in ("--title", "--request-file", "--spec", "--tasks") and i + 1 < len(args):
+            vals[args[i][2:]] = args[i + 1]
+            i += 2
+        else:
+            die("usage: factory-later future-save --title TEXT --request-file FILE --spec SPEC-ID --tasks T-a[,T-b...]", 2)
+    if set(vals) != {"title", "request-file", "spec", "tasks"}:
+        die("usage: factory-later future-save --title TEXT --request-file FILE --spec SPEC-ID --tasks T-a[,T-b...]", 2)
+    title = one_line(vals["title"], 120)
+    home = home_of(here)
+    spec = vals["spec"]
+    tasks = [t.strip() for t in vals["tasks"].split(",") if t.strip()]
+    if not re.match(r"^[A-Za-z0-9_-]{1,60}$", spec) or not tasks or any(not re.match(r"^[A-Za-z0-9_-]{1,40}$", t) for t in tasks):
+        die("a spec ID or a task ID has a bad character (A-Z, a-z, 0-9, _ and - only).", 2)
+    sp = os.path.join(home, ".factory", "specs", spec + ".md")
+    tps = [os.path.join(home, ".factory", "tasks", t + ".md") for t in tasks]
+    for f in [sp] + tps:
+        if not os.path.isfile(f):
+            die("%s does not exist. The planner writes the spec and the task files first." % os.path.relpath(f, home))
+    for t in tasks:
+        if os.path.exists(os.path.join(home, ".factory", "approved", t + ".md")):
+            die("%s is approved already. A future feature holds only a plan that is not approved." % t)
+    try:
+        req_text = open(vals["request-file"]).read().strip()
+    except OSError:
+        die("cannot read the request file %s." % vals["request-file"])
+    if not req_text:
+        die("the request text is empty. Write the user's own words in the request file.")
+    clean(req_text, 20000)
+    main, branch, con, path = context(here)
+    sync(con, main, branch)
+    fd = fut_dir(here)
+    os.makedirs(fd, exist_ok=True)
+    used = [int(m.group(1)) for m in (re.match(r"^F-(\d+)(\.md)?$", x) for x in os.listdir(fd)) if m]
+    n = max(used + [0]) + 1
+    fid = "F-%d" % n
+    pdir = os.path.join(fd, fid)
+    os.makedirs(os.path.join(pdir, "tasks"))
+    texts = [open(sp).read()] + [open(f).read() for f in tps]
+    files = plan_paths(main, texts)
+    _, base = _git_run(["-C", main, "rev-parse", "HEAD"])
+    ign = open_ignores(con)
+    out = ["# %s: %s" % (fid, title), "Status: planned", "Date: %s" % now(), "Base: %s" % base.strip(), "Spec: %s" % spec,
+           "Tasks: %s" % ", ".join(tasks), "", "## Request (the user's words)", "", req_text, "",
+           "## Plan files at save (path, blob)", ""]
+    out += ["- %s %s" % (f, b) for f, b in files] or ["(the plan names no tracked file)"]
+    out += ["", "## Proposed fix tasks (open ignores on %s)" % today(), ""]
+    for r in ign:
+        tool, rule, task = fix_task(r)
+        out.append("- L-%d %s %s %s %s" % (r["id"], r["source_key"], tool, r["where_ref"], rule))
+        out.append("  TASK: " + task)
+    if not ign:
+        out.append("(no open ignore)")
+    out += ["", "## History", "", "- %s planned by the orchestrator (the user asked for a future feature)" % now(), ""]
+    os.replace(sp, os.path.join(pdir, "spec.md"))
+    for t, f in zip(tasks, tps):
+        os.replace(f, os.path.join(pdir, "tasks", t + ".md"))
+    with factory_lock.safe_open_write(os.path.join(fd, fid + ".md"), "w", root=factory_lock.write_root(fd)) as fh:
+        fh.write("\n".join(out))
+    fut_sync(con, here)
+    actor = git_user(here)
+    flog(home, "future %s planned: %s" % (fid, title), "%s asked for a future feature" % actor, "plan in .factory/future/%s/" % fid, "saved, not started")
+    print("factory-later: %s saved: %s. The plan (spec %s, tasks %s) is in .factory/future/%s/. %d file(s) of the plan, %d open ignore(s) as proposed fix tasks. "
+          "Nothing starts. Only the user starts it: factory-later future-start %s in their terminal, or they tell you to start it (then run "
+          "factory-later future-start --show %s and the command that it prints; OpenCode asks them)." % (
+              fid, title, spec, ", ".join(tasks), fid, len(files), len(ign), fid, fid))
+    return 0
+
+
+def fut_recheck(here, con, main, d):
+    lines = []
+    changed = []
+    for f, b in d["files"]:
+        rc, now_b = _git_run(["-C", main, "rev-parse", "HEAD:" + f])
+        if rc != 0:
+            changed.append(f)
+            lines.append("PLAN GONE %s (the file is not in the main branch now)" % f)
+        elif now_b.strip() != b:
+            changed.append(f)
+            lines.append("PLAN CHANGED %s (changed since the save)" % f)
+    _, base = _git_run(["-C", main, "rev-parse", "HEAD"])
+    if changed:
+        lines.insert(0, "plan: CHANGED: %d of %d file(s) of the plan changed since %s. The planner updates the plan to the current code before step 4." % (
+            len(changed), len(d["files"]), d["date"][:10]))
+    else:
+        lines.insert(0, "plan: SAME: no file of the plan changed since %s (base %s, now %s)." % (d["date"][:10], d["base"][:12], base.strip()[:12]))
+    cur = dict((r["source_key"], r) for r in open_ignores(con))
+    saved = dict((fp, l) for l, fp in d["fixes"])
+    for fp, l in saved.items():
+        lines.append(("IGNORE STILL OPEN %s %s" % (l, fp)) if fp in cur else ("IGNORE DROPPED %s %s (fixed or closed since the save)" % (l, fp)))
+    for fp, r in cur.items():
+        if fp not in saved:
+            lines.append("IGNORE NEW L-%d %s (opened since the save)" % (r["id"], fp))
+    return lines
+
+
+def fut_code(d):
+    import hashlib
+    return hashlib.sha256(open(d["path"], "rb").read()).hexdigest()[:12]
+
+
+def saved_allow_rule(word):
+    db = os.environ.get("FACTORY_OPENCODE_DB") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"),
+                                                             "opencode", "opencode.db")
+    if not os.path.isfile(db):
+        return False
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+        n = c.execute("select count(*) from permission where action = 'shell' and (resource like ? or resource = '*')", ("%" + word + "%",)).fetchone()[0]
+        c.close()
+        return n != 0
+    except sqlite3.Error:
+        return True
+
+
+def cmd_future_start(here, args):
+    show = bool(args) and args[0] == "--show"
+    if show:
+        if len(args) != 2:
+            die("usage: factory-later future-start --show F-n", 2)
+        fid, code = args[1], ""
+    elif len(args) == 1 or (len(args) == 3 and args[1] == "--code"):
+        fid, code = args[0], (args[2] if len(args) == 3 else "")
+    else:
+        die("usage: factory-later future-start --show F-n | factory-later future-start F-n [--code CODE]", 2)
+    d = fut_get(here, fid)
+    main, branch, con, path = context(here)
+    sync(con, main, branch)
+    fut_sync(con, here)
+    if d["status"] != "planned":
+        die("%s is %s. Only a planned future feature starts." % (fid, d["status"]))
+    rec = fut_recheck(here, con, main, d)
+    if show:
+        print("----- %s -----" % os.path.relpath(d["path"], home_of(here)))
+        sys.stdout.write(open(d["path"]).read())
+        print("\n-----")
+        for l in rec:
+            print(l)
+        print("To start it: factory-later future-start %s --code %s (OpenCode asks the user; their click starts it). The user can also run "
+              "factory-later future-start %s in their own terminal." % (fid, fut_code(d), fid))
+        return 0
+    if code:
+        if saved_allow_rule("factory-later"):
+            die("%s NOT started. OpenCode has a saved \"Always allow\" rule for factory-later (or for all shell commands). Each start must be "
+                "The user's click. Remove the rule (factory-setup.md, D6), then ask again." % fid)
+        if code != fut_code(d):
+            die("%s NOT started. The code does not match the record now (code now: %s). Show it again." % (fid, fut_code(d)))
+        actor = git_user(here)
+        who = "%s (click)" % actor
+    else:
+        user_terminal("future-start")
+        sys.stdout.write('Type "start %s" to start it: ' % fid)
+        sys.stdout.flush()
+        if sys.stdin.readline().strip() != "start %s" % fid:
+            die("not confirmed. Nothing changed.")
+        actor = git_user(here)
+        who = "%s (terminal)" % actor
+    home = home_of(here)
+    pdir = os.path.join(fut_dir(here), fid)
+    pairs = [(os.path.join(pdir, "spec.md"), os.path.join(home, ".factory", "specs", d["spec"] + ".md"))]
+    pairs += [(os.path.join(pdir, "tasks", t + ".md"), os.path.join(home, ".factory", "tasks", t + ".md")) for t in d["tasks"]]
+    for a, b in pairs:
+        if os.path.exists(b) and open(b).read() != open(a).read():
+            die("%s NOT started: %s exists and differs. Move it away first (it is another plan)." % (fid, os.path.relpath(b, home)))
+    for a, b in pairs:
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        with open(a) as x, factory_lock.safe_open_write(b, "w", root=home) as y:
+            y.write(x.read())
+    txt = open(d["path"]).read().replace("\nStatus: planned\n", "\nStatus: started\n", 1).rstrip("\n")
+    txt += "\n- %s started by %s\n" % (now(), who)
+    with factory_lock.safe_open_write(d["path"], "w", root=home) as fh:
+        fh.write(txt)
+    fut_sync(con, here)
+    flog(home, "future %s started (%s)" % (fid, who), d["title"], "%s started it" % actor, "plan files back in .factory/specs and .factory/tasks")
+    print("factory-later: %s started by %s. The spec %s and the tasks %s are back in .factory/specs/ and .factory/tasks/." % (fid, who, d["spec"], ", ".join(d["tasks"])))
+    for l in rec:
+        print(l)
+    print("Next (orchestrator): name the request with the user (step 1a or s1). Give the planner the CHANGED and GONE files: it updates the plan to "
+          "the current code. Then run factory-later ignores --for <request> and ask the user to include or decline each fix, the same as for a new request.")
+    return 0
+
+
+def cmd_future_close(here, args):
+    if len(args) != 3 or args[1] != "--reason" or not args[2].strip():
+        die("usage: factory-later future-close F-n --reason TEXT", 2)
+    d = fut_get(here, args[0])
+    if d["status"] == "closed":
+        die("%s is closed already." % args[0])
+    user_terminal("future-close")
+    sys.stdout.write('Type "close %s" to close it: ' % args[0])
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "close %s" % args[0]:
+        die("not confirmed. Nothing changed.")
+    reason = one_line(args[2])
+    txt = open(d["path"]).read()
+    actor = git_user(here)
+    txt = re.sub(r"\nStatus: (planned|started)\n", "\nStatus: closed\n", txt, count=1).rstrip("\n") + "\n- %s closed by %s: %s\n" % (now(), actor, reason)
+    with factory_lock.safe_open_write(d["path"], "w", root=factory_lock.write_root(d["path"])) as fh:
+        fh.write(txt)
+    main, branch, con, path = context(here)
+    fut_sync(con, here)
+    flog(home_of(here), "future %s closed (%s)" % (args[0], actor), reason, "%s typed close %s" % (actor, args[0]), "future feature closed")
+    print("factory-later: %s closed by the user and logged. The record stays in .factory/future/." % args[0])
+    return 0
+
+
+def cmd_futures(here, args):
+    if args:
+        die("usage: factory-later futures", 2)
+    main, branch, con, path = context(here)
+    fs = fut_sync(con, here)
+    if not fs:
+        print("factory-later: no future feature.")
+        return 0
+    for d in fs:
+        print("FUTURE %s %-8s %s (planned %s; %d proposed fix task(s) at save)" % (d["id"], d["status"], d["title"], d["date"][:10], len(d["fixes"])))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    here = top()
+    HOMES.append(home_of(here))
+    cmd, rest = argv[0], argv[1:]
+    table = {"list": cmd_list, "show": cmd_show, "add": cmd_add, "link": cmd_link, "defer": cmd_defer, "close": cmd_close,
+             "ticket": cmd_ticket, "ticket-ref": cmd_ticket_ref, "ticket-system": cmd_ticket_system, "facts": cmd_facts,
+             "stories-check": cmd_stories_check, "ignores": cmd_ignores, "ignore-answer": cmd_ignore_answer,
+             "future-save": cmd_future_save, "future-start": cmd_future_start, "future-close": cmd_future_close, "futures": cmd_futures}
+    if cmd == "sync" and not rest:
+        main_d, branch, con, path = context(here)
+        ch = sync(con, main_d, branch)
+        daily_backup(con, path)
+        for c in ch:
+            print("factory-later: " + c)
+        print("factory-later: sync done, %d change(s). List: %s" % (len(ch), path))
+        return 0
+    if cmd == "start" and not rest:
+        return cmd_start(here)
+    if cmd == "story-approve":
+        return cmd_story_approve(here, rest)
+    if cmd == "story-reject":
+        return cmd_story_approve(here, rest, True)
+    if cmd in table:
+        return table[cmd](here, rest)
+    die("unknown or incomplete command (see --help)", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Deterministic per-language LLM context filter for Software Factory 4.6.
+
+Detects active stacks in a repository (or reads explicit overrides from
+.factory/languages) and writes per-repo OpenCode configuration to
+.opencode/opencode.json so only general standards plus active language
+standards and skills are loaded into the LLM context.
+
+Usage:
+  factory-langs detect [DIR]
+  factory-langs show [DIR]
+  factory-langs set <LIST|auto|none> [DIR]
+  factory-langs write [DIR]
+  factory-langs clean [DIR]
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import factory_lock  # noqa: E402
+import factory_git  # noqa: E402
+
+_KB = os.path.dirname(os.path.realpath(__file__))
+if _KB not in sys.path:
+    sys.path.insert(0, _KB)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+
+if sys.version_info < (3, 14):
+    import shutil as _shutil
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and subprocess.run(
+            [_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0:
+            os.execv(_p, [_p] + sys.argv)
+    sys.stderr.write("factory-langs: Python 3.14 or newer is required.\n")
+    sys.exit(2)
+
+CANONICAL_STACKS = (
+    "python",
+    "java",
+    "js-ts",
+    "rust",
+    "go",
+    "web-ui",
+    "helm",
+    "docker",
+    "k8s",
+)
+
+ALIASES = {
+    "py": "python",
+    "python": "python",
+    "java": "java",
+    "kotlin": "java",
+    "java-kotlin": "java",
+    "jvm": "java",
+    "js": "js-ts",
+    "ts": "js-ts",
+    "javascript": "js-ts",
+    "typescript": "js-ts",
+    "jsts": "js-ts",
+    "js-ts": "js-ts",
+    "rust": "rust",
+    "rs": "rust",
+    "go": "go",
+    "golang": "go",
+    "web-ui": "web-ui",
+    "webui": "web-ui",
+    "ui": "web-ui",
+    "helm": "helm",
+    "docker": "docker",
+    "k8s": "k8s",
+    "kubernetes": "k8s",
+}
+
+SKILL_LANGS = ("python", "java", "js-ts", "rust", "go")
+
+MANAGED_SKILLS = {"ui-properties": "web-ui"}
+for _l in SKILL_LANGS:
+    MANAGED_SKILLS[f"rule-properties-{_l}"] = _l
+    MANAGED_SKILLS[f"validation-properties-{_l}"] = _l
+    MANAGED_SKILLS[f"concurrency-load-{_l}"] = _l
+for _s in CANONICAL_STACKS:
+    MANAGED_SKILLS[f"best-practices-{_s}"] = _s
+
+WEB_UI_DEPS = {
+    "react",
+    "react-dom",
+    "vue",
+    "svelte",
+    "next",
+    "nuxt",
+    "@angular/core",
+    "solid-js",
+    "preact",
+    "astro",
+    "remix",
+    "@remix-run/react",
+    "vite",
+    "webpack",
+    "playwright",
+    "@playwright/test",
+    "cypress",
+    "storybook",
+    "@storybook/react",
+    "bombadil",
+}
+
+SKIP_DIRS = {
+    ".git",
+    ".factory",
+    ".opencode",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".gradle",
+    ".mvn",
+    "vendor",
+    ".idea",
+    ".vscode",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+
+MAX_DEPTH = 4
+
+
+def kit_dir():
+    env = os.environ.get("FACTORY_KIT", "").strip()
+    if env:
+        return os.path.realpath(env)
+    return os.path.realpath(os.path.join(_KB, ".."))
+
+
+
+
+
+def git_toplevel(path):
+    p = factory_git.run_git(["-C", path, "rev-parse", "--show-toplevel"])
+    if p.returncode == 0 and p.stdout.strip():
+        return os.path.realpath(p.stdout.strip())
+    return os.path.realpath(path)
+
+
+def reject_symlink(path, label):
+    if os.path.islink(path):
+        raise ValueError(f"factory-langs: refusing symlink at {label} ({path})")
+
+
+def check_safe_repo_paths(root):
+    reject_symlink(os.path.join(root, ".factory"), ".factory")
+    reject_symlink(os.path.join(root, ".factory", "languages"), ".factory/languages")
+    reject_symlink(os.path.join(root, ".opencode"), ".opencode")
+    reject_symlink(os.path.join(root, ".opencode", "opencode.json"), ".opencode/opencode.json")
+
+
+def normalize_stack(token):
+    t = token.strip().lower()
+    if not t:
+        # LCF-1 (Round 2): an empty stack name fails closed; None never reaches a set or a string.
+        raise ValueError("factory-langs: empty stack name (after '+' or '-' give a stack name, for example +java)")
+    if t not in ALIASES:
+        valid = ", ".join(CANONICAL_STACKS)
+        raise ValueError(f"factory-langs: unknown stack '{token}' (valid: {valid}, auto, none)")
+    return ALIASES[t]
+
+
+def has_web_ui_pkg(pkg_path):
+    try:
+        with open(pkg_path, encoding="utf-8") as f:
+            pkg = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(pkg, dict):
+        return False
+    for key in ("dependencies", "devDependencies", "peerDependencies"):
+        sec = pkg.get(key)
+        if isinstance(sec, dict):
+            for dep in sec:
+                if dep in WEB_UI_DEPS:
+                    return True
+    return False
+
+
+def looks_like_k8s_yaml(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    return bool(re.search(r"(?m)^apiVersion:\s*\S+", head) and re.search(r"(?m)^kind:\s*\S+", head))
+
+
+def detect_stacks(root):
+    found = set()
+    root_abs = os.path.realpath(root)
+
+    # Check Bombadil config in .factory/ (read-only, reject symlink)
+    check_safe_repo_paths(root_abs)
+    bombadil_cfg = os.path.join(root_abs, ".factory", "bombadil.txt")
+    if os.path.isfile(bombadil_cfg) and not os.path.islink(bombadil_cfg):
+        found.add("web-ui")
+
+    for dirpath, dirnames, filenames in os.walk(root_abs, followlinks=False):
+        rel_dir = os.path.relpath(dirpath, root_abs)
+        depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d)))
+        if depth > MAX_DEPTH:
+            dirnames[:] = []
+            continue
+
+        rel_parts = set() if rel_dir == "." else set(rel_dir.split(os.sep))
+        if "bombadil" in rel_parts:
+            found.add("web-ui")
+
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                continue
+            low = fn.lower()
+
+            # Python
+            if fn in ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "poetry.lock", "uv.lock") or (
+                low.startswith("requirements") and low.endswith(".txt")
+            ) or low.endswith(".py"):
+                found.add("python")
+
+            # Java / Kotlin
+            if fn in (
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+                "settings.gradle",
+                "settings.gradle.kts",
+                "gradlew",
+                "mvnw",
+            ) or low.endswith((".java", ".kt", ".kts")):
+                found.add("java")
+
+            # JS / TS
+            if fn in ("package.json", "tsconfig.json", "jsconfig.json") or low.endswith(
+                (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+            ):
+                found.add("js-ts")
+            if fn == "package.json" and has_web_ui_pkg(full):
+                found.add("web-ui")
+            if low.endswith(".bombadil.ts") or (fn == "index.html" and not (rel_parts & {"docs", "doc", "tests", "test"})):
+                found.add("web-ui")
+
+            # Rust
+            if fn == "Cargo.toml" or low.endswith(".rs"):
+                found.add("rust")
+
+            # Go
+            if fn == "go.mod" or low.endswith(".go"):
+                found.add("go")
+
+            # Helm
+            if fn == "Chart.yaml":
+                found.add("helm")
+
+            # Docker
+            if (
+                fn == "Dockerfile"
+                or fn.startswith("Dockerfile.")
+                or low.endswith(".dockerfile")
+                or fn in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+            ):
+                found.add("docker")
+
+            # Kubernetes manifests
+            if fn in ("kustomization.yaml", "kustomization.yml"):
+                found.add("k8s")
+            elif low.endswith((".yaml", ".yml")) and (rel_parts & {"k8s", "kubernetes", "manifests"}):
+                if looks_like_k8s_yaml(full):
+                    found.add("k8s")
+
+    return [s for s in CANONICAL_STACKS if s in found]
+
+
+def parse_override_tokens(raw):
+    tokens = []
+    for line in raw.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for part in line.split(","):
+            t = part.strip()
+            if t:
+                tokens.append(t)
+    return tokens
+
+
+def resolve_stacks(root):
+    root_abs = os.path.realpath(root)
+    check_safe_repo_paths(root_abs)
+    detected = detect_stacks(root_abs)
+    ov_path = os.path.join(root_abs, ".factory", "languages")
+    if not os.path.exists(ov_path):
+        return detected
+    with open(ov_path, encoding="utf-8") as f:
+        tokens = parse_override_tokens(f.read())
+    if not tokens:
+        return detected
+
+    low_tokens = [t.lower() for t in tokens]
+    if low_tokens == ["auto"]:
+        return detected
+    if low_tokens == ["none"]:
+        return []
+
+    has_delta = any(t.startswith(("+", "-")) for t in tokens)
+    has_plain = any(not t.startswith(("+", "-")) for t in tokens)
+    if has_delta and has_plain:
+        raise ValueError("factory-langs: .factory/languages cannot mix plain stack names with +stack/-stack modifiers")
+
+    if has_delta:
+        active = set(detected)
+        for t in tokens:
+            op = t[0]
+            s = normalize_stack(t[1:])
+            if op == "+":
+                active.add(s)
+            else:
+                active.discard(s)
+        return [s for s in CANONICAL_STACKS if s in active]
+
+    explicit = set()
+    for t in tokens:
+        if t.lower() in ("auto", "none"):
+            raise ValueError(f"factory-langs: '{t}' must appear alone in .factory/languages")
+        explicit.add(normalize_stack(t))
+    return [s for s in CANONICAL_STACKS if s in explicit]
+
+
+def managed_instruction_paths(kit, active_stacks):
+    std_dir = os.path.join(kit, "standards")
+    out = [os.path.join(std_dir, "coding-standards.md")]
+    for s in active_stacks:
+        p = os.path.join(std_dir, "langs", f"{s}.md")
+        if os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def is_managed_instruction(entry, kit):
+    if not isinstance(entry, str):
+        return False
+    norm = entry.replace("\\", "/")
+    if norm.endswith("/standards/coding-standards.md") or norm == "standards/coding-standards.md":
+        return True
+    if "/standards/langs/" in norm and norm.endswith(".md"):
+        return True
+    kit_std = os.path.join(kit, "standards").replace("\\", "/")
+    if norm.startswith(kit_std + "/"):
+        return True
+    return False
+
+
+def atomic_write_json(path, data, root=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with factory_lock.safe_open_write(tmp, "w", encoding="utf-8", root=root) as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def read_existing_json(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"factory-langs: {path} must contain a JSON object")
+    return data
+
+
+def write_repo_config(root):
+    root_abs = os.path.realpath(root)
+    check_safe_repo_paths(root_abs)
+    kit = kit_dir()
+    active = resolve_stacks(root_abs)
+    cfg_path = os.path.join(root_abs, ".opencode", "opencode.json")
+    data = read_existing_json(cfg_path)
+
+    # Preserve user instructions outside managed kit standards paths
+    old_inst = data.get("instructions")
+    user_inst = []
+    if isinstance(old_inst, list):
+        for item in old_inst:
+            if not is_managed_instruction(item, kit):
+                user_inst.append(item)
+    data["instructions"] = managed_instruction_paths(kit, active) + user_inst
+
+    # Preserve user skill permissions outside managed stack-filtered skills
+    perm = data.get("permission")
+    if not isinstance(perm, dict):
+        perm = {}
+    old_skill = perm.get("skill")
+    new_skill = {}
+    if isinstance(old_skill, dict):
+        for k, v in old_skill.items():
+            if k not in MANAGED_SKILLS:
+                new_skill[k] = v
+
+    active_set = set(active)
+    for skill_name in sorted(MANAGED_SKILLS):
+        req_stack = MANAGED_SKILLS[skill_name]
+        if req_stack not in active_set:
+            new_skill[skill_name] = "deny"
+
+    if new_skill:
+        perm["skill"] = new_skill
+    else:
+        perm.pop("skill", None)
+
+    if perm:
+        data["permission"] = perm
+    else:
+        data.pop("permission", None)
+
+    atomic_write_json(cfg_path, data, root=root_abs)
+    return active, cfg_path
+
+
+def clean_repo_config(root):
+    root_abs = os.path.realpath(root)
+    check_safe_repo_paths(root_abs)
+    kit = kit_dir()
+    cfg_path = os.path.join(root_abs, ".opencode", "opencode.json")
+    if not os.path.exists(cfg_path):
+        return
+    data = read_existing_json(cfg_path)
+    if isinstance(data.get("instructions"), list):
+        rem = [i for i in data["instructions"] if not is_managed_instruction(i, kit)]
+        if rem:
+            data["instructions"] = rem
+        else:
+            data.pop("instructions", None)
+    if isinstance(data.get("permission"), dict) and isinstance(data["permission"].get("skill"), dict):
+        rem_sk = {k: v for k, v in data["permission"]["skill"].items() if k not in MANAGED_SKILLS}
+        if rem_sk:
+            data["permission"]["skill"] = rem_sk
+        else:
+            data["permission"].pop("skill", None)
+        if not data["permission"]:
+            data.pop("permission", None)
+    if not data:
+        os.remove(cfg_path)
+    else:
+        atomic_write_json(cfg_path, data, root=root_abs)
+
+
+def set_override(raw_list, root):
+    root_abs = os.path.realpath(root)
+    check_safe_repo_paths(root_abs)
+    tokens = parse_override_tokens(raw_list)
+    if not tokens:
+        raise ValueError("factory-langs: set requires a stack list, 'auto', or 'none'")
+    ov_path = os.path.join(root_abs, ".factory", "languages")
+    if [t.lower() for t in tokens] == ["auto"]:
+        if os.path.exists(ov_path):
+            os.remove(ov_path)
+    else:
+        # Validate before writing
+        os.makedirs(os.path.join(root_abs, ".factory"), exist_ok=True)
+        # Dry-validate tokens
+        if [t.lower() for t in tokens] == ["none"]:
+            content = "none\n"
+        else:
+            has_delta = any(t.startswith(("+", "-")) for t in tokens)
+            has_plain = any(not t.startswith(("+", "-")) for t in tokens)
+            if has_delta and has_plain:
+                raise ValueError("factory-langs: cannot mix plain stack names with +stack/-stack modifiers")
+            norm_lines = []
+            for t in tokens:
+                if t.startswith(("+", "-")):
+                    line = t[0] + normalize_stack(t[1:])
+                else:
+                    if t.lower() in ("auto", "none"):
+                        raise ValueError(f"factory-langs: '{t}' must appear alone")
+                    line = normalize_stack(t)
+                # Round 2 polish: keep each normalized entry one time, in first-seen order.
+                if line not in norm_lines:
+                    norm_lines.append(line)
+            content = "\n".join(norm_lines) + "\n"
+        tmp = f"{ov_path}.tmp.{os.getpid()}"
+        with factory_lock.safe_open_write(tmp, "w", encoding="utf-8", root=root_abs) as f:
+            f.write(content)
+        os.replace(tmp, ov_path)
+    if os.path.isdir(os.path.join(root_abs, ".opencode")):
+        active, _ = write_repo_config(root_abs)
+        return active
+    return resolve_stacks(root_abs)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd = argv[0]
+    try:
+        if cmd == "detect":
+            target = git_toplevel(argv[1] if len(argv) > 1 else os.getcwd())
+            stacks = detect_stacks(target)
+            print(",".join(stacks) if stacks else "none")
+            return 0
+        if cmd == "show":
+            target = git_toplevel(argv[1] if len(argv) > 1 else os.getcwd())
+            stacks = resolve_stacks(target)
+            print(",".join(stacks) if stacks else "none")
+            return 0
+        if cmd == "set":
+            if len(argv) < 2:
+                sys.stderr.write("factory-langs: set requires a stack list, 'auto', or 'none'\n")
+                return 2
+            target = git_toplevel(argv[2] if len(argv) > 2 else os.getcwd())
+            stacks = set_override(argv[1], target)
+            print(",".join(stacks) if stacks else "none")
+            return 0
+        if cmd == "write":
+            target = git_toplevel(argv[1] if len(argv) > 1 else os.getcwd())
+            stacks, _ = write_repo_config(target)
+            print(",".join(stacks) if stacks else "none")
+            return 0
+        if cmd == "clean":
+            target = git_toplevel(argv[1] if len(argv) > 1 else os.getcwd())
+            clean_repo_config(target)
+            return 0
+        sys.stderr.write(f"factory-langs: unknown command '{cmd}'\n")
+        return 2
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

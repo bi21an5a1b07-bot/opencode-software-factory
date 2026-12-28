@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""Deterministic preflight, scope computation, and report templates for standalone agent runs.
+
+Standalone mode lets the user run factory-builder, factory-builder-strong, or
+factory-verifier directly (or from OpenCode plan/build) without creating tasks,
+claims, tickets, git notes, request branches, or worktrees.
+
+Usage:
+  factory-standalone check [--role builder|verifier] [--base REF] [--json]
+  factory-standalone report-template [--role builder|verifier]
+  factory-standalone exec factory-integrity | factory-checks [--list] [--json] |
+                     factory-gate fast | factory-gate full | factory-gate --report ac
+      Run that check with the computed base when the repo has no .factory/BASE and no
+      factory.defaultBranch (sets factory.defaultBranch for that child process only).
+
+Exit codes:
+  0  Ready for standalone mode (or template printed)
+  2  Refused (active factory pipeline state detected, invalid usage, or not a git repo)
+"""
+import os as _os
+import sys as _sys
+
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+
+if _sys.version_info < (3, 14):
+    import shutil as _shutil
+    import subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run(
+            [_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"],
+            stdin=_sp.DEVNULL,
+            stdout=_sp.DEVNULL,
+            stderr=_sp.DEVNULL,
+        ).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write(
+        "factory-standalone: Python 3.14 or newer is required; this is Python %d.%d.\n"
+        % _sys.version_info[:2]
+    )
+    _sys.exit(2)
+
+import json
+import os
+import re
+import subprocess
+import sys
+import factory_git  # noqa: E402
+
+BUILDER_TEMPLATE = """STANDALONE BUILD RESULT
+Base: <base_sha>   Head: <head_sha>
+Scope: <short summary of what was built from the user or plan input>
+Changed files: <comma-separated list, or none>
+Checks run: <factory-gate fast, factory-checks, tests, and results>
+Not verified: <list, or none>
+Next step: Run /factory-verify-standalone to verify the changes.
+"""
+
+VERIFIER_TEMPLATE = """STANDALONE VERIFY VERDICT
+Verdict: APPROVE | CHANGES | BLOCKED
+Head: <head_sha>   Base: <base_sha>   Dirty: yes | no
+Gate: factory-gate full (<result>)   Checks: factory-checks (<result>)
+Findings: <id, severity, file:line, reproduce command, expected, actual; or none>
+Methods run: <list of checks run, plus the review of the diff against standards and
+  requirements by the verifier itself; no subagent>
+Not verified: <list, including skipped pipeline-only checks such as factory-reverse>
+"""
+
+
+GIT_ENV_OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY")
+SEEDED_TASKS = {"TEMPLATE.md", "T-contracts-1.md"}
+
+
+def git(args, cwd=None):
+    p = factory_git.run_git(args, cwd=cwd, text=True)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def lexists(path):
+    return os.path.lexists(path)
+
+
+def abs_git_path(cwd, flag):
+    rc, out, _ = git(["rev-parse", "--path-format=absolute", flag], cwd=cwd)
+    return os.path.realpath(out) if rc == 0 and out else ""
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+BASE_REF_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./@+~^-]*")
+
+
+def valid_base_ref(ref):
+    """A plain git ref or commit: no leading '-', no '..', no shell or glob characters."""
+    return bool(BASE_REF_RE.fullmatch(ref)) and ".." not in ref and not ref.endswith((".", ".lock", "/"))
+
+
+def ref_exists(ref, cwd):
+    rc, sha, _ = git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=cwd)
+    return sha if rc == 0 and sha else ""
+
+
+def truthy_env(name):
+    v = os.environ.get(name, "").strip().lower()
+    return v not in ("", "0", "false", "no", "off")
+
+
+def home_dirs(top):
+    """Candidate factory homes for this worktree: this worktree, the main checkout (.factory/MAIN),
+    the request home pointer (.factory/HOME), the main worktree of the common Git folder, and each
+    home recorded in <git common dir>/factory-homes/."""
+    homes = []
+
+    def add(p):
+        if p and os.path.isdir(p):
+            rp = os.path.realpath(p)
+            if rp not in homes:
+                homes.append(rp)
+
+    add(top)
+    for marker in ("MAIN", "HOME"):
+        v = read_text(os.path.join(top, ".factory", marker)).strip().splitlines()
+        if v:
+            add(v[0].strip())
+    common = abs_git_path(top, "--git-common-dir")
+    if common:
+        if os.path.basename(common) == ".git":
+            add(os.path.dirname(common))
+        # Bare repository layout: every linked worktree is registered in <common>/worktrees/<name>/gitdir.
+        # Read those files (do not run git worktree).
+        wdir = os.path.join(common, "worktrees")
+        if os.path.isdir(wdir):
+            for name in sorted(os.listdir(wdir)):
+                gd = read_text(os.path.join(wdir, name, "gitdir")).strip().splitlines()
+                if gd:
+                    add(os.path.dirname(gd[0].strip()))
+        ptr = os.path.join(common, "factory-homes")
+        if os.path.isdir(ptr):
+            for name in sorted(os.listdir(ptr)):
+                v = read_text(os.path.join(ptr, name)).strip().splitlines()
+                if v:
+                    add(v[0].strip())
+    return homes
+
+
+def dir_has_entries(path, ignore=()):
+    try:
+        return any(n not in ignore for n in os.listdir(path))
+    except OSError:
+        return lexists(path)
+
+
+def detect_pipeline_active(top, branch):
+    """Return a list of active factory pipeline indicators for this worktree. Fails closed."""
+    reasons = []
+    if truthy_env("FACTORY_PIPELINE"):
+        reasons.append("FACTORY_PIPELINE=%s" % os.environ.get("FACTORY_PIPELINE", "").strip())
+
+    overrides = [k for k in GIT_ENV_OVERRIDES if os.environ.get(k)]
+    if overrides:
+        rc, env_top, _ = factory_git.run_git(["rev-parse", "--show-toplevel"], cwd=top, text=True).returncode, "", ""
+        p = factory_git.run_git(["rev-parse", "--show-toplevel"], cwd=os.getcwd(), keep_routing=True, text=True)
+        env_top = os.path.realpath(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else ""
+        if env_top != os.path.realpath(top):
+            reasons.append("Git location override in the environment (%s) points to another repo" % ", ".join(overrides))
+
+    if branch.startswith("factory/"):
+        reasons.append(f"request branch {branch}")
+    if branch == "HEAD":
+        rc, refs, _ = git(["for-each-ref", "--points-at", "HEAD", "--format=%(refname:short)", "refs/heads/factory/"], cwd=top)
+        tips = [r for r in refs.splitlines() if r.strip()] if rc == 0 else []
+        if tips:
+            reasons.append("detached HEAD at the tip of %s" % ", ".join(tips))
+
+    top_real = os.path.realpath(top)
+    local_markers = ("REQUEST", "ACTIVE", "TASK", "TASK_START", "HOME")
+    for marker in local_markers:
+        if lexists(os.path.join(top, ".factory", marker)):
+            reasons.append(f".factory/{marker}")
+
+    for home in home_dirs(top):
+        fdir = os.path.join(home, ".factory")
+        label = "" if os.path.realpath(home) == top_real else f" in home {home}"
+        for sub in ("locks", "claims"):
+            sdir = os.path.join(fdir, sub)
+            if not lexists(sdir):
+                continue
+            if not os.path.isdir(sdir):
+                reasons.append(f".factory/{sub}{label} is not a directory")
+                continue
+            for name in sorted(os.listdir(sdir)):
+                full = os.path.join(sdir, name)
+                rf = os.path.join(fdir, "requests", name)
+                wt_path = ""
+                if os.path.isfile(rf):
+                    for line in read_text(rf).splitlines():
+                        if line.startswith("worktree="):
+                            wt_path = line.split("=", 1)[1].strip()
+                            break
+                if os.path.realpath(home) == top_real:
+                    if not wt_path or os.path.realpath(wt_path) == top_real:
+                        reasons.append(f".factory/{sub}/{name}{label}")
+                elif wt_path and os.path.realpath(wt_path) == top_real:
+                    reasons.append(f".factory/{sub}/{name}{label}")
+                elif not wt_path and lexists(full):
+                    # Unknown target worktree: fail closed in every linked worktree of this repo.
+                    reasons.append(f".factory/{sub}/{name}{label} (target worktree unknown)")
+        if lexists(os.path.join(fdir, "approved")) and dir_has_entries(os.path.join(fdir, "approved")):
+            reasons.append(f".factory/approved{label} has approved tasks")
+        tdir = os.path.join(fdir, "tasks")
+        if lexists(tdir) and dir_has_entries(tdir, ignore=SEEDED_TASKS):
+            reasons.append(f".factory/tasks{label} has task files")
+    # stable order, no duplicates
+    out = []
+    for r in reasons:
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def configured_base(top):
+    b = read_text(os.path.join(top, ".factory", "BASE")).strip()
+    if b and ref_exists(b, top):
+        return b
+    rc, b, _ = git(["config", "--get", "factory.defaultBranch"], cwd=top)
+    if rc == 0 and b and ref_exists(b, top):
+        return b
+    return ""
+
+
+def resolve_base(top, head_sha, explicit_base):
+    """Deterministically resolve the base commit and its source label."""
+    if explicit_base:
+        sha = ref_exists(explicit_base, top)
+        if not sha:
+            return "", "", f"invalid --base ref: {explicit_base}"
+        rc, mb, _ = git(["merge-base", head_sha, sha], cwd=top)
+        return (mb if rc == 0 and mb else sha), f"--base {explicit_base}", ""
+
+    candidates = []
+    rc, up, _ = git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], cwd=top)
+    if rc == 0 and up:
+        candidates.append((up, f"upstream {up}"))
+
+    rc, def_br, _ = git(["config", "--get", "factory.defaultBranch"], cwd=top)
+    if rc == 0 and def_br:
+        candidates.append((def_br, f"factory.defaultBranch ({def_br})"))
+
+    fbase = read_text(os.path.join(top, ".factory", "BASE")).strip().splitlines()
+    if fbase and fbase[0].strip():
+        candidates.append((fbase[0].strip(), f".factory/BASE ({fbase[0].strip()})"))
+
+    for name in ("origin/main", "origin/master", "main", "master"):
+        candidates.append((name, name))
+
+    seen = set()
+    for ref, label in candidates:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        sha = ref_exists(ref, top)
+        if not sha:
+            continue
+        rc, mb, _ = git(["merge-base", head_sha, sha], cwd=top)
+        if rc == 0 and mb:
+            return mb, label, ""
+
+    return head_sha, "HEAD (no base ref found)", ""
+
+
+def collect_changes(top, base_sha, head_sha):
+    """Collect committed, staged, unstaged, and untracked changed files."""
+    committed = []
+    if base_sha and base_sha != head_sha:
+        rc, out, _ = git(["diff", "--name-only", f"{base_sha}..{head_sha}"], cwd=top)
+        if rc == 0 and out:
+            committed = [l for l in out.splitlines() if l]
+
+    rc, s_out, _ = git(["diff", "--cached", "--name-only"], cwd=top)
+    staged = [l for l in s_out.splitlines() if l] if rc == 0 and s_out else []
+
+    rc, u_out, _ = git(["diff", "--name-only"], cwd=top)
+    unstaged = [l for l in u_out.splitlines() if l] if rc == 0 and u_out else []
+
+    rc, nt_out, _ = git(["ls-files", "--others", "--exclude-standard"], cwd=top)
+    untracked = [l for l in nt_out.splitlines() if l] if rc == 0 and nt_out else []
+
+    all_files = sorted(
+        f for f in set(committed) | set(staged) | set(unstaged) | set(untracked)
+        if not f.startswith(".factory/")
+    )
+    return committed, staged, unstaged, untracked, all_files
+
+
+def cmd_check(args):
+    role = "verifier"
+    explicit_base = ""
+    as_json = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--role":
+            if i + 1 >= len(args):
+                sys.stderr.write("factory-standalone: --role requires builder or verifier\n")
+                return 2
+            role = args[i + 1]
+            if role not in ("builder", "verifier"):
+                sys.stderr.write(f"factory-standalone: invalid --role '{role}' (use builder or verifier)\n")
+                return 2
+            i += 2
+        elif a == "--base":
+            if i + 1 >= len(args):
+                sys.stderr.write("factory-standalone: --base requires a git ref\n")
+                return 2
+            explicit_base = args[i + 1]
+            if not valid_base_ref(explicit_base):
+                sys.stderr.write(f"factory-standalone: invalid --base ref '{explicit_base}' (use a plain git ref)\n")
+                return 2
+            i += 2
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            sys.stderr.write(f"factory-standalone: unknown option '{a}'\n")
+            return 2
+
+    rc, top, _ = git(["rev-parse", "--show-toplevel"])
+    if rc != 0 or not top:
+        sys.stderr.write("factory-standalone: REFUSED. Not inside a git work tree.\n")
+        return 2
+
+    rc, head_sha, _ = git(["rev-parse", "--verify", "HEAD"], cwd=top)
+    if rc != 0 or not head_sha:
+        sys.stderr.write("factory-standalone: REFUSED. Repository has no commits (HEAD is unborn).\n")
+        return 2
+
+    rc, branch, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=top)
+    if rc != 0:
+        branch = "HEAD"
+
+    reasons = detect_pipeline_active(top, branch)
+    if reasons:
+        sys.stderr.write(
+            "factory-standalone: REFUSED. Active factory pipeline state detected (%s). "
+            "Use the normal factory pipeline here, or switch to a non-factory branch or worktree.\n"
+            % ", ".join(reasons)
+        )
+        return 2
+
+    base_sha, base_source, err = resolve_base(top, head_sha, explicit_base)
+    if err:
+        sys.stderr.write(f"factory-standalone: REFUSED. {err}\n")
+        return 2
+
+    commits_ahead = 0
+    if base_sha != head_sha:
+        rc, cnt, _ = git(["rev-list", "--count", f"{base_sha}..{head_sha}"], cwd=top)
+        if rc == 0 and cnt.isdigit():
+            commits_ahead = int(cnt)
+
+    committed, staged, unstaged, untracked, all_files = collect_changes(top, base_sha, head_sha)
+    dirty = bool(staged or unstaged or untracked)
+
+    if commits_ahead > 0 and dirty:
+        scope = f"{base_sha[:12]}..{head_sha[:12]} + working tree"
+    elif commits_ahead > 0:
+        scope = f"{base_sha[:12]}..{head_sha[:12]}"
+    elif dirty:
+        scope = f"working tree over {head_sha[:12]}"
+    else:
+        scope = f"clean tree at {head_sha[:12]} (no diff from {base_sha[:12]})"
+
+    rc_fm, fm, _ = git(["config", "--get", "factory.main"], cwd=top)
+    factory_repo = bool(rc_fm == 0 and fm) or os.path.isdir(os.path.join(top, ".factory"))
+    gate_mode = "fast" if role == "builder" else "full"
+
+    payload = {
+        "mode": "standalone",
+        "role": role,
+        "repo": top,
+        "branch": branch,
+        "head": head_sha,
+        "base": base_sha,
+        "base_source": base_source,
+        "commits_ahead": commits_ahead,
+        "dirty": dirty,
+        "staged_count": len(staged),
+        "unstaged_count": len(unstaged),
+        "untracked_count": len(untracked),
+        "scope": scope,
+        "changed_files": all_files,
+        "gate_mode": gate_mode,
+        "factory_repo": factory_repo,
+        "pipeline_active": False,
+        "base_configured": bool(configured_base(top)),
+    }
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print("Mode: standalone")
+    print(f"Role: {role}")
+    print(f"Repo: {top}")
+    print(f"Branch: {branch}")
+    print(f"Head: {head_sha}")
+    print(f"Base: {base_sha} ({base_source})")
+    print(f"CommitsAhead: {commits_ahead}")
+    print(
+        f"Dirty: {'yes' if dirty else 'no'} "
+        f"(staged={len(staged)}, unstaged={len(unstaged)}, untracked={len(untracked)})"
+    )
+    print(f"Scope: {scope}")
+    print(f"ChangedFiles: {len(all_files)}")
+    print(f"GateMode: {gate_mode}")
+    print(f"FactoryRepo: {'yes' if factory_repo else 'no'}")
+    print("PipelineActive: no")
+    cfg = configured_base(top)
+    if cfg:
+        print("BaseConfigured: yes (%s)" % cfg)
+        print("IntegrityCommand: factory-integrity")
+        print("GateCommand: factory-gate %s" % gate_mode)
+    else:
+        print("BaseConfigured: no")
+        print("IntegrityCommand: factory-standalone exec factory-integrity")
+        print("ChecksCommand: factory-standalone exec factory-checks")
+        print("GateCommand: factory-standalone exec factory-gate %s" % gate_mode)
+    if not factory_repo:
+        print("Note: repo is not factory-initialized; run the IntegrityCommand and GateCommand above.")
+    for f in all_files[:40]:
+        print(f"File: {f}")
+    if len(all_files) > 40:
+        print(f"File: ... (+{len(all_files) - 40} more)")
+    return 0
+
+
+def cmd_report_template(args):
+    role = "verifier"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--role":
+            if i + 1 >= len(args):
+                sys.stderr.write("factory-standalone: --role requires builder or verifier\n")
+                return 2
+            role = args[i + 1]
+            if role not in ("builder", "verifier"):
+                sys.stderr.write(f"factory-standalone: invalid --role '{role}' (use builder or verifier)\n")
+                return 2
+            i += 2
+        elif a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            sys.stderr.write(f"factory-standalone: unknown option '{a}'\n")
+            return 2
+    sys.stdout.write(BUILDER_TEMPLATE if role == "builder" else VERIFIER_TEMPLATE)
+    return 0
+
+
+
+EXEC_FORMS = {
+    ("factory-integrity",),
+    ("factory-checks",),
+    ("factory-checks", "--list"),
+    ("factory-checks", "--json"),
+    ("factory-checks", "--list", "--json"),
+    ("factory-checks", "--json", "--list"),
+    ("factory-gate", "fast"),
+    ("factory-gate", "full"),
+    ("factory-gate", "full", "--all"),
+    ("factory-gate", "full", "--no-smart"),
+    ("factory-gate", "--report", "ac"),
+}
+
+
+def cmd_exec(args):
+    # Exact argument list: the tool name must be exact (no path, no leading "--"), and the
+    # arguments must be one of EXEC_FORMS. Nothing after the mode can change it.
+    if tuple(args) not in EXEC_FORMS:
+        sys.stderr.write(
+            "factory-standalone: exec refuses these arguments. Use exactly one of: "
+            + "; ".join(" ".join(f) for f in sorted(EXEC_FORMS))
+            + "\n"
+        )
+        return 2
+    tool = args[0]
+
+    rc, top, _ = git(["rev-parse", "--show-toplevel"])
+    if rc != 0 or not top:
+        sys.stderr.write("factory-standalone: REFUSED. Not inside a git work tree.\n")
+        return 2
+    rc, head_sha, _ = git(["rev-parse", "--verify", "HEAD"], cwd=top)
+    if rc != 0 or not head_sha:
+        sys.stderr.write("factory-standalone: REFUSED. Repository has no commits (HEAD is unborn).\n")
+        return 2
+    rc, branch, _ = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=top)
+    reasons = detect_pipeline_active(top, branch if rc == 0 else "HEAD")
+    if reasons:
+        sys.stderr.write(
+            "factory-standalone: REFUSED. Active factory pipeline state detected (%s). "
+            "Use the normal factory pipeline here, or switch to a non-factory branch or worktree.\n"
+            % ", ".join(reasons)
+        )
+        return 2
+
+    env = factory_git.clean_git_env()
+    if not configured_base(top):
+        base_sha, _, err = resolve_base(top, head_sha, "")
+        if err or not base_sha:
+            sys.stderr.write("factory-standalone: REFUSED. Cannot compute a base commit.\n")
+            return 2
+        n = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+        env["GIT_CONFIG_COUNT"] = str(n + 1)
+        env[f"GIT_CONFIG_KEY_{n}"] = "factory.defaultBranch"
+        env[f"GIT_CONFIG_VALUE_{n}"] = base_sha
+        sys.stderr.write("factory-standalone: no .factory/BASE or factory.defaultBranch; using computed base %s for this run only.\n" % base_sha[:12])
+    kit_bin = os.path.dirname(os.path.realpath(__file__))
+    cmd = [os.path.join(kit_bin, tool)] + args[1:]
+    p = subprocess.run(cmd, cwd=top, env=env)
+    return p.returncode
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    sub = argv[0]
+    rest = argv[1:]
+    if sub == "check":
+        return cmd_check(rest)
+    if sub == "report-template":
+        return cmd_report_template(rest)
+    if sub == "exec":
+        return cmd_exec(rest)
+    sys.stderr.write(f"factory-standalone: unknown subcommand '{sub}' (use check or report-template)\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

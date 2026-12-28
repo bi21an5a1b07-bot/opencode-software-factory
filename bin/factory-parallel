@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""~/factory-kit/bin/factory-parallel: parallel requests (version 4.5, Dec 16, 2026, t264u).
+
+The user can run up to 5 OpenCode instances at the same time, all started in the same home (the base worktree, for
+example dev). Each instance runs its own request; each request builds its tasks on its own Worktrunk branch and
+worktree (factory/<request>). Inside one request the tasks still run one after the other. Python 3.14 or newer,
+standard library only. It installs nothing, never pushes and never uses "git worktree".
+
+A claim ties one request to one OpenCode instance. The claim file is <home>/.factory/claims/<request>; a small holder
+process keeps an flock on it while the OpenCode process (the owner) runs. When the owner or the holder stops, the
+operating system releases the lock, so a claim of a closed instance is stale and the next instance takes it over. A
+claim of a running instance is never taken over. The owner is the nearest parent process named opencode; with no such
+parent (a script or a test), the calling process is the owner.
+
+  factory-parallel claim REQ [--home DIR] [--caller PID]
+        Claim REQ for this instance. Exit 0 claimed (or claimed already by this instance), 1 refused (a running
+        instance holds it; the message names its PID and host).
+  factory-parallel check REQ [--home DIR] [--caller PID] [--auto] [--tty]
+        The guard of factory-run, factory-sync and factory-ship. Exit 0 when this instance may work on REQ, 1 when
+        another running instance holds the claim or FACTORY_REQ names another request. --auto: claim REQ when no one
+        holds it and an OpenCode instance calls. --tty: the user's own terminal (always allowed).
+  factory-parallel unclaim REQ [--home DIR]
+        The user only, in their own terminal (they type "unclaim REQ"): stop the holder of the claim. Logged.
+  factory-parallel list [--home DIR]
+        One line for each claim: live (owner PID, host, time), ending, or stale.
+  factory-parallel migrate [--home DIR]
+        The change from the single-request layout. First a copy of .factory to .factory/backup/before-parallel/ (one
+        time). Then claims/ and runs/, runs.md to runs/<request>.md when one request is open, and "spec=" in each
+        request file from the tasks that ran in it. A journal records each change. A second run changes nothing.
+  factory-parallel undo [--home DIR]
+        Reverse the migration from its journal (the backup copy stays). A second run changes nothing.
+  factory-parallel scope REQ [--home DIR]
+        The approved tasks and the specs of REQ, one "approved NAME" or "specs NAME" line each (factory-init copies
+        only these into the request worktree).
+  factory-parallel id-check TASK [--home DIR]
+        Before an approval (factory-approve): "plan: ID" lines for a task ID that collides with a task of another
+        request, or whose request part does not match its Spec line. Exit 1 with a plan: ID line, else 0.
+
+IDs: a task ID is T-<request>-<n> and the spec ID is SPEC-<request>, so two requests never make the same ID. Task IDs of
+4.4 (T-<n>) still work for a single request.
+Exit: 0 OK, 1 refused, 2 usage.
+"""
+import os as _os, sys as _sys
+_kb = _os.path.dirname(_os.path.realpath(__file__))
+if _kb not in _sys.path:
+    _sys.path.insert(0, _kb)
+try:
+    import factory_env as _fenv
+    _fenv.apply_path(__file__)
+except Exception:
+    pass
+if _sys.version_info < (3, 14):  # version 4.5 (Dec 15, 2026): the factory needs Python 3.14 or newer
+    import os as _os, shutil as _shutil, subprocess as _sp
+    for _n in ("python3", "python3.14", "python3.15", "python3.16"):
+        _p = _shutil.which(_n)
+        if _p and _sp.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 14))"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                          stderr=_sp.DEVNULL).returncode == 0:
+            _os.execv(_p, [_p] + _sys.argv)
+    _sys.stderr.write("factory-parallel: Python 3.14 or newer is necessary; this is Python %d.%d. Install it yourself: "
+                      "brew install python@3.14 (or: uv python install 3.14).\n" % _sys.version_info[:2])
+    _sys.exit(2)
+
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+KIT_BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, KIT_BIN)
+import factory_lock  # noqa: E402
+import factory_constants  # noqa: E402
+import factory_git  # noqa: E402
+
+REQ_RE = factory_constants.REQUEST_ID_RE
+TASK_NEW_RE = re.compile(r"^T-([a-z0-9][a-z0-9-]*)-(\d+)$")
+OWNER_RE = re.compile(r"^\.?(?:opencode|pi)$|^\.?opencode", re.I)
+
+
+def die(msg, rc=1):
+    sys.stderr.write("factory-parallel: %s\n" % msg)
+    sys.exit(rc)
+
+
+def run(cmd, cwd=None, timeout=30):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def home_dir(opt):
+    if opt:
+        return os.path.realpath(opt)
+    rc, out = ((lambda p: (p.returncode, p.stdout.strip()))(factory_git.run_git(["rev-parse", "--show-toplevel"])))
+    if rc != 0 or not out.strip():
+        die("not in a git work tree.", 2)
+    top = os.path.realpath(out.strip())
+    hp = os.path.join(top, ".factory", "HOME")
+    if os.path.isfile(os.path.join(top, ".factory", "REQUEST")) and os.path.isfile(hp):
+        h = open(hp).read().strip()
+        if h:
+            return os.path.realpath(h)
+    return top
+
+
+def read(p):
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def rq(text, key):
+    for l in text.splitlines():
+        if l.startswith(key + "="):
+            return l[len(key) + 1:]
+    return ""
+
+
+# ---- processes ---------------------------------------------------------------------------------------------------
+
+def ps_table():
+    rc, out = run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+    tab = {}
+    for l in out.splitlines():
+        p = l.split(None, 2)
+        if len(p) >= 2 and p[0].isdigit() and p[1].isdigit():
+            tab[int(p[0])] = (int(p[1]), os.path.basename(p[2].strip()) if len(p) > 2 else "")
+    return tab
+
+
+def start_of(pid):
+    rc, out = run(["ps", "-o", "lstart=", "-p", str(pid)])
+    return " ".join(out.split()) if rc == 0 else ""
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def owner(caller):
+    """(pid, start, kind): FACTORY_PARALLEL_OWNER_PID (if live), else nearest parent named opencode/pi, else caller."""
+    env_owner = os.environ.get("FACTORY_PARALLEL_OWNER_PID", "").strip()
+    if env_owner.isdigit():
+        ep = int(env_owner)
+        if ep > 1 and alive(ep):
+            rt = os.environ.get("FACTORY_RUNTIME", "pi").strip() or "pi"
+            return ep, start_of(ep), rt
+    tab = ps_table()
+    pid, seen = os.getppid(), 0
+    while pid > 1 and pid in tab and seen < 64:
+        comm = tab[pid][1] or ""
+        if OWNER_RE.match(comm):
+            kind = "pi" if comm.lstrip(".").lower() == "pi" else "opencode"
+            return pid, start_of(pid), kind
+        pid, seen = tab[pid][0], seen + 1
+    c = caller if caller and caller > 1 else os.getppid()
+    return c, start_of(c), "process"
+
+
+def owner_alive(pid, start):
+    return alive(pid) and (not start or start_of(pid) == start)
+
+
+# ---- claims ------------------------------------------------------------------------------------------------------
+
+def claim_path(home, req):
+    return os.path.join(home, ".factory", "claims", req)
+
+
+def parse_claim(text):
+    d = {}
+    for l in text.splitlines():
+        if "=" in l:
+            k, v = l.split("=", 1)
+            d[k] = v
+    return d
+
+
+def claim_state(path):
+    """("free", {}) | ("live", info) | ("ending", info): ending = a holder runs but its owner stopped."""
+    if not os.path.exists(path) or not factory_lock.is_held(path):
+        return "free", {}
+    info = parse_claim(read(path))
+    try:
+        op = int(info.get("owner_pid", "0"))
+    except ValueError:
+        op = 0
+    if op and owner_alive(op, info.get("owner_start", "")):
+        return "live", info
+    return "ending", info
+
+
+def describe(info):
+    return "OpenCode PID %s (%s) on host %s since %s" % (info.get("owner_pid", "?"), info.get("owner", "?"),
+                                                         info.get("host", "?"), info.get("time", "?"))
+
+
+def same_owner(info, me):
+    return info.get("owner_pid") == str(me[0]) and info.get("owner_start", "") == me[1]
+
+
+def wait_free(path, secs=5.0):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        st, info = claim_state(path)
+        if st != "ending":
+            return st, info
+        time.sleep(0.2)
+    return claim_state(path)
+
+
+def spawn_holder(path, me, req):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_hold", path, str(me[0]), me[1], me[2], req],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True, cwd="/")
+    line = b""
+    end = time.monotonic() + 15
+    while time.monotonic() < end and not line.endswith(b"\n"):
+        r, _, _ = select.select([p.stdout], [], [], 0.5)
+        if r:
+            c = os.read(p.stdout.fileno(), 64)
+            if not c:
+                break
+            line += c
+    p.stdout.close()
+    return line.decode(errors="replace").strip()
+
+
+def hold(path, opid, ostart, kind, req):
+    """The holder process: keep the flock while the owner runs."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    import fcntl
+    end = time.monotonic() + 3  # a short probe of another process can hold the lock for a moment
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            if time.monotonic() > end:
+                os.write(1, b"BUSY\n")
+                return 1
+            time.sleep(0.05)
+    info = ("request=%s\nowner_pid=%s\nowner_start=%s\nowner=%s\nholder_pid=%d\nhost=%s\ntime=%s\n" % (
+        req, opid, ostart, kind, os.getpid(), socket.gethostname(), time.strftime("%Y-%m-%d %H:%M %Z")))
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, info.encode(), 0)
+    os.fsync(fd)
+    os.write(1, b"OK\n")
+    nul = os.open(os.devnull, os.O_RDWR)
+    os.dup2(nul, 1)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    pid, n = int(opid), 0
+    while alive(pid):
+        time.sleep(1)
+        n += 1
+        if n % 15 == 0 and ostart and start_of(pid) != ostart:
+            break
+    return 0
+
+
+def do_claim(home, req, caller, quiet=False):
+    path = claim_path(home, req)
+    me = owner(caller)
+    for _ in range(3):
+        st, info = claim_state(path)
+        if st == "ending":
+            st, info = wait_free(path)
+        if st == "live":
+            if same_owner(info, me):
+                if not quiet:
+                    print("factory-parallel: %s is claimed by this instance (%s)." % (req, describe(info)))
+                return 0
+            print("factory-parallel: REFUSED. Request %s is claimed by another running instance: %s. Work on it in that "
+                  "instance, or give this instance another request. If that instance is closed, its claim goes free by "
+                  "itself." % (req, describe(info)))
+            return 1
+        if st == "ending":
+            print("factory-parallel: REFUSED. The claim of %s is ending (%s). Try again in a few seconds." % (req, describe(info)))
+            return 1
+        res = spawn_holder(path, me, req)
+        if res == "OK":
+            if not quiet:
+                print("factory-parallel: claimed %s for this instance (%s PID %d on host %s)." % (
+                    req, "OpenCode" if me[2] == "opencode" else "process", me[0], socket.gethostname()))
+            return 0
+    st, info = claim_state(path)
+    if st == "live" and same_owner(info, me):
+        return 0
+    print("factory-parallel: REFUSED. Request %s is claimed by another instance%s." % (req, (": " + describe(info)) if info else ""))
+    return 1
+
+
+def do_check(home, req, caller, auto, tty):
+    if tty:
+        return 0
+    env = os.environ.get("FACTORY_REQ", "")
+    if env and env != req:
+        print("factory-parallel: REFUSED. This OpenCode instance works on request %s (FACTORY_REQ). Request %s belongs to "
+              "another instance: start OpenCode with FACTORY_REQ=%s for it." % (env, req, req))
+        return 1
+    path = claim_path(home, req)
+    st, info = claim_state(path)
+    if st == "ending":
+        st, info = wait_free(path)
+    me = None
+    if st in ("live", "ending"):
+        me = owner(caller)
+        if st == "live" and same_owner(info, me):
+            return 0
+        if st == "live":
+            print("factory-parallel: REFUSED. Request %s is claimed by another running instance: %s. Work on %s in that "
+                  "instance." % (req, describe(info), req))
+        else:
+            print("factory-parallel: REFUSED. The claim of %s is ending (%s). Try again in a few seconds." % (req, describe(info)))
+        return 1
+    if auto:
+        me = owner(caller)
+        if me[2] == "opencode":
+            return do_claim(home, req, caller, quiet=True)
+    return 0
+
+
+def do_unclaim(home, req):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("unclaim needs the user's own terminal. No agent removes a claim.")
+    path = claim_path(home, req)
+    st, info = claim_state(path)
+    if st == "free":
+        print("factory-parallel: %s has no running claim. Nothing to do." % req)
+        return 0
+    sys.stdout.write('factory-parallel: %s is claimed by %s. Type "unclaim %s" to stop that claim: ' % (req, describe(info), req))
+    sys.stdout.flush()
+    if sys.stdin.readline().strip() != "unclaim %s" % req:
+        die("not confirmed. Nothing changed.")
+    try:
+        hp = int(info.get("holder_pid", "0"))
+    except ValueError:
+        hp = 0
+    rc, cmd = run(["ps", "-o", "command=", "-p", str(hp)]) if hp else (1, "")
+    if not hp or "factory-parallel" not in cmd:
+        die("the holder process %s is not a factory-parallel process. Nothing changed." % (hp or "?"))
+    actor = git_user(home)
+    os.kill(hp, signal.SIGTERM)
+    st, _ = wait_free(path, 10)
+    flog(home, req, "unclaim %s (%s)" % (req, actor), "%s typed unclaim %s in their terminal" % (actor, req), describe(info), "claim released")
+    print("factory-parallel: the claim of %s is %s." % (req, "released" if st == "free" else "still held (try again)"))
+    return 0 if st == "free" else 1
+
+
+def git_user(cwd):
+    try:
+        return factory_lock.git_user_name(cwd=cwd, required=True)
+    except RuntimeError as e:
+        die(str(e), 1)
+
+
+def flog(home, req, decision, why, evidence, result):
+    rc, _ = run([os.path.join(KIT_BIN, "factory-log"), req, "other", decision, why, evidence, result], cwd=home)
+    return rc == 0
+
+
+def do_list(home):
+    d = os.path.join(home, ".factory", "claims")
+    names = sorted(f for f in os.listdir(d) if REQ_RE.match(f)) if os.path.isdir(d) else []
+    if not names:
+        print("factory-parallel: no claims in %s" % d)
+        return 0
+    for n in names:
+        st, info = claim_state(os.path.join(d, n))
+        if st == "free":
+            print("%s  stale (no running holder; the next instance takes it over)" % n)
+        else:
+            print("%s  %s  %s" % (n, st, describe(info)))
+    return 0
+
+
+# ---- request-scoped IDs ------------------------------------------------------------------------------------------
+
+def task_spec(path):
+    m = factory_constants.SPEC_FIELD_RE.search( read(path))
+    return m.group(1) if m else ""
+
+
+def known_requests(home):
+    d = os.path.join(home, ".factory", "requests")
+    return sorted(f for f in os.listdir(d) if REQ_RE.match(f)) if os.path.isdir(d) else []
+
+
+def own_specs(home, req):
+    specs = set()
+    v = rq(read(os.path.join(home, ".factory", "requests", req)), "spec")
+    specs.update(x for x in v.split(",") if x)
+    mine = "SPEC-" + req
+    ad = os.path.join(home, ".factory", "approved")
+    scoped = bool(specs) or os.path.isfile(os.path.join(home, ".factory", "specs", mine + ".md"))
+    if os.path.isdir(ad):
+        for f in os.listdir(ad):
+            if f.endswith(".md") and not f.startswith("BRC-"):
+                m = TASK_NEW_RE.match(f[:-3])
+                if task_spec(os.path.join(ad, f)) == mine or (m and m.group(1) == req):
+                    scoped = True
+    specs.add(mine)
+    return specs, scoped
+
+
+def other_spec(spec, req, known):
+    return any(r != req and spec == "SPEC-" + r for r in known)
+
+
+def do_scope(home, req):
+    specs, scoped = own_specs(home, req)
+    known = known_requests(home)
+    ad = os.path.join(home, ".factory", "approved")
+    sd = os.path.join(home, ".factory", "specs")
+    if os.path.isdir(ad):
+        for f in sorted(os.listdir(ad)):
+            p = os.path.join(ad, f)
+            if not os.path.isfile(p):
+                continue
+            if f.startswith("BRC-"):
+                print("approved %s" % f)
+                continue
+            tid = f.rsplit(".", 1)[0]
+            m = TASK_NEW_RE.match(tid)
+            if m and m.group(1) != req and m.group(1) in known:
+                continue
+            sp = task_spec(p) if f.endswith(".md") else task_spec(os.path.join(ad, tid + ".md"))
+            if scoped:
+                if sp in specs or (m and m.group(1) == req):
+                    print("approved %s" % f)
+            elif not other_spec(sp, req, known) and not (m and m.group(1) != req):
+                print("approved %s" % f)
+    if os.path.isdir(sd):
+        for f in sorted(os.listdir(sd)):
+            name = f[:-3] if f.endswith(".md") else f
+            if scoped:
+                if name in specs:
+                    print("specs %s" % f)
+            elif not other_spec(name, req, known):
+                print("specs %s" % f)
+    return 0
+
+
+def do_id_check(home, tid):
+    out = []
+    src = os.path.join(home, ".factory", "tasks", tid + ".md")
+    if not os.path.isfile(src):
+        return 0
+    sp = task_spec(src)
+    m = TASK_NEW_RE.match(tid)
+    if m and sp != "SPEC-" + m.group(1):
+        out.append("plan: ID %s: the task ID names request %s, but its Spec line is \"%s\". Write \"Spec: SPEC-%s\", or use the ID "
+                   "of the request of that spec (T-<request>-<n>)." % (tid, m.group(1), sp or "none", m.group(1)))
+    dst = os.path.join(home, ".factory", "approved", tid + ".md")
+    if os.path.isfile(dst):
+        old = task_spec(dst)
+        if old and sp and old != sp:
+            out.append("plan: ID %s: an approved task with this ID belongs to spec %s (another request). Task IDs carry the "
+                       "request name (T-<request>-<n>): give this task a new ID." % (tid, old))
+    if not m and re.match(r"^T-\d+$", tid):
+        d = os.path.join(home, ".factory", "claims")
+        live = [n for n in (os.listdir(d) if os.path.isdir(d) else []) if REQ_RE.match(n) and claim_state(os.path.join(d, n))[0] == "live"]
+        if len(live) > 1:
+            print("plan: WARN %s: an ID of the old form while %d requests run at the same time (%s). New tasks use "
+                  "T-<request>-<n>." % (tid, len(live), ", ".join(live)))
+    for l in out:
+        print(l)
+    return 1 if out else 0
+
+
+# ---- migration ---------------------------------------------------------------------------------------------------
+
+def rq_locked(reqfile, fn):
+    """The lock protocol of factory-run for a request file (a lock folder REQFILE.lockd; bash 3.2 has no flock)."""
+    lk = reqfile + ".lockd"
+    for _ in range(100):
+        try:
+            os.mkdir(lk)
+            break
+        except FileExistsError:
+            time.sleep(0.1)
+    else:
+        die("the request file is locked (%s). If no factory-run runs, the user removes that folder." % lk)
+    try:
+        fn()
+    finally:
+        try:
+            os.rmdir(lk)
+        except OSError:
+            pass
+
+
+def open_requests(home):
+    out = []
+    for r in known_requests(home):
+        if not rq(read(os.path.join(home, ".factory", "requests", r)), "shipped"):
+            out.append(r)
+    return out
+
+
+def journal_path(home):
+    return os.path.join(home, ".factory", "backup", "before-parallel.journal")
+
+
+def do_migrate(home):
+    fd = os.path.join(home, ".factory")
+    if not os.path.isdir(fd):
+        die("no .factory folder in %s. Run factory-init first." % home)
+    with factory_lock.FileLock(os.path.join(fd, "locks", "parallel-migrate.lock"), timeout=60, what="factory-parallel migrate"):
+        changed = []
+        bdir = os.path.join(fd, "backup")
+        bk = os.path.join(bdir, "before-parallel")
+        jp = journal_path(home)
+        if not os.path.isdir(bk):
+            os.makedirs(bdir, exist_ok=True)
+            tmp = os.path.join(bdir, ".before-parallel.tmp-%d" % os.getpid())
+            shutil.copytree(fd, tmp, symlinks=True,
+                            ignore=lambda d, names: [n for n in names if (os.path.realpath(d) == os.path.realpath(fd) and n == "backup")
+                                                     or n.endswith((".lock", ".lockd"))])
+            os.rename(tmp, bk)
+            changed.append("backup: a copy of .factory is in %s" % bk)
+        journal = read(jp).splitlines()
+
+        def note(line):
+            journal.append(line)
+            factory_lock.atomic_write(jp, "\n".join(journal) + "\n", root=home)
+        for d in ("claims", "runs"):
+            p = os.path.join(fd, d)
+            if not os.path.isdir(p):
+                os.makedirs(p)
+                note("mkdir %s" % d)
+                changed.append("made .factory/%s/" % d)
+        runs = os.path.join(fd, "runs.md")
+        if os.path.isfile(runs):
+            op = open_requests(home)
+            if len(op) == 1 and not os.path.exists(os.path.join(fd, "runs", op[0] + ".md")):
+                os.replace(runs, os.path.join(fd, "runs", op[0] + ".md"))
+                note("move runs.md runs/%s.md" % op[0])
+                changed.append("moved runs.md to runs/%s.md (the one open request)" % op[0])
+            elif len(op) != 1:
+                print("factory-parallel: runs.md stays (%d open requests). Each new request writes runs/<request>.md." % len(op))
+        ad = os.path.join(fd, "approved")
+        for r in known_requests(home):
+            rf = os.path.join(fd, "requests", r)
+            text = read(rf)
+            if rq(text, "spec"):
+                continue
+            tasks = set(re.findall(r"(?m)^(?:build|rework|escalate|resolve|taskstart)_([A-Za-z0-9_-]+)=", text))
+            specs = sorted({task_spec(os.path.join(ad, t + ".md")) for t in tasks} - {""})
+            if not specs:
+                continue
+
+            def put(rf=rf, specs=specs):
+                t = read(rf)
+                if not rq(t, "spec"):
+                    factory_lock.atomic_write(rf, t.rstrip("\n") + "\nspec=%s\n" % ",".join(specs), root=home)
+            rq_locked(rf, put)
+            note("addkey requests/%s spec" % r)
+            changed.append("request %s: spec=%s (from the tasks that ran in it)" % (r, ",".join(specs)))
+        mk = os.path.join(fd, "layout")
+        if not os.path.isfile(mk):
+            factory_lock.atomic_write(mk, "parallel=1\nversion=4.5\n", root=home)
+            note("marker layout")
+            changed.append("wrote .factory/layout (parallel=1)")
+    for c in changed:
+        print("factory-parallel: " + c)
+    print("factory-parallel: migrate done, %d change(s)%s." % (len(changed), "" if changed else " (the layout was migrated already)"))
+    return 0
+
+
+def do_undo(home):
+    fd = os.path.join(home, ".factory")
+    jp = journal_path(home)
+    lines = read(jp).splitlines()
+    if not lines:
+        print("factory-parallel: nothing to undo (no journal %s)." % jp)
+        return 0
+    with factory_lock.FileLock(os.path.join(fd, "locks", "parallel-migrate.lock"), timeout=60, what="factory-parallel undo"):
+        for l in reversed(lines):
+            w = l.split()
+            if w[:1] == ["move"] and len(w) == 3:
+                src, dst = os.path.join(fd, w[1]), os.path.join(fd, w[2])
+                if os.path.isfile(dst) and not os.path.exists(src):
+                    os.replace(dst, src)
+                    print("factory-parallel: moved %s back to %s" % (w[2], w[1]))
+            elif w[:1] == ["addkey"] and len(w) == 3:
+                rf = os.path.join(fd, w[1])
+                if os.path.isfile(rf):
+                    def drop(rf=rf, k=w[2]):
+                        t = read(rf)
+                        factory_lock.atomic_write(rf, "".join(x for x in t.splitlines(True) if not x.startswith(k + "=")), root=home)
+                    rq_locked(rf, drop)
+                    print("factory-parallel: removed %s= from %s" % (w[2], w[1]))
+            elif w[:1] == ["mkdir"] and len(w) == 2:
+                p = os.path.join(fd, w[1])
+                busy = [n for n in (os.listdir(p) if os.path.isdir(p) else []) if claim_state(os.path.join(p, n))[0] != "free"] \
+                    if w[1] == "claims" else []
+                if busy:
+                    print("factory-parallel: KEPT .factory/claims/ (running claims: %s)" % ", ".join(busy))
+                    continue
+                try:
+                    for n in (os.listdir(p) if w[1] == "claims" and os.path.isdir(p) else []):
+                        os.remove(os.path.join(p, n))  # free claim lock files of the migrated layout (no data)
+                    os.rmdir(p)
+                    print("factory-parallel: removed the empty folder .factory/%s/" % w[1])
+                except OSError:
+                    print("factory-parallel: KEPT .factory/%s/ (it is not empty)" % w[1])
+            elif w[:1] == ["marker"]:
+                try:
+                    os.remove(os.path.join(fd, "layout"))
+                    print("factory-parallel: removed .factory/layout")
+                except OSError:
+                    pass
+        os.replace(jp, jp + ".undone-%s" % time.strftime("%Y%m%d-%H%M%S"))
+    print("factory-parallel: undo done. The backup copy stays in %s." % os.path.join(fd, "backup", "before-parallel"))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    if argv[0] == "_hold" and len(argv) == 6:
+        return hold(*argv[1:])
+    cmd, rest = argv[0], argv[1:]
+    opts = {"--home": None, "--caller": None}
+    flags = set()
+    pos = []
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in opts and i + 1 < len(rest):
+            opts[a] = rest[i + 1]
+            i += 2
+        elif a in ("--auto", "--tty"):
+            flags.add(a)
+            i += 1
+        elif a.startswith("--"):
+            die("unknown option %s (see --help)" % a, 2)
+        else:
+            pos.append(a)
+            i += 1
+    home = home_dir(opts["--home"])
+    caller = int(opts["--caller"]) if (opts["--caller"] or "").isdigit() else 0
+    if cmd in ("claim", "check", "unclaim", "scope"):
+        if len(pos) != 1 or not REQ_RE.match(pos[0]):
+            die("usage: factory-parallel %s REQ (a request name: a-z, 0-9, -)" % cmd, 2)
+        req = pos[0]
+        if cmd == "claim":
+            return do_claim(home, req, caller)
+        if cmd == "check":
+            return do_check(home, req, caller, "--auto" in flags, "--tty" in flags)
+        if cmd == "unclaim":
+            return do_unclaim(home, req)
+        return do_scope(home, req)
+    if cmd == "id-check" and len(pos) == 1 and re.match(r"^[A-Za-z0-9_-]+$", pos[0]):
+        return do_id_check(home, pos[0])
+    if cmd == "list" and not pos:
+        return do_list(home)
+    if cmd == "migrate" and not pos:
+        return do_migrate(home)
+    if cmd == "undo" and not pos:
+        return do_undo(home)
+    die("unknown or incomplete command (see --help)", 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
